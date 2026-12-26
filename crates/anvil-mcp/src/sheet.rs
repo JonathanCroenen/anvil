@@ -57,10 +57,55 @@ impl Grid {
     /// Size of one cell when the sheet is about `size` pixels, separators included.
     pub fn cell_size(&self, [width, height]: [u32; 2]) -> [u32; 2] {
         let cell = |total: u32, count: u32| {
+            let count = count.max(1);
             (total.saturating_sub((count - 1) * SEPARATOR_PX) / count).max(1)
         };
         [cell(width, self.columns), cell(height, self.rows)]
     }
+
+    /// Position and size of cell `index` (in reading order) inside a `size` sheet, distributing
+    /// remainder pixels across cells so the sheet matches `size` exactly.
+    pub fn cell_rect(&self, [width, height]: [u32; 2], index: u32) -> Result<([u32; 2], [u32; 2])> {
+        ensure!(
+            self.columns > 0 && self.rows > 0,
+            "grid must have at least one column and row, got {}x{}",
+            self.columns,
+            self.rows
+        );
+        let capacity = self
+            .columns
+            .checked_mul(self.rows)
+            .context("grid dimensions overflow")?;
+        ensure!(
+            index < capacity,
+            "cell index {index} is out of bounds for {}x{} grid",
+            self.columns,
+            self.rows
+        );
+        let (x, w) = cell_span(width, self.columns, index % self.columns)?;
+        let (y, h) = cell_span(height, self.rows, index / self.columns)?;
+        Ok(([x, y], [w, h]))
+    }
+}
+
+/// Start and length of cell `index` when `total` pixels are split into `count` cells with
+/// separators in between.
+fn cell_span(total: u32, count: u32, index: u32) -> Result<(u32, u32)> {
+    ensure!(
+        count > 0 && index < count,
+        "invalid grid cell {index} for {count} cells"
+    );
+    let separators = (count - 1)
+        .checked_mul(SEPARATOR_PX)
+        .context("grid dimensions overflow")?;
+    ensure!(
+        total >= separators + count,
+        "sheet dimension {total} is too small for {count} cells"
+    );
+    let usable = total - separators;
+    let start = (u64::from(usable) * u64::from(index) / u64::from(count)) as u32;
+    let end = (u64::from(usable) * u64::from(index + 1) / u64::from(count)) as u32;
+    Ok((start + index * SEPARATOR_PX, end - start))
 }
 
 /// An RGB8 PNG with the label to draw in its top-left corner. Labels support the characters of
@@ -76,39 +121,52 @@ struct Image {
     pixels: Vec<u8>,
 }
 
-/// Arranges equally sized frames in reading order and returns the sheet as a PNG.
-pub fn stitch(frames: &[Frame], grid: Grid) -> Result<Vec<u8>> {
-    let mut sheet: Option<Image> = None;
-    let mut cell = [0; 2];
+/// Arranges frames in reading order into a sheet of exact dimensions `sheet_size` and returns it
+/// as a PNG.
+pub fn stitch(frames: &[Frame], grid: Grid, sheet_size: [u32; 2]) -> Result<Vec<u8>> {
+    ensure!(!frames.is_empty(), "there are no frames to combine");
+    ensure!(
+        grid.columns > 0 && grid.rows > 0,
+        "grid must have at least one column and row, got {}x{}",
+        grid.columns,
+        grid.rows
+    );
+    let capacity = grid
+        .columns
+        .checked_mul(grid.rows)
+        .context("grid dimensions overflow")? as usize;
+    ensure!(
+        frames.len() <= capacity,
+        "too many frames ({}) for {}x{} grid",
+        frames.len(),
+        grid.columns,
+        grid.rows
+    );
+    // Validate that the sheet can fit all columns and rows before allocating.
+    let _ = grid.cell_rect(sheet_size, 0)?;
+
+    let mut sheet = Image::filled(sheet_size, EMPTY_CELL_COLOR);
     for (i, frame) in frames.iter().enumerate() {
+        let (pos, expected_size) = grid.cell_rect(sheet_size, i as u32)?;
         let mut image = decode(&frame.png)?;
-        let sheet = sheet.get_or_insert_with(|| {
-            cell = image.size;
-            Image::filled(
-                [
-                    grid.columns * (cell[0] + SEPARATOR_PX) - SEPARATOR_PX,
-                    grid.rows * (cell[1] + SEPARATOR_PX) - SEPARATOR_PX,
-                ],
-                SEPARATOR_COLOR,
-            )
-        });
-        ensure!(image.size == cell, "frames differ in size");
+        ensure!(
+            image.size == expected_size,
+            "frame {i} has size {:?}, expected {:?}",
+            image.size,
+            expected_size
+        );
         image.draw_label(&frame.label);
-        sheet.paste(&image, grid_position(grid, cell, i as u32));
+        sheet.paste(&image, pos);
     }
-    let mut sheet = sheet.context("there are no frames to combine")?;
-    for i in frames.len() as u32..grid.columns * grid.rows {
-        let blank = Image::filled(cell, EMPTY_CELL_COLOR);
-        sheet.paste(&blank, grid_position(grid, cell, i));
+    for column in 1..grid.columns {
+        let x = cell_span(sheet_size[0], grid.columns, column)?.0 - SEPARATOR_PX;
+        sheet.fill_rect([x, 0], [SEPARATOR_PX, sheet_size[1]], SEPARATOR_COLOR);
+    }
+    for row in 1..grid.rows {
+        let y = cell_span(sheet_size[1], grid.rows, row)?.0 - SEPARATOR_PX;
+        sheet.fill_rect([0, y], [sheet_size[0], SEPARATOR_PX], SEPARATOR_COLOR);
     }
     encode(&sheet)
-}
-
-fn grid_position(grid: Grid, cell: [u32; 2], index: u32) -> [u32; 2] {
-    [
-        index % grid.columns * (cell[0] + SEPARATOR_PX),
-        index / grid.columns * (cell[1] + SEPARATOR_PX),
-    ]
 }
 
 impl Image {
@@ -230,11 +288,12 @@ mod tests {
     fn frames_land_in_reading_order() {
         let colors = [[200, 0, 0], [0, 200, 0], [0, 0, 200]];
         let grid = Grid::for_count(3);
-        let cell = grid.cell_size([402, 302]);
+        let sheet_size = [402, 302];
+        let cell = grid.cell_size(sheet_size);
         assert_eq!(cell, [200, 150]);
         let frames = colors.map(|color| frame(cell, color, "t=0.25s"));
-        let sheet = decode(&stitch(&frames, grid).unwrap()).unwrap();
-        assert_eq!(sheet.size, [402, 302]);
+        let sheet = decode(&stitch(&frames, grid, sheet_size).unwrap()).unwrap();
+        assert_eq!(sheet.size, sheet_size);
         assert_eq!(sheet.at(190, 140), colors[0]);
         assert_eq!(sheet.at(392, 140), colors[1]);
         assert_eq!(sheet.at(190, 292), colors[2]);
@@ -248,17 +307,38 @@ mod tests {
     }
 
     #[test]
+    fn stitch_preserves_exact_non_divisible_dimensions() {
+        let grid = Grid::for_count(8);
+        let sheet_size = [1024, 768];
+        let frames: Vec<Frame> = (0..8)
+            .map(|i| {
+                let (_, size) = grid.cell_rect(sheet_size, i).unwrap();
+                frame(size, [i as u8 * 25, 100, 200], "t=1.00s")
+            })
+            .collect();
+        let sheet = decode(&stitch(&frames, grid, sheet_size).unwrap()).unwrap();
+        assert_eq!(sheet.size, sheet_size);
+        // The unused 9th cell at bottom-right stays filled with EMPTY_CELL_COLOR.
+        assert_eq!(sheet.at(1020, 760), EMPTY_CELL_COLOR);
+    }
+
+    #[test]
     fn labels_are_clipped_to_tiny_frames() {
         let frames = [frame([16, 9], [9; 3], "t=12.34s")];
-        let sheet = decode(&stitch(&frames, Grid::for_count(1)).unwrap()).unwrap();
+        let sheet = decode(&stitch(&frames, Grid::for_count(1), [16, 9]).unwrap()).unwrap();
         assert_eq!(sheet.size, [16, 9]);
     }
 
     #[test]
-    fn mixed_sizes_and_empty_input_are_errors() {
+    fn mixed_sizes_empty_and_invalid_grids_are_errors() {
         let frames = [frame([20, 20], [0; 3], ""), frame([21, 20], [0; 3], "")];
-        assert!(stitch(&frames, Grid::for_count(2)).is_err());
-        assert!(stitch(&[], Grid::for_count(0)).is_err());
+        assert!(stitch(&frames, Grid::for_count(2), [42, 20]).is_err());
+        assert!(stitch(&[], Grid::for_count(1), [20, 20]).is_err());
+        let one = [frame([20, 20], [0; 3], "")];
+        assert!(stitch(&one, Grid { columns: 0, rows: 1 }, [20, 20]).is_err());
+        assert!(stitch(&one, Grid { columns: 1, rows: 0 }, [20, 20]).is_err());
+        assert!(stitch(&frames, Grid { columns: 1, rows: 1 }, [20, 20]).is_err());
+        assert!(stitch(&one, Grid { columns: 3, rows: 3 }, [4, 4]).is_err());
     }
 
     #[test]

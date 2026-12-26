@@ -21,7 +21,10 @@ use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::io::AsyncReadExt;
+use tokio::sync::{Mutex, RwLock};
+
+const MAX_SCRIPT_BYTES: u64 = 2 * 1024 * 1024;
 
 const WORKFLOW: &str = include_str!("workflow.md");
 
@@ -75,14 +78,22 @@ struct Design {
 }
 
 impl Design {
-    async fn evaluate(script: String, params: ParamOverrides) -> Result<Self> {
+    async fn evaluate(
+        script: String,
+        requested_params: ParamOverrides,
+    ) -> Result<(Self, Vec<String>)> {
         blocking(move || {
-            let assembly = Arc::new(anvil_cad::evaluate_script(&script, &params)?);
-            Ok(Self {
-                script,
-                params,
-                assembly,
-            })
+            let assembly = Arc::new(anvil_cad::evaluate_script(&script, &requested_params)?);
+            let warnings = summary::override_warnings(&assembly, &requested_params);
+            let params = summary::normalize_overrides(&assembly, &requested_params);
+            Ok((
+                Self {
+                    script,
+                    params,
+                    assembly,
+                },
+                warnings,
+            ))
         })
         .await
     }
@@ -113,11 +124,12 @@ impl State {
 
 /// MCP server over one shared design. Clones share their state.
 ///
-/// Tools that change the design hold the state lock until the GUI is up to date, so the changes of
-/// concurrent calls never interleave.
+/// Tools that mutate the design or synchronize with the GUI serialize on `mutation_lock`, while
+/// `state` is held only briefly so read-only tools never block behind evaluation or bridge I/O.
 #[derive(Clone)]
 pub struct AnvilMcpServer {
-    state: Arc<Mutex<State>>,
+    mutation_lock: Arc<Mutex<()>>,
+    state: Arc<RwLock<State>>,
     bridge: BridgeClient,
     /// Opens the GPU on the first render.
     renderer: Arc<OffscreenRenderer>,
@@ -129,6 +141,7 @@ impl AnvilMcpServer {
     /// [`crate::serve_stdio`], or with [`Self::load_initial_script`].
     pub fn new(config: &McpConfig) -> Self {
         Self {
+            mutation_lock: Arc::default(),
             state: Arc::default(),
             bridge: BridgeClient::new(config.bridge_port),
             renderer: Arc::new(OffscreenRenderer::new()),
@@ -139,25 +152,28 @@ impl AnvilMcpServer {
     /// Loads a script without showing it in the GUI, where the user may be working on something
     /// else.
     pub async fn load_initial_script(&self, path: &Path) -> Result<()> {
+        let _guard = self.mutation_lock.lock().await;
         let script = read_script(path).await?;
-        let design = Design::evaluate(script, ParamOverrides::new()).await?;
-        self.state.lock().await.replace_design(design);
+        let (design, _) = Design::evaluate(script, ParamOverrides::new()).await?;
+        self.state.write().await.replace_design(design);
         Ok(())
     }
 
     async fn assembly(&self) -> Result<Arc<Assembly>> {
-        let state = self.state.lock().await;
+        let state = self.state.read().await;
         let design = state.design.as_ref().context(NO_DESIGN)?;
         Ok(design.assembly.clone())
     }
 
     /// Makes `script` the current design here and in the GUI.
     async fn install_script(&self, script: String, params: ParamOverrides) -> ToolResult {
-        let mut state = self.state.lock().await;
-        let design = Design::evaluate(script, params).await?;
-        let design = state.replace_design(design);
-        let synced = self.bridge.send(design.set_script_command()).await;
-        design_result(design, synced, Vec::new())
+        let _guard = self.mutation_lock.lock().await;
+        let (design, warnings) = Design::evaluate(script, params).await?;
+        let assembly = design.assembly.clone();
+        let command = design.set_script_command();
+        self.state.write().await.replace_design(design);
+        let synced = self.bridge.send(command).await;
+        design_result(&assembly, synced, warnings)
     }
 }
 
@@ -174,7 +190,7 @@ impl AnvilMcpServer {
             open_world_hint = false
         )
     )]
-    pub async fn get_api_reference(&self) -> ToolResult {
+    pub async fn get_api_reference(&self, _: Parameters<EmptyRequest>) -> ToolResult {
         let reference = anvil_cad::scripting_api_reference();
         let text = format!("{WORKFLOW}\n{reference}");
         Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
@@ -241,24 +257,44 @@ impl AnvilMcpServer {
         Parameters(request): Parameters<UpdateParamsRequest>,
     ) -> ToolResult {
         let reset_others = request.reset_others.unwrap_or(false);
-        let mut state = self.state.lock().await;
+        let _guard = self.mutation_lock.lock().await;
         let gui = self.bridge.send(BridgeCommand::GetState).await;
         let gui_state = gui.as_ref().ok().and_then(Option::as_ref);
 
-        let script = match (&state.design, gui_state) {
-            (Some(design), _) => design.script.clone(),
+        let existing = {
+            let state = self.state.read().await;
+            state
+                .design
+                .as_ref()
+                .map(|d| (d.script.clone(), d.params.clone(), d.assembly.clone()))
+        };
+
+        if let (Some((mcp_script, _, _)), Some(gui)) = (&existing, gui_state)
+            && !gui.script.trim().is_empty()
+            && gui.script != *mcp_script
+        {
+            return Err(anyhow!(
+                "the GUI has a different script open than this server; refusing to overwrite GUI \
+                 edits. Call get_state with pull_from_gui=true to adopt the GUI script, or call \
+                 set_script to replace it explicitly"
+            )
+            .into());
+        }
+
+        let script = match (&existing, gui_state) {
+            (Some((script, _, _)), _) => script.clone(),
             (None, Some(gui)) if !gui.script.trim().is_empty() => gui.script.clone(),
             _ => return Err(anyhow!(NO_DESIGN).into()),
         };
         let open_in_gui = gui_state.filter(|gui| gui.script == script);
-        let current = match (open_in_gui, &state.design) {
+        let current = match (open_in_gui, &existing) {
             (Some(gui), _) => gui.params.clone(),
-            (None, Some(design)) => design.params.clone(),
+            (None, Some((_, params, _))) => params.clone(),
             (None, None) => ParamOverrides::new(),
         };
         let mut warnings = Vec::new();
-        if let (false, Some(design)) = (reset_others, &state.design)
-            && !summary::overrides_match(&design.assembly, &current)
+        if let (false, Some((_, _, assembly))) = (reset_others, &existing)
+            && !summary::overrides_match(assembly, &current)
         {
             warnings.push(format!(
                 "the user changed parameters in the GUI, so this update builds on {}",
@@ -272,8 +308,9 @@ impl AnvilMcpServer {
             current
         };
         params.extend(request.params.clone());
-        let design = Design::evaluate(script, params).await?;
+        let (design, eval_warnings) = Design::evaluate(script, params).await?;
         ensure_known_params(&design.assembly, &request.params)?;
+        warnings.extend(eval_warnings);
 
         // UpdateParams needs the same script on both sides and cannot remove overrides.
         let command = if open_in_gui.is_some() && !reset_others {
@@ -284,11 +321,13 @@ impl AnvilMcpServer {
         } else {
             design.set_script_command()
         };
+        let assembly = design.assembly.clone();
+        self.state.write().await.replace_design(design);
         let synced = match gui {
             Err(error) if error.rejection().is_none() => Err(error),
             _ => self.bridge.send(command).await,
         };
-        design_result(state.replace_design(design), synced, warnings)
+        design_result(&assembly, synced, warnings)
     }
 
     /// Returns the design, the user's annotations and the latest simulation.
@@ -306,11 +345,12 @@ impl AnvilMcpServer {
         )
     )]
     pub async fn get_state(&self, Parameters(request): Parameters<GetStateRequest>) -> ToolResult {
-        let mut state = self.state.lock().await;
+        let _guard = self.mutation_lock.lock().await;
         let gui = self.bridge.send(BridgeCommand::GetState).await;
         let connected = is_connected(&gui);
         let mut fields = Map::new();
-        if let Ok(Some(gui)) = gui {
+        let to_pull = if let Ok(Some(gui)) = gui {
+            let mut state = self.state.write().await;
             state.annotations = gui.annotations;
             let same = state.design.as_ref().is_some_and(|d| {
                 d.script == gui.script && summary::overrides_match(&d.assembly, &gui.params)
@@ -318,21 +358,31 @@ impl AnvilMcpServer {
             let wanted = request.pull_from_gui.unwrap_or(false) || state.design.is_none();
             if !same && !gui.script.trim().is_empty() {
                 if wanted {
-                    match Design::evaluate(gui.script.clone(), gui.params).await {
-                        Ok(design) => {
-                            state.replace_design(design);
-                        }
-                        Err(error) => {
-                            fields.insert("pull_error".into(), format!("{error:#}").into());
-                            fields.insert("gui_script".into(), gui.script.into());
-                        }
-                    }
+                    Some((gui.script, gui.params))
                 } else {
                     fields.insert("gui_differs".into(), true.into());
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((script, params)) = to_pull {
+            match Design::evaluate(script.clone(), params).await {
+                Ok((design, _)) => {
+                    self.state.write().await.replace_design(design);
+                }
+                Err(error) => {
+                    fields.insert("pull_error".into(), format!("{error:#}").into());
+                    fields.insert("gui_script".into(), script.into());
                 }
             }
         }
 
+        let state = self.state.read().await;
         let design = state.design.as_ref();
         let assembly = design.map(|d| summary::assembly(&d.assembly));
         let last_sim = state.last_sim.as_deref().map(summary::simulation);
@@ -358,10 +408,19 @@ impl AnvilMcpServer {
             open_world_hint = false
         )
     )]
-    pub async fn clear_annotations(&self) -> ToolResult {
-        let mut state = self.state.lock().await;
+    pub async fn clear_annotations(&self, _: Parameters<EmptyRequest>) -> ToolResult {
+        let _guard = self.mutation_lock.lock().await;
         let synced = self.bridge.send(BridgeCommand::ClearAnnotations).await;
-        let cleared = std::mem::take(&mut state.annotations).len();
+        let cleared = if synced
+            .as_ref()
+            .err()
+            .and_then(BridgeError::rejection)
+            .is_some()
+        {
+            0
+        } else {
+            std::mem::take(&mut self.state.write().await.annotations).len()
+        };
         let mut fields = Map::from_iter([("cleared".to_string(), json!(cleared))]);
         insert_sync(&mut fields, synced);
         Ok(success(fields, []))
@@ -502,6 +561,12 @@ impl AnvilMcpServer {
         &self,
         Parameters(request): Parameters<RunSimulationRequest>,
     ) -> ToolResult {
+        if request.test_name.is_some() && request.override_test.is_some() {
+            return Err(anyhow!("give either test_name or override_test, not both").into());
+        }
+        if let Some(count) = request.keyframe_count {
+            images::validate_keyframe_count(count)?;
+        }
         let keyframes = request
             .render_keyframes
             .unwrap_or(true)
@@ -517,14 +582,19 @@ impl AnvilMcpServer {
         let mut fields = summary::simulation(&result);
 
         // The design may have been replaced while the simulation ran.
-        let mut state = self.state.lock().await;
-        let expected_design_hash = state
-            .design
-            .as_ref()
-            .filter(|d| Arc::ptr_eq(&d.assembly, &assembly))
-            .map(|d| anvil_core::design_fingerprint(&d.script, &d.params));
+        let expected_design_hash = {
+            let mut state = self.state.write().await;
+            let hash = state
+                .design
+                .as_ref()
+                .filter(|d| Arc::ptr_eq(&d.assembly, &assembly))
+                .map(|d| anvil_core::design_fingerprint(&d.script, &d.params));
+            if hash.is_some() {
+                state.last_sim = Some(result.clone());
+            }
+            hash
+        };
         if expected_design_hash.is_some() {
-            state.last_sim = Some(result.clone());
             let command = BridgeCommand::SetSimResult {
                 result: SimResult::clone(&result),
                 expected_design_hash,
@@ -535,7 +605,6 @@ impl AnvilMcpServer {
             let warning = "the design was replaced during this simulation";
             fields.insert("warnings".into(), json!([warning]));
         }
-        drop(state);
 
         let mut image = None;
         if let Some(plan) = keyframes
@@ -572,11 +641,7 @@ impl AnvilMcpServer {
         &self,
         Parameters(request): Parameters<ExportModelRequest>,
     ) -> ToolResult {
-        let path = images::absolute_path(&request.path)?;
-        let format = match request.format {
-            Some(format) => format,
-            None => format_of(&path)?,
-        };
+        let (path, format) = export_path(&request.path, request.format)?;
         let include_payloads = request.include_payloads.unwrap_or(false);
         let assembly = self.assembly().await?;
         let fields = blocking(move || export(&assembly, path, format, include_payloads)).await?;
@@ -605,9 +670,51 @@ async fn blocking<T: Send + 'static>(
 }
 
 async fn read_script(path: &Path) -> Result<String> {
-    tokio::fs::read_to_string(path)
+    ensure!(
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("js")),
+        "script files must have a .js extension, got {}",
+        path.display()
+    );
+    let metadata = tokio::fs::metadata(path)
         .await
-        .with_context(|| format!("could not read the script {}", path.display()))
+        .with_context(|| format!("could not read the script {}", path.display()))?;
+    ensure!(
+        metadata.is_file(),
+        "script path must be a regular file, got {}",
+        path.display()
+    );
+    ensure!(
+        metadata.len() <= MAX_SCRIPT_BYTES,
+        "script file {} exceeds the {} byte size limit",
+        path.display(),
+        MAX_SCRIPT_BYTES
+    );
+    let file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("could not read the script {}", path.display()))?;
+    let fd_meta = file
+        .metadata()
+        .await
+        .with_context(|| format!("could not read the script {}", path.display()))?;
+    ensure!(
+        fd_meta.is_file(),
+        "script path must be a regular file, got {}",
+        path.display()
+    );
+    let mut buf = Vec::with_capacity(fd_meta.len().min(MAX_SCRIPT_BYTES) as usize);
+    file.take(MAX_SCRIPT_BYTES + 1)
+        .read_to_end(&mut buf)
+        .await
+        .with_context(|| format!("could not read the script {}", path.display()))?;
+    ensure!(
+        buf.len() as u64 <= MAX_SCRIPT_BYTES,
+        "script file {} exceeds the {} byte size limit",
+        path.display(),
+        MAX_SCRIPT_BYTES
+    );
+    String::from_utf8(buf)
+        .with_context(|| format!("script {} is not valid UTF-8", path.display()))
 }
 
 /// Result with `fields` as JSON text, followed by PNG images.
@@ -642,13 +749,12 @@ fn insert_sync<T>(fields: &mut Map<String, Value>, synced: Result<T, BridgeError
 }
 
 fn design_result<T>(
-    design: &Design,
+    assembly: &Assembly,
     synced: Result<T, BridgeError>,
-    mut warnings: Vec<String>,
+    warnings: Vec<String>,
 ) -> ToolResult {
-    let mut fields = summary::assembly(&design.assembly);
+    let mut fields = summary::assembly(assembly);
     insert_sync(&mut fields, synced);
-    warnings.extend(summary::override_warnings(&design.assembly, &design.params));
     if !warnings.is_empty() {
         fields.insert("warnings".into(), json!(warnings));
     }
@@ -755,6 +861,39 @@ fn export(
             parts.iter().all(|p| p.stats.watertight).into(),
         ),
     ]))
+}
+
+fn export_path(raw: &str, format: Option<ExportFormat>) -> Result<(PathBuf, ExportFormat)> {
+    let path = images::output_file_path(raw)?;
+    let (path, format) = match format {
+        None => {
+            let format = format_of(&path)?;
+            (path, format)
+        }
+        Some(format) => {
+            let expected = match format {
+                ExportFormat::Stl => "stl",
+                ExportFormat::ThreeMf => "3mf",
+            };
+            let path = match path.extension() {
+                None if !images::is_dotfile_without_extension(&path) => {
+                    path.with_extension(expected)
+                }
+                Some(ext) if ext.eq_ignore_ascii_case(expected) => path,
+                _ => bail!(
+                    "export format {expected} requires a .{expected} extension, got {}",
+                    path.display()
+                ),
+            };
+            ensure!(
+                !path.is_dir(),
+                "output path is an existing directory: {}",
+                path.display()
+            );
+            (path, format)
+        }
+    };
+    Ok((path, format))
 }
 
 fn format_of(path: &Path) -> Result<ExportFormat> {

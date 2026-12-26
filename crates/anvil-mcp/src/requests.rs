@@ -7,6 +7,10 @@ use serde::Deserialize;
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct EmptyRequest {}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetScriptRequest {
     /// Complete JavaScript source of the design, ending with an `assembly()` chain.
     pub script: String,

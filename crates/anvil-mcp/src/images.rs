@@ -57,7 +57,7 @@ impl ViewPlan {
             width,
             height,
             section_plane: request.section_plane,
-            explode_factor: finite("explode_factor", request.explode_factor.unwrap_or(0.0))?,
+            explode_factor: non_negative("explode_factor", request.explode_factor.unwrap_or(0.0))?,
             show_grid: request.show_grid.unwrap_or(defaults.show_grid),
             show_payloads: request.show_payloads.unwrap_or(defaults.show_payloads),
             overhang_heatmap: request.overhang_heatmap.unwrap_or(false),
@@ -118,6 +118,11 @@ impl ViewPlan {
             }
             None => path.clone(),
         };
+        ensure!(
+            !path.is_dir(),
+            "output path is an existing directory: {}",
+            path.display()
+        );
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("could not create {}", parent.display()))?;
@@ -171,8 +176,7 @@ pub struct KeyframeSheet {
 
 impl KeyframePlan {
     pub fn new(request: &RunSimulationRequest) -> Result<Self> {
-        let count = request.keyframe_count.unwrap_or(DEFAULT_KEYFRAMES);
-        let count = count.clamp(*KEYFRAME_RANGE.start(), *KEYFRAME_RANGE.end());
+        let count = validate_keyframe_count(request.keyframe_count.unwrap_or(DEFAULT_KEYFRAMES))?;
         image_size(request.width, request.height, Grid::for_count(count))?;
         Ok(Self {
             count,
@@ -195,11 +199,12 @@ impl KeyframePlan {
             .map(|i| &keyframes[i])
             .collect();
         let grid = Grid::for_count(chosen.len());
-        let [width, height] = grid.cell_size(image_size(self.width, self.height, grid)?);
+        let sheet_size = image_size(self.width, self.height, grid)?;
+        let [base_width, base_height] = grid.cell_size(sheet_size);
         let mut options = RenderOptions {
             view: self.view,
-            width,
-            height,
+            width: base_width,
+            height: base_height,
             ..RenderOptions::default()
         };
 
@@ -210,12 +215,15 @@ impl KeyframePlan {
             swept = swept.union(&visible_bounds(assembly, &options));
         }
         if swept.diagonal() <= MAX_SHARED_CAMERA_GROWTH * start.diagonal() {
-            let aspect = width as f32 / height as f32;
+            let aspect = base_width as f32 / base_height as f32;
             options.view = fixed_view(&OrbitCamera::from_preset(&self.view, &swept, aspect));
         }
 
         let mut frames = Vec::with_capacity(chosen.len());
-        for keyframe in &chosen {
+        for (i, keyframe) in chosen.iter().enumerate() {
+            let (_, [width, height]) = grid.cell_rect(sheet_size, i as u32)?;
+            options.width = width;
+            options.height = height;
             options.pose_overrides = Some(keyframe.poses.clone());
             frames.push(Frame {
                 label: format!("t={:.2}s", keyframe.time_s),
@@ -223,10 +231,20 @@ impl KeyframePlan {
             });
         }
         Ok(KeyframeSheet {
-            png: stitch(&frames, grid)?,
+            png: stitch(&frames, grid, sheet_size)?,
             times_s: chosen.iter().map(|k| k.time_s).collect(),
         })
     }
+}
+
+pub fn validate_keyframe_count(count: usize) -> Result<usize> {
+    ensure!(
+        KEYFRAME_RANGE.contains(&count),
+        "keyframe_count must be from {} to {}, got {count}",
+        KEYFRAME_RANGE.start(),
+        KEYFRAME_RANGE.end()
+    );
+    Ok(count)
 }
 
 /// `count` evenly spaced indices below `len` with both ends included. A single one is the last.
@@ -294,21 +312,70 @@ pub fn overhang_angle(degrees: Option<f32>) -> Result<f32> {
     Ok(degrees)
 }
 
-fn finite(name: &str, value: f32) -> Result<f32> {
-    ensure!(value.is_finite(), "{name} must be a finite number");
+fn non_negative(name: &str, value: f32) -> Result<f32> {
+    ensure!(
+        value.is_finite() && value >= 0.0,
+        "{name} must be a finite number at least 0, got {value}"
+    );
     Ok(value)
 }
 
+/// True for hidden file names without an extension, such as `.bashrc` or `.env`.
+pub fn is_dotfile_without_extension(path: &Path) -> bool {
+    path.extension().is_none()
+        && path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+}
+
+/// Resolves an output file path and rejects trailing separators, missing file names (`.`, `..`,
+/// `/`) and existing directories.
+pub fn output_file_path(raw: &str) -> Result<PathBuf> {
+    ensure!(!raw.trim().is_empty(), "the path is empty");
+    ensure!(
+        !raw.ends_with('/') && !raw.ends_with('\\'),
+        "output path must name a file, not a directory: {raw}"
+    );
+    ensure!(
+        raw != "."
+            && raw != ".."
+            && !raw.ends_with("/.")
+            && !raw.ends_with("\\.")
+            && !raw.ends_with("/..")
+            && !raw.ends_with("\\..")
+            && Path::new(raw).file_name().is_some(),
+        "output path must end with a file name: {raw}"
+    );
+    let path = absolute_path(raw)?;
+    ensure!(
+        path.file_name().is_some(),
+        "output path must end with a file name: {}",
+        path.display()
+    );
+    ensure!(
+        !path.is_dir(),
+        "output path is an existing directory: {}",
+        path.display()
+    );
+    Ok(path)
+}
+
 fn png_path(path: &str) -> Result<PathBuf> {
-    let path = absolute_path(path)?;
-    match path.extension() {
-        None => Ok(path.with_extension("png")),
-        Some(extension) if extension.eq_ignore_ascii_case("png") => Ok(path),
-        Some(_) => bail!(
+    let path = output_file_path(path)?;
+    let path = match path.extension() {
+        None if !is_dotfile_without_extension(&path) => path.with_extension("png"),
+        Some(extension) if extension.eq_ignore_ascii_case("png") => path,
+        _ => bail!(
             "images are written as PNG, but save_to_path is {}",
             path.display()
         ),
-    }
+    };
+    ensure!(
+        !path.is_dir(),
+        "output path is an existing directory: {}",
+        path.display()
+    );
+    Ok(path)
 }
 
 /// Makes a path from tool arguments absolute, with `~/` as the home directory.
@@ -397,6 +464,33 @@ mod tests {
             ..Default::default()
         });
         assert!(jpeg.contains("PNG"));
+        let negative_explode = error(RenderViewsRequest {
+            explode_factor: Some(-0.5),
+            ..Default::default()
+        });
+        assert!(negative_explode.contains("explode_factor"));
+    }
+
+    #[test]
+    fn keyframe_count_must_be_in_range() {
+        for bad in [0, 9, 100] {
+            let err = KeyframePlan::new(&RunSimulationRequest {
+                keyframe_count: Some(bad),
+                ..Default::default()
+            })
+            .err()
+            .expect("out-of-range keyframe_count must fail");
+            assert!(err.to_string().contains("keyframe_count"), "{err}");
+        }
+        for ok in [1, 4, 8] {
+            assert!(
+                KeyframePlan::new(&RunSimulationRequest {
+                    keyframe_count: Some(ok),
+                    ..Default::default()
+                })
+                .is_ok()
+            );
+        }
     }
 
     #[test]
@@ -408,5 +502,20 @@ mod tests {
         }
         assert!(absolute_path(" ").is_err());
         assert!(png_path("shot").unwrap().ends_with("shot.png"));
+    }
+
+    #[test]
+    fn png_path_rejects_directories_and_invalid_targets() {
+        for bad in ["out/", "out\\", ".", "..", "/", "dir/.", "dir/..", ".bashrc"] {
+            assert!(png_path(bad).is_err(), "{bad} should be rejected");
+        }
+        let base = std::env::temp_dir().join(format!("anvil_mcp_png_path_{}", std::process::id()));
+        let dir = base.join("dir_check");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(png_path(dir.to_str().unwrap()).is_err());
+        let png_dir = base.join("dir_check.png");
+        std::fs::create_dir_all(&png_dir).unwrap();
+        assert!(png_path(png_dir.to_str().unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

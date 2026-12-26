@@ -92,6 +92,20 @@ pub fn override_warnings(assembly: &Assembly, overrides: &ParamOverrides) -> Vec
     overrides.iter().filter_map(warning).collect()
 }
 
+/// Keeps only overrides for parameters declared by `assembly`, clamped to their evaluated values.
+pub fn normalize_overrides(assembly: &Assembly, overrides: &ParamOverrides) -> ParamOverrides {
+    overrides
+        .keys()
+        .filter_map(|name| {
+            assembly
+                .params
+                .iter()
+                .find(|p| &p.name == name)
+                .map(|param| (name.clone(), param.value))
+        })
+        .collect()
+}
+
 /// Whether the same script with `overrides` would give the parameter values of `assembly`.
 pub fn overrides_match(assembly: &Assembly, overrides: &ParamOverrides) -> bool {
     assembly.params.iter().all(|param| {
@@ -244,6 +258,15 @@ mod tests {
                 "'width' was set to 95 but is limited to 80"
             ]
         );
+    }
+
+    #[test]
+    fn normalize_overrides_drops_unknown_and_clamps_values() {
+        let assembly = with_width(80.0);
+        let normalized =
+            normalize_overrides(&assembly, &overrides(&[("widht", 1.0), ("width", 95.0)]));
+        assert_eq!(normalized, overrides(&[("width", 80.0)]));
+        assert!(override_warnings(&assembly, &normalized).is_empty());
     }
 
     #[test]

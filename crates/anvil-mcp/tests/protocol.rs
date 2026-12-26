@@ -169,10 +169,18 @@ async fn mistakes_come_back_as_tool_errors() {
         ("set_script", json!({ "script": "nope()" }), "nope"),
         ("set_script", json!({ "code": PLATE }), "code"),
         ("render_views", json!({ "views": "iso" }), "sequence"),
+        ("clear_annotations", json!({ "id": 7 }), "id"),
+        ("get_api_reference", json!({ "topic": "gears" }), "topic"),
     ] {
         let result = client.call(tool, arguments).await;
         assert_eq!(result.is_error, Some(true));
         let text = &result.content[0].as_text().unwrap().text;
         assert!(text.contains(hint), "{text}");
     }
+
+    // Empty arguments succeed for parameterless tools.
+    let cleared = client.call("clear_annotations", json!({})).await;
+    assert_ne!(cleared.is_error, Some(true));
+    let reference = client.call("get_api_reference", json!({})).await;
+    assert_ne!(reference.is_error, Some(true));
 }

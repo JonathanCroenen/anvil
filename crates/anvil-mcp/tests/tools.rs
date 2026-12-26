@@ -43,7 +43,7 @@ fn param<'a>(design: &'a Value, name: &str) -> &'a Value {
 
 #[tokio::test]
 async fn api_reference_has_the_workflow_and_the_scripting_api() {
-    let result = server(None).get_api_reference().await.unwrap();
+    let result = server(None).get_api_reference(defaults()).await.unwrap();
     let text = &result.content[0].as_text().unwrap().text;
     assert!(text.contains(anvil_cad::scripting_api_reference()));
     let tools = AnvilMcpServer::new(&McpConfig::default());
@@ -128,6 +128,83 @@ async fn load_script_file_reads_from_disk() {
 }
 
 #[tokio::test]
+async fn load_script_file_rejects_non_js_large_and_non_regular_files() {
+    let server = server(None);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("script_safety");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Non-.js file (e.g., .env) must be rejected without echoing its contents.
+    let env_file = dir.join(".env");
+    std::fs::write(&env_file, "SECRET_API_TOKEN=super_secret_value\n").unwrap();
+    let message = error(
+        server
+            .load_script_file(Parameters(LoadScriptFileRequest {
+                path: env_file.to_str().unwrap().into(),
+                params: None,
+            }))
+            .await,
+    );
+    assert!(message.contains(".js"), "{message}");
+    assert!(!message.contains("super_secret_value"), "{message}");
+
+    // Oversized .js file (> 2 MiB) must be rejected.
+    let big_file = dir.join("huge.js");
+    std::fs::write(&big_file, vec![b' '; 2 * 1024 * 1024 + 1]).unwrap();
+    let message = error(
+        server
+            .load_script_file(Parameters(LoadScriptFileRequest {
+                path: big_file.to_str().unwrap().into(),
+                params: None,
+            }))
+            .await,
+    );
+    assert!(message.contains("size limit"), "{message}");
+
+    // Directory with .js extension must be rejected.
+    let dir_js = dir.join("folder.js");
+    std::fs::create_dir_all(&dir_js).unwrap();
+    let message = error(
+        server
+            .load_script_file(Parameters(LoadScriptFileRequest {
+                path: dir_js.to_str().unwrap().into(),
+                params: None,
+            }))
+            .await,
+    );
+    assert!(message.contains("regular file"), "{message}");
+
+    // Non-regular device file via symlink must be rejected without hanging or OOM.
+    #[cfg(unix)]
+    {
+        let zero_link = dir.join("zero.js");
+        std::os::unix::fs::symlink("/dev/zero", &zero_link).unwrap();
+        let message = error(
+            server
+                .load_script_file(Parameters(LoadScriptFileRequest {
+                    path: zero_link.to_str().unwrap().into(),
+                    params: None,
+                }))
+                .await,
+        );
+        assert!(message.contains("regular file"), "{message}");
+    }
+
+    // Uppercase .JS extension is accepted.
+    let upper_js = dir.join("PLATE.JS");
+    std::fs::write(&upper_js, PLATE).unwrap();
+    let design = json(
+        server
+            .load_script_file(Parameters(LoadScriptFileRequest {
+                path: upper_js.to_str().unwrap().into(),
+                params: None,
+            }))
+            .await,
+    );
+    assert_eq!(design["name"], "plate");
+}
+
+#[tokio::test]
 async fn update_params_merges_or_resets() {
     let server = loaded(PLATE).await;
     let update = async |params: &[(&str, f64)], reset_others| {
@@ -157,6 +234,38 @@ async fn update_params_merges_or_resets() {
     assert!(message.contains("widht") && message.contains("width"));
     let state = json(server.get_state(defaults()).await);
     assert_eq!(values(&state["assembly"]), [80.0, 9.0]);
+}
+
+#[tokio::test]
+async fn design_params_are_normalized_so_warnings_do_not_repeat() {
+    let server = server(None);
+    let initial = json(
+        server
+            .set_script(Parameters(SetScriptRequest {
+                script: PLATE.into(),
+                params: Some(
+                    [("widht".to_string(), 10.0), ("width".to_string(), 500.0)].into(),
+                ),
+            }))
+            .await,
+    );
+    let warnings = initial["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+
+    let state = json(server.get_state(defaults()).await);
+    assert_eq!(state["params"], json!({ "width": 80.0 }));
+
+    let updated = json(
+        server
+            .update_params(Parameters(UpdateParamsRequest {
+                params: [("height".to_string(), 8.0)].into(),
+                reset_others: None,
+            }))
+            .await,
+    );
+    assert!(updated.get("warnings").is_none(), "{updated}");
+    assert_eq!(param(&updated, "width")["value"], 80.0);
+    assert_eq!(param(&updated, "height")["value"], 8.0);
 }
 
 #[tokio::test]
@@ -425,6 +534,40 @@ async fn simulation_accepts_an_override_and_rejects_bad_requests() {
     };
     let message = error(server.run_simulation(Parameters(bad_view)).await);
     assert!(message.contains("inside"));
+
+    // Providing both test_name and override_test must be rejected.
+    let both = RunSimulationRequest {
+        test_name: Some("rest".into()),
+        override_test: Some(SimTestDef::default()),
+        render_keyframes: Some(false),
+        ..Default::default()
+    };
+    let message = error(server.run_simulation(Parameters(both)).await);
+    assert!(
+        message.contains("test_name") && message.contains("override_test"),
+        "{message}"
+    );
+
+    // Out-of-range keyframe_count is rejected, even when render_keyframes is false.
+    for count in [0, 9] {
+        let bad_count = RunSimulationRequest {
+            keyframe_count: Some(count),
+            render_keyframes: Some(false),
+            ..Default::default()
+        };
+        let message = error(server.run_simulation(Parameters(bad_count)).await);
+        assert!(message.contains("keyframe_count"), "{message}");
+    }
+
+    // Non-divisible keyframe sheet dimensions must match the requested width x height exactly.
+    let exact = RunSimulationRequest {
+        keyframe_count: Some(8),
+        width: Some(501),
+        height: Some(501),
+        ..Default::default()
+    };
+    let (_, images) = unpack(server.run_simulation(Parameters(exact)).await);
+    assert_eq!(images[0].size, [501, 501]);
 }
 
 #[tokio::test]
@@ -458,8 +601,36 @@ async fn export_writes_stl_and_3mf() {
 
     let path = output_path("stand.model");
     assert!(error(export(&path, None, None).await).contains("format"));
-    json(export(&path, Some(ExportFormat::Stl), None).await);
-    assert!(path.exists());
+    assert!(error(export(&path, Some(ExportFormat::Stl), None).await).contains(".stl"));
+    assert!(!path.exists());
+
+    // Conflicting CAD extension and dotfiles are rejected even with explicit format.
+    let conflict = output_path("stand.3mf");
+    assert!(error(export(&conflict, Some(ExportFormat::Stl), None).await).contains(".stl"));
+    assert!(!conflict.exists());
+    let dotfile = output_path(".bashrc");
+    assert!(error(export(&dotfile, Some(ExportFormat::Stl), None).await).contains(".stl"));
+    assert!(!dotfile.exists());
+
+    // Extensionless stem with explicit format gets the matching extension appended.
+    let stem = output_path("stand_explicit");
+    let expected_stl = output_path("stand_explicit.stl");
+    let res = json(export(&stem, Some(ExportFormat::Stl), None).await);
+    assert_eq!(res["path"], expected_stl.to_str().unwrap());
+    assert!(expected_stl.exists());
+
+    // Trailing separators, missing file names and existing directories are rejected.
+    for bad in ["out/", ".", "..", "/"] {
+        let req = ExportModelRequest {
+            path: bad.into(),
+            format: Some(ExportFormat::Stl),
+            include_payloads: None,
+        };
+        assert!(server.export_model(Parameters(req)).await.is_err(), "{bad}");
+    }
+    let existing_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("export_dir_check.stl");
+    std::fs::create_dir_all(&existing_dir).unwrap();
+    assert!(export(&existing_dir, Some(ExportFormat::Stl), None).await.is_err());
 }
 
 #[tokio::test]

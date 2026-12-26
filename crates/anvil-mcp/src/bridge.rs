@@ -6,7 +6,8 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
-const TOTAL_TIMEOUT: Duration = Duration::from_millis(1500);
+const FAST_TIMEOUT: Duration = Duration::from_secs(2);
+const EVAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Why a command did not take effect in the GUI.
 #[derive(Debug, thiserror::Error)]
@@ -30,30 +31,63 @@ impl BridgeError {
     }
 }
 
-/// Sends [`BridgeCommand`]s to the GUI. Every call finishes within about 1.5 s, also when no GUI
-/// is running.
+/// Sends [`BridgeCommand`]s to the GUI. Connection attempts fail within 500 ms when no GUI is
+/// running; fast commands time out after 2 s, while commands that evaluate a script allow 15 s.
 #[derive(Debug, Clone)]
 pub struct BridgeClient {
-    agent: ureq::Agent,
+    fast_agent: ureq::Agent,
+    eval_agent: ureq::Agent,
     url: Option<String>,
+}
+
+fn build_agent(connect_timeout: Duration, total_timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        // The bridge is on this machine, so HTTP_PROXY and friends do not apply to it.
+        .proxy(None)
+        .timeout_connect(Some(connect_timeout))
+        .timeout_global(Some(total_timeout))
+        // Errors carry a `BridgeResponse` body as well.
+        .http_status_as_error(false)
+        // A GUI restart would leave dead connections in a pool.
+        .max_idle_connections(0)
+        .build()
+        .into()
+}
+
+fn command_timeout(command: &BridgeCommand) -> Duration {
+    match command {
+        BridgeCommand::SetScript { .. } | BridgeCommand::UpdateParams { .. } => EVAL_TIMEOUT,
+        BridgeCommand::Ping
+        | BridgeCommand::GetState
+        | BridgeCommand::SetSimResult { .. }
+        | BridgeCommand::ClearAnnotations => FAST_TIMEOUT,
+    }
 }
 
 impl BridgeClient {
     /// Client for the GUI on `port`, or one that never connects for `None`.
     pub fn new(port: Option<u16>) -> Self {
-        let config = ureq::Agent::config_builder()
-            // The bridge is on this machine, so HTTP_PROXY and friends do not apply to it.
-            .proxy(None)
-            .timeout_connect(Some(CONNECT_TIMEOUT))
-            .timeout_global(Some(TOTAL_TIMEOUT))
-            // Errors carry a `BridgeResponse` body as well.
-            .http_status_as_error(false)
-            // A GUI restart would leave dead connections in a pool.
-            .max_idle_connections(0)
-            .build();
+        Self::with_timeouts(port, CONNECT_TIMEOUT, FAST_TIMEOUT, EVAL_TIMEOUT)
+    }
+
+    fn with_timeouts(
+        port: Option<u16>,
+        connect_timeout: Duration,
+        fast_timeout: Duration,
+        eval_timeout: Duration,
+    ) -> Self {
         Self {
-            agent: config.into(),
+            fast_agent: build_agent(connect_timeout, fast_timeout),
+            eval_agent: build_agent(connect_timeout, eval_timeout),
             url: port.map(|port| format!("http://{}:{port}/command", Ipv4Addr::LOCALHOST)),
+        }
+    }
+
+    fn agent_for(&self, command: &BridgeCommand) -> &ureq::Agent {
+        if command_timeout(command) == EVAL_TIMEOUT {
+            &self.eval_agent
+        } else {
+            &self.fast_agent
         }
     }
 
@@ -65,7 +99,7 @@ impl BridgeClient {
         let Some(url) = self.url.clone() else {
             return Err(BridgeError::Disabled);
         };
-        let agent = self.agent.clone();
+        let agent = self.agent_for(&command).clone();
         let response =
             tokio::task::spawn_blocking(move || -> Result<BridgeResponse, ureq::Error> {
                 agent.post(&url).send_json(&command)?.body_mut().read_json()
@@ -87,12 +121,112 @@ impl BridgeClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anvil_core::{ContactMode, ParamOverrides, SimResult};
     use std::io::Write;
     use std::net::TcpListener;
     use std::time::Instant;
 
     async fn ping(port: Option<u16>) -> Result<Option<BridgeStateSnapshot>, BridgeError> {
         BridgeClient::new(port).send(BridgeCommand::Ping).await
+    }
+
+    #[test]
+    fn command_timeouts_give_eval_commands_more_time() {
+        assert_eq!(CONNECT_TIMEOUT, Duration::from_millis(500));
+        assert_eq!(command_timeout(&BridgeCommand::Ping), Duration::from_secs(2));
+        assert_eq!(
+            command_timeout(&BridgeCommand::GetState),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            command_timeout(&BridgeCommand::ClearAnnotations),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            command_timeout(&BridgeCommand::SetSimResult {
+                result: SimResult {
+                    test_name: "t".into(),
+                    duration_s: 0.1,
+                    contact_mode: ContactMode::Hybrid,
+                    passed: true,
+                    summary: String::new(),
+                    part_summaries: Vec::new(),
+                    tip_sweep: Vec::new(),
+                    interference_events: Vec::new(),
+                    min_observed_clearance_mm: None,
+                    keyframes: Vec::new(),
+                },
+                expected_design_hash: None,
+            }),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            command_timeout(&BridgeCommand::SetScript {
+                script: String::new(),
+                params: ParamOverrides::new(),
+            }),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            command_timeout(&BridgeCommand::UpdateParams {
+                params: ParamOverrides::new(),
+                expected_script_hash: None,
+            }),
+            Duration::from_secs(15)
+        );
+    }
+
+    #[tokio::test]
+    async fn eval_commands_wait_longer_than_fast_commands() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                std::thread::spawn(move || {
+                    let _ = std::io::Read::read(&mut stream, &mut [0; 4096]);
+                    std::thread::sleep(Duration::from_millis(300));
+                    let body = r#"{"status":"ok"}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                });
+            }
+        });
+
+        let client = BridgeClient::with_timeouts(
+            Some(port),
+            CONNECT_TIMEOUT,
+            Duration::from_millis(100),
+            Duration::from_millis(1500),
+        );
+        assert!(matches!(
+            client.send(BridgeCommand::Ping).await,
+            Err(BridgeError::Unreachable(_))
+        ));
+        assert!(
+            client
+                .send(BridgeCommand::SetScript {
+                    script: String::new(),
+                    params: ParamOverrides::new(),
+                })
+                .await
+                .is_ok()
+        );
+        assert!(
+            client
+                .send(BridgeCommand::UpdateParams {
+                    params: ParamOverrides::new(),
+                    expected_script_hash: None,
+                })
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]

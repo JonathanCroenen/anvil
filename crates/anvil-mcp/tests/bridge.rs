@@ -172,10 +172,20 @@ async fn design_changes_reach_the_gui() {
     let design = update_params(&server, &[("width", 50.0)], false).await;
     assert_eq!(design["bridge_synced"], true);
     let changes = gui.take_changes();
-    let [BridgeCommand::UpdateParams { params, .. }] = &changes[..] else {
+    let [
+        BridgeCommand::UpdateParams {
+            params,
+            expected_script_hash,
+        },
+    ] = &changes[..]
+    else {
         panic!("{changes:?}");
     };
     assert_eq!(*params, overrides(&[("height", 6.0), ("width", 50.0)]));
+    assert_eq!(
+        *expected_script_hash,
+        Some(anvil_core::script_fingerprint(PLATE))
+    );
 
     // A reset has to remove overrides, which only SetScript does.
     update_params(&server, &[("width", 30.0)], true).await;
@@ -227,7 +237,7 @@ async fn annotations_are_fetched_and_cleared() {
     assert!(state.get("gui_differs").is_none());
 
     gui.take_changes();
-    let cleared = json(server.clear_annotations().await);
+    let cleared = json(server.clear_annotations(defaults()).await);
     assert_eq!(cleared, json!({ "bridge_synced": true, "cleared": 1 }));
     let changes = gui.take_changes();
     assert!(matches!(changes[..], [BridgeCommand::ClearAnnotations]));
@@ -332,7 +342,104 @@ async fn tools_work_without_a_gui() {
     let design = update_params(&server, &[("width", 50.0)], false).await;
     assert_eq!(design["bridge_synced"], false);
     assert_eq!(get_state(&server, true).await["gui_connected"], false);
-    let cleared = json(server.clear_annotations().await);
+    let cleared = json(server.clear_annotations(defaults()).await);
     assert_eq!(cleared["bridge_synced"], false);
     assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn update_params_refuses_to_overwrite_edited_gui_script() {
+    let gui = MockGui::start();
+    let server = gui.server();
+    set_script(&server, PLATE, &[("height", 6.0)]).await;
+    let edited = PLATE.replace("assembly(\"plate\")", "assembly(\"user_edit\")");
+    gui.edit(|gui| gui.state.script = edited.clone());
+    gui.take_changes();
+
+    let request = UpdateParamsRequest {
+        params: overrides(&[("width", 50.0)]),
+        reset_others: Some(false),
+    };
+    let message = error(server.update_params(Parameters(request)).await);
+    assert!(
+        message.contains("get_state")
+            && message.contains("pull_from_gui")
+            && message.contains("set_script"),
+        "{message}"
+    );
+    assert!(gui.take_changes().is_empty());
+    assert_eq!(gui.gui.lock().unwrap().state.script, edited);
+}
+
+#[tokio::test]
+async fn rejected_clear_annotations_keeps_local_cache() {
+    let gui = MockGui::start();
+    let server = gui.server();
+    set_script(&server, PLATE, &[]).await;
+    gui.edit(|gui| gui.state.annotations.push(pin()));
+    let state = get_state(&server, false).await;
+    assert_eq!(state["annotations"], json!([pin()]));
+
+    gui.edit(|gui| gui.refusal = Some("busy".into()));
+    let cleared = json(server.clear_annotations(defaults()).await);
+    assert_eq!(
+        cleared,
+        json!({ "bridge_synced": false, "bridge_error": "busy", "cleared": 0 })
+    );
+
+    // Once the GUI goes away, the local cache must still hold the un-cleared annotation.
+    drop(gui);
+    let state = get_state(&server, false).await;
+    assert_eq!(state["gui_connected"], false);
+    assert_eq!(state["annotations"], json!([pin()]));
+}
+
+#[tokio::test]
+async fn read_only_tools_do_not_block_behind_slow_bridge_mutation() {
+    let http = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+    let port = http.server_addr().to_ip().unwrap().port();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let server_http = http.clone();
+    std::thread::spawn(move || {
+        let mut entered_tx = Some(entered_tx);
+        let mut count = 0usize;
+        for mut request in server_http.incoming_requests() {
+            let mut body = String::new();
+            let _ = request.as_reader().read_to_string(&mut body);
+            count += 1;
+            if count == 2 {
+                if let Some(tx) = entered_tx.take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            }
+            let response = tiny_http::Response::from_string(r#"{"status":"ok"}"#);
+            let _ = request.respond(response);
+        }
+    });
+
+    let mcp = server(Some(port));
+    set_script(&mcp, PLATE, &[]).await;
+
+    let slow_server = mcp.clone();
+    let slow_task = tokio::spawn(async move {
+        set_script(&slow_server, PLATE, &[("width", 60.0)]).await
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .expect("second set_script should reach bridge")
+        .unwrap();
+
+    // While set_script is waiting on the bridge HTTP call, measure must still complete promptly.
+    let measured = tokio::time::timeout(Duration::from_secs(2), mcp.measure(defaults()))
+        .await
+        .expect("measure should not block behind bridge I/O");
+    let measured = json(measured);
+    assert_eq!(measured["parts"].as_array().unwrap().len(), 1);
+
+    let _ = release_tx.send(());
+    let updated = slow_task.await.unwrap();
+    assert_eq!(updated["bridge_synced"], true);
+    http.unblock();
 }
