@@ -193,6 +193,14 @@ impl AnvilApp {
                     .is_some_and(|p| p.is_payload)
             })
         });
+        for (name, &user_op) in &self.user_part_opacity {
+            if let Some(op) = opacities.get_mut(name)
+                && *op > 0.0
+            {
+                *op = user_op.clamp(0.05, 1.0);
+            }
+        }
+        self.render_options.hidden_parts = self.user_hidden_parts.clone();
         self.render_options.part_opacity_overrides = Some(opacities);
         self.render_options.pose_overrides = Some(poses);
 

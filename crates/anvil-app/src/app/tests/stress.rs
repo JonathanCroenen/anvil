@@ -222,3 +222,78 @@ fn cad_settings_and_drawer_survive_param_edits_and_print_notes_pill_opens_drawer
     gui.frame();
     assert!(gui.app.drawer_open);
 }
+
+#[test]
+fn part_visibility_and_opacity_work_from_parts_tab_and_viewport_context_menu() {
+    let mut gui = Gui::new(POLE_JS);
+    gui.app.cad_drawer_tab = CadDrawerTab::Parts;
+    gui.frame();
+
+    // Hide & isolate via app controls, verify render_options reflects them and survives param edits.
+    gui.app.toggle_part_hidden("block");
+    gui.frame();
+    assert!(gui.app.render_options.hidden_parts.contains("block"));
+    assert!(gui.shows_text("1 hidden"));
+    assert!(gui.shows_text("Show All"));
+
+    gui.app.set_part_opacity("pole", 0.35);
+    gui.frame();
+    let ops = gui.app.render_options.part_opacity_overrides.as_ref().unwrap();
+    assert!((ops["pole"] - 0.35).abs() < 1e-4);
+
+    let mut params = anvil_core::ParamOverrides::new();
+    params.insert("h".into(), 120.0);
+    gui.mcp(BridgeCommand::UpdateParams {
+        params,
+        expected_script_hash: None,
+    });
+    gui.frame();
+    assert!(gui.app.render_options.hidden_parts.contains("block"));
+    assert!(
+        (gui.app
+            .render_options
+            .part_opacity_overrides
+            .as_ref()
+            .unwrap()["pole"]
+            - 0.35)
+            .abs()
+            < 1e-4
+    );
+
+    // Clicking Show All restores hidden parts cleanly.
+    gui.click_text("Show All");
+    assert!(gui.app.render_options.hidden_parts.is_empty());
+
+    // Open viewport right-click context menu on a part and hide/fade it.
+    gui.app.context_menu = Some(crate::app::ViewportContextMenu {
+        pos: egui::pos2(400.0, 300.0),
+        part: Some("block".into()),
+    });
+    gui.frame();
+    assert!(gui.shows_text("Hide Part"));
+    assert!(gui.shows_text("Isolate Part"));
+    gui.click_text("50%");
+    assert!(
+        (gui.app
+            .render_options
+            .part_opacity_overrides
+            .as_ref()
+            .unwrap()["block"]
+            - 0.5)
+            .abs()
+            < 1e-4
+    );
+    gui.click_text("Hide Part");
+    assert!(gui.app.render_options.hidden_parts.contains("block"));
+    assert!(gui.app.context_menu.is_none());
+
+    // Empty-space right-click context menu offers Unhide <part>.
+    gui.app.context_menu = Some(crate::app::ViewportContextMenu {
+        pos: egui::pos2(400.0, 300.0),
+        part: None,
+    });
+    gui.frame();
+    assert!(gui.shows_text("Unhide block"));
+    gui.click_text("Unhide block");
+    assert!(!gui.app.render_options.hidden_parts.contains("block"));
+}

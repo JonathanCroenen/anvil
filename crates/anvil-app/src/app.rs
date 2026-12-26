@@ -24,7 +24,7 @@ use anvil_sim::LiveSim;
 use anyhow::{Context, Result};
 use eframe::egui;
 use glam::Vec3;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -150,6 +150,13 @@ enum Commit {
     Superseded,
 }
 
+/// Open right-click context menu anchored inside the 3D viewport.
+#[derive(Debug, Clone)]
+pub(crate) struct ViewportContextMenu {
+    pub pos: egui::Pos2,
+    pub part: Option<String>,
+}
+
 pub struct AnvilApp {
     pub(crate) mode: WorkspaceMode,
     /// Whether the collapsible contextual inspector drawer is open.
@@ -246,8 +253,11 @@ pub struct AnvilApp {
     pub(crate) assembly_guides: Vec<[Vec3; 2]>,
     preview_highlight: Option<String>,
 
-    // Viewport interaction tools
+    // Viewport interaction tools & per-part visibility/opacity
     pub(crate) active_tool: ViewportTool,
+    pub(crate) user_hidden_parts: BTreeSet<String>,
+    pub(crate) user_part_opacity: BTreeMap<String, f32>,
+    pub(crate) context_menu: Option<ViewportContextMenu>,
     pub(crate) inspect_hit: Option<PickHit>,
     pub(crate) measure_a: Option<PickHit>,
     pub(crate) measure_b: Option<PickHit>,
@@ -460,6 +470,9 @@ impl AnvilApp {
             preview_highlight: None,
 
             active_tool: ViewportTool::Inspect,
+            user_hidden_parts: BTreeSet::new(),
+            user_part_opacity: BTreeMap::new(),
+            context_menu: None,
             inspect_hit: None,
             measure_a: None,
             measure_b: None,
@@ -518,6 +531,7 @@ impl AnvilApp {
         self.render_options.stress_fields = None;
         self.render_options.part_opacity_overrides = None;
         self.assembly_guides.clear();
+        self.context_menu = None;
 
         let mut preserve_step_camera = false;
         match self.mode {
@@ -534,6 +548,7 @@ impl AnvilApp {
                 self.pose_source = PoseSource::Design;
                 self.sync_section_plane();
                 self.sync_build_preview();
+                self.sync_part_visibility();
             }
             WorkspaceMode::Print => {
                 if entering_mode {
@@ -550,6 +565,7 @@ impl AnvilApp {
                 self.render_options.overhang_angle_deg = self.print_overhang_deg;
                 self.active_tool = ViewportTool::Inspect;
                 self.refresh_print_plate();
+                self.sync_part_visibility();
                 if refit_camera {
                     self.fit_print_bed_camera();
                 }
@@ -577,6 +593,7 @@ impl AnvilApp {
                     self.show_live_sim();
                     self.live_playing = true;
                 }
+                self.sync_part_visibility();
             }
             WorkspaceMode::Stress => {
                 if entering_mode {
@@ -616,6 +633,111 @@ impl AnvilApp {
         if refit_camera && !preserve_step_camera {
             self.fit_camera();
         }
+    }
+
+    pub(crate) fn sync_part_visibility(&mut self) {
+        self.render_options.hidden_parts = self.user_hidden_parts.clone();
+        match self.mode {
+            WorkspaceMode::Cad | WorkspaceMode::Print | WorkspaceMode::Physics => {
+                self.render_options.part_opacity_overrides = if self.user_part_opacity.is_empty() {
+                    None
+                } else {
+                    Some(self.user_part_opacity.clone())
+                };
+            }
+            WorkspaceMode::Stress => self.sync_stress_heatmap(),
+            WorkspaceMode::Assembly => self.sync_build_preview(),
+        }
+    }
+
+    pub(crate) fn toggle_part_hidden(&mut self, name: &str) {
+        if !self.user_hidden_parts.remove(name) {
+            self.user_hidden_parts.insert(name.to_owned());
+        }
+        self.sync_part_visibility();
+    }
+
+    pub(crate) fn set_part_hidden(&mut self, name: &str, hidden: bool) {
+        if hidden {
+            self.user_hidden_parts.insert(name.to_owned());
+        } else {
+            self.user_hidden_parts.remove(name);
+        }
+        self.sync_part_visibility();
+    }
+
+    pub(crate) fn is_part_isolated(&self, name: &str) -> bool {
+        self.assembly.parts.len() > 1
+            && !self.user_hidden_parts.contains(name)
+            && self
+                .assembly
+                .parts
+                .iter()
+                .filter(|p| p.name != name)
+                .all(|p| self.user_hidden_parts.contains(&p.name))
+    }
+
+    pub(crate) fn isolate_part(&mut self, name: &str) {
+        if self.is_part_isolated(name) {
+            self.user_hidden_parts.clear();
+        } else {
+            self.user_hidden_parts = self
+                .assembly
+                .parts
+                .iter()
+                .filter(|p| p.name != name)
+                .map(|p| p.name.clone())
+                .collect();
+            self.user_hidden_parts.remove(name);
+        }
+        self.sync_part_visibility();
+    }
+
+    pub(crate) fn effective_part_opacity(&self, name: &str) -> f32 {
+        if self.mode == WorkspaceMode::Stress
+            && let Some(&op) = self.stress_part_opacity.get(name)
+        {
+            return op;
+        }
+        if let Some(&op) = self.user_part_opacity.get(name) {
+            return op;
+        }
+        if self.mode == WorkspaceMode::Stress
+            && let Some(op) = self
+                .render_options
+                .part_opacity_overrides
+                .as_ref()
+                .and_then(|m| m.get(name).copied())
+        {
+            return op;
+        }
+        1.0
+    }
+
+    pub(crate) fn set_part_opacity(&mut self, name: &str, opacity: f32) {
+        let clamped = opacity.clamp(0.05, 1.0);
+        if self.mode == WorkspaceMode::Stress {
+            self.stress_part_opacity.insert(name.to_owned(), clamped);
+            self.sync_stress_heatmap();
+            return;
+        }
+        if clamped >= 0.995 {
+            self.user_part_opacity.remove(name);
+        } else {
+            self.user_part_opacity.insert(name.to_owned(), clamped);
+        }
+        self.sync_part_visibility();
+    }
+
+    pub(crate) fn show_all_parts(&mut self) {
+        self.user_hidden_parts.clear();
+        self.sync_part_visibility();
+    }
+
+    pub(crate) fn reset_part_opacity(&mut self) {
+        self.user_part_opacity.clear();
+        self.stress_part_opacity.clear();
+        self.sync_part_visibility();
     }
 
     fn sync_physics_stage(&mut self) {
@@ -1043,6 +1165,23 @@ impl AnvilApp {
             self.build_step = 0;
             self.assembly_autoplay = false;
             self.live_motors_enabled = false;
+            self.user_hidden_parts.clear();
+            self.user_part_opacity.clear();
+            self.context_menu = None;
+        } else {
+            let asm = &self.assembly;
+            self.user_hidden_parts
+                .retain(|name| asm.part_by_name(name).is_some());
+            self.user_part_opacity
+                .retain(|name, _| asm.part_by_name(name).is_some());
+            if self
+                .context_menu
+                .as_ref()
+                .and_then(|m| m.part.as_deref())
+                .is_some_and(|name| asm.part_by_name(name).is_none())
+            {
+                self.context_menu = None;
+            }
         }
         self.reset_stress(switched);
 
@@ -1725,10 +1864,21 @@ impl AnvilApp {
                 }
             }
 
-            if view.response.clicked() && !section_gizmo_active {
+            if view.response.secondary_clicked()
+                && let Some(pos) = view.response.interact_pointer_pos()
+            {
+                let hit = view.pick(&self.assembly, &self.render_options);
+                self.context_menu = Some(ViewportContextMenu {
+                    pos,
+                    part: hit.map(|h| h.part_name),
+                });
+            } else if view.response.clicked() && !section_gizmo_active {
+                self.context_menu = None;
                 let hit = view.pick(&self.assembly, &self.render_options);
                 let ray_dir = view.pointer_ray.map(|(_, d)| d);
                 self.handle_viewport_click(&ctx, hit, ray_dir);
+            } else if view.response.dragged() {
+                self.context_menu = None;
             } else if view.response.hovered() && !view.response.dragged() {
                 let hover_pos = view.response.hover_pos();
                 if hover_pos != self.last_hover_pos || self.camera != prev_camera {
@@ -1779,6 +1929,9 @@ impl AnvilApp {
 
         // Mode-specific floating viewport controls & info cards
         self.draw_viewport_docks(&ctx, viewport_rect);
+
+        // Right-click part visibility & opacity context menu inside the 3D viewport
+        self.draw_viewport_context_menu(&ctx, viewport_rect);
 
         // File / Export modal windows
         self.draw_dialogs(&ctx);

@@ -782,3 +782,214 @@ pub(crate) fn draw_colorbar(ui: &mut egui::Ui, width: f32) {
         });
     });
 }
+
+impl AnvilApp {
+    /// Draws the right-click part visibility & opacity context menu anchored in the 3D viewport.
+    pub(crate) fn draw_viewport_context_menu(
+        &mut self,
+        ctx: &egui::Context,
+        viewport_rect: Rect,
+    ) {
+        let Some(menu) = self.context_menu.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.context_menu = None;
+            return;
+        }
+
+        // Keep the floating menu safely inside the viewport bounds.
+        let menu_w = 224.0;
+        let menu_h = 220.0;
+        let clamped_pos = Pos2::new(
+            menu.pos
+                .x
+                .clamp(viewport_rect.left() + 8.0, (viewport_rect.right() - menu_w - 8.0).max(viewport_rect.left() + 8.0)),
+            menu.pos
+                .y
+                .clamp(viewport_rect.top() + 8.0, (viewport_rect.bottom() - menu_h - 8.0).max(viewport_rect.top() + 8.0)),
+        );
+
+        let mut close_menu = false;
+        let area_resp = egui::Area::new(egui::Id::unique("anvil_viewport_context_menu"))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .fixed_pos(clamped_pos)
+            .interactable(true)
+            .show(ctx, |ui| {
+                floating_card_frame().show(ui, |ui| {
+                    ui.set_width(menu_w);
+                    ui.spacing_mut().item_spacing.y = 5.0;
+
+                    if let Some(part_name) = &menu.part {
+                        let part_color = self.assembly.part_by_name(part_name).map(|p| {
+                            Color32::from_rgb(
+                                (p.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                (p.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                (p.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                            )
+                        });
+                        ui.horizontal(|ui| {
+                            if let Some(col) = part_color {
+                                let (rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                                ui.painter().rect_filled(rect, CornerRadius::same(3), col);
+                            }
+                            ui.label(
+                                RichText::new(part_name)
+                                    .size(13.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                        });
+                        ui.separator();
+
+                        if context_menu_item(ui, "Hide Part") {
+                            self.set_part_hidden(part_name, true);
+                            close_menu = true;
+                        }
+                        if self.assembly.parts.len() > 1 {
+                            let iso_label = if self.is_part_isolated(part_name) {
+                                "Show All Parts"
+                            } else {
+                                "Isolate Part"
+                            };
+                            if context_menu_item(ui, iso_label) {
+                                self.isolate_part(part_name);
+                                close_menu = true;
+                            }
+                        }
+
+                        let mut opacity_pct =
+                            (self.effective_part_opacity(part_name) * 100.0).round() as u32;
+                        ui.add_space(2.0);
+                        ui.label(RichText::new("Opacity").size(11.0).color(TEXT_MUTED));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for (label, pct) in [("100%", 100_u32), ("50%", 50), ("20%", 20)] {
+                                let active = opacity_pct.abs_diff(pct) <= 3;
+                                if ui
+                                    .selectable_label(active, RichText::new(label).small())
+                                    .clicked()
+                                {
+                                    self.set_part_opacity(part_name, pct as f32 / 100.0);
+                                    opacity_pct = pct;
+                                }
+                            }
+                        });
+                        ui.spacing_mut().slider_width = menu_w - 58.0;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut opacity_pct, 10..=100)
+                                    .suffix("%")
+                                    .clamping(egui::SliderClamping::Edits),
+                            )
+                            .changed()
+                        {
+                            self.set_part_opacity(part_name, opacity_pct as f32 / 100.0);
+                        }
+
+                        ui.separator();
+                        let highlighted =
+                            self.render_options.highlight_part.as_deref() == Some(part_name.as_str());
+                        if context_menu_item(
+                            ui,
+                            if highlighted {
+                                "Clear Highlight"
+                            } else {
+                                "Highlight Part"
+                            },
+                        ) {
+                            self.render_options.highlight_part = if highlighted {
+                                None
+                            } else {
+                                Some(part_name.clone())
+                            };
+                            close_menu = true;
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("Viewport")
+                                .size(12.5)
+                                .strong()
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.separator();
+                        if context_menu_item(ui, "Fit View") {
+                            self.fit_camera();
+                            close_menu = true;
+                        }
+                        if context_menu_item(
+                            ui,
+                            if self.render_options.show_grid {
+                                "Hide Grid"
+                            } else {
+                                "Show Grid"
+                            },
+                        ) {
+                            self.render_options.show_grid = !self.render_options.show_grid;
+                            close_menu = true;
+                        }
+                        if context_menu_item(
+                            ui,
+                            if self.render_options.show_payloads {
+                                "Hide Payloads"
+                            } else {
+                                "Show Payloads"
+                            },
+                        ) {
+                            self.render_options.show_payloads = !self.render_options.show_payloads;
+                            close_menu = true;
+                        }
+                    }
+
+                    if !self.user_hidden_parts.is_empty() {
+                        ui.separator();
+                        let hidden_list: Vec<String> =
+                            self.user_hidden_parts.iter().cloned().collect();
+                        if context_menu_item(
+                            ui,
+                            &format!("Show All Parts ({} hidden)", hidden_list.len()),
+                        ) {
+                            self.show_all_parts();
+                            close_menu = true;
+                        }
+                        for name in hidden_list.iter().take(5) {
+                            if context_menu_item(ui, &format!("Unhide {name}")) {
+                                self.set_part_hidden(name, false);
+                                close_menu = true;
+                            }
+                        }
+                    }
+                    if (!self.user_part_opacity.is_empty() || !self.stress_part_opacity.is_empty())
+                        && context_menu_item(ui, "Reset All Opacity")
+                    {
+                        self.reset_part_opacity();
+                        close_menu = true;
+                    }
+                });
+            });
+
+        // Close if the user clicked anywhere outside the menu.
+        let clicked_outside = ctx.input(|i| {
+            (i.pointer.primary_pressed() || i.pointer.secondary_pressed())
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| !area_resp.response.rect.contains(p))
+        });
+        if close_menu || clicked_outside {
+            self.context_menu = None;
+        }
+    }
+}
+
+fn context_menu_item(ui: &mut egui::Ui, label: &str) -> bool {
+    ui.add_sized(
+        [ui.available_width(), 24.0],
+        egui::Button::new(RichText::new(label).size(12.0).color(TEXT_PRIMARY))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(5)),
+    )
+    .clicked()
+}

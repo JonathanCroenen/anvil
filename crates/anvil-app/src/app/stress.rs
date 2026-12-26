@@ -271,6 +271,7 @@ impl AnvilApp {
                 .map(|field| BTreeMap::from([(run.inputs.part.clone(), field)]))
         });
 
+        self.render_options.hidden_parts = self.user_hidden_parts.clone();
         // Compute per-part opacity overrides so internal high-stress parts are clearly visible!
         if let Some(run) = self
             .stress_run

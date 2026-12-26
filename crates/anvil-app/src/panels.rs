@@ -527,6 +527,37 @@ impl AnvilApp {
         egui::ScrollArea::vertical()
             .id_salt("parts_scroll")
             .show(ui, |ui| {
+                if !self.user_hidden_parts.is_empty() || !self.user_part_opacity.is_empty() {
+                    studio_card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let hidden_n = self.user_hidden_parts.len();
+                            let faded_n = self.user_part_opacity.len();
+                            let summary = match (hidden_n, faded_n) {
+                                (h, 0) => format!("{h} hidden"),
+                                (0, f) => format!("{f} translucent"),
+                                (h, f) => format!("{h} hidden · {f} translucent"),
+                            };
+                            ui.label(RichText::new(summary).small().color(AMBER));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if !self.user_part_opacity.is_empty()
+                                        && ui.small_button("Reset Opacity").clicked()
+                                    {
+                                        self.reset_part_opacity();
+                                    }
+                                    if !self.user_hidden_parts.is_empty()
+                                        && ui.small_button("Show All").clicked()
+                                    {
+                                        self.show_all_parts();
+                                    }
+                                },
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                }
+
                 section_label(ui, &format!("Printable Parts ({})", printable.len()));
                 ui.add_space(4.0);
                 for part in printable {
@@ -587,6 +618,9 @@ impl AnvilApp {
 
     fn draw_part_card(&mut self, ui: &mut egui::Ui, part: &Part) {
         let is_highlighted = self.render_options.highlight_part.as_deref() == Some(&part.name);
+        let is_hidden = self.user_hidden_parts.contains(&part.name);
+        let is_isolated = self.is_part_isolated(&part.name);
+        let mut opacity_pct = (self.effective_part_opacity(&part.name) * 100.0).round() as u32;
         let border = if is_highlighted {
             Stroke::new(1.5, ACCENT)
         } else {
@@ -606,12 +640,21 @@ impl AnvilApp {
                         (part.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
                         (part.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
                     );
+                    let swatch_draw = if is_hidden {
+                        swatch_color.gamma_multiply(0.35)
+                    } else {
+                        swatch_color
+                    };
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
                     ui.painter()
-                        .rect_filled(rect, CornerRadius::same(3), swatch_color);
+                        .rect_filled(rect, CornerRadius::same(3), swatch_draw);
 
-                    let name_btn =
-                        ui.selectable_label(is_highlighted, RichText::new(&part.name).strong());
+                    let name_text = if is_hidden {
+                        RichText::new(&part.name).strong().color(TEXT_MUTED)
+                    } else {
+                        RichText::new(&part.name).strong()
+                    };
+                    let name_btn = ui.selectable_label(is_highlighted, name_text);
                     if name_btn.clicked() {
                         self.render_options.highlight_part = if is_highlighted {
                             None
@@ -643,6 +686,45 @@ impl AnvilApp {
                     .color(TEXT_SECONDARY),
                 );
                 draw_collider_badge(ui, &part.stats.collider_kind);
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let vis_label = if is_hidden { "Show" } else { "Hide" };
+                    if ui
+                        .selectable_label(is_hidden, RichText::new(vis_label).small())
+                        .on_hover_text("Toggle part visibility in the 3D viewport")
+                        .clicked()
+                    {
+                        self.toggle_part_hidden(&part.name);
+                    }
+                    if self.assembly.parts.len() > 1 {
+                        let iso_label = if is_isolated { "All" } else { "Isolate" };
+                        if ui
+                            .selectable_label(is_isolated, RichText::new(iso_label).small())
+                            .on_hover_text("Hide all other parts (click again to restore)")
+                            .clicked()
+                        {
+                            self.isolate_part(&part.name);
+                        }
+                    }
+                    if !is_hidden {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().slider_width = 76.0;
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut opacity_pct, 10..=100)
+                                        .suffix("%")
+                                        .clamping(egui::SliderClamping::Edits),
+                                )
+                                .on_hover_text("Part opacity in the 3D viewport")
+                                .changed()
+                            {
+                                self.set_part_opacity(&part.name, opacity_pct as f32 / 100.0);
+                            }
+                        });
+                    }
+                });
             })
             .response;
 
