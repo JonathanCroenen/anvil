@@ -36,6 +36,8 @@ pub struct EvalLimits {
     /// Memory available to JavaScript values. Geometry is limited by triangle count instead.
     pub memory_bytes: usize,
     pub timeout: Duration,
+    /// Whether `importStl()` and `import3mf()` may read local mesh files.
+    pub allow_file_imports: bool,
 }
 
 impl Default for EvalLimits {
@@ -43,6 +45,7 @@ impl Default for EvalLimits {
         Self {
             memory_bytes: 128 * 1024 * 1024,
             timeout: Duration::from_secs(10),
+            allow_file_imports: true,
         }
     }
 }
@@ -51,6 +54,7 @@ impl Default for EvalLimits {
 pub struct Host {
     /// Cancelled when the time limit is reached.
     pub exec: Arc<ExecutionContext>,
+    pub allow_file_imports: bool,
     pub overrides: ParamOverrides,
     pub assembly: RefCell<Assembly>,
     pub assembly_declared: Cell<bool>,
@@ -231,6 +235,7 @@ fn run(
 ) -> Result<Assembly> {
     let host = Rc::new(Host {
         exec: Arc::clone(exec),
+        allow_file_imports: limits.allow_file_imports,
         overrides: overrides.clone(),
         assembly: RefCell::new(Assembly {
             name: "assembly".into(),
@@ -267,6 +272,7 @@ fn install(ctx: &Ctx<'_>, host: &Rc<Host>) -> rquickjs::Result<()> {
     let globals = ctx.globals();
     define(&globals, host, "", bindings::GLOBALS)?;
     define(&globals, host, "", assembly::GLOBALS)?;
+    bindings::install_props(&globals, host)?;
 
     let console = Object::new(ctx.clone())?;
     for level in ["log", "info", "warn", "error", "debug"] {
@@ -412,6 +418,9 @@ fn shadowed_builtin(message: &str) -> Option<&'static str> {
     }
     let mut words = message.split(|c: char| !c.is_alphanumeric() && c != '_');
     words.find_map(|word| {
+        if word == "props" {
+            return Some("props");
+        }
         let builtins = bindings::GLOBALS.iter().chain(assembly::GLOBALS);
         builtins
             .map(|(usage, _)| entry_name(usage))

@@ -3,11 +3,14 @@
 use crate::args::Args;
 use crate::gears::{self, RackSpec, SpurGearSpec};
 use crate::geom::{Profile2D, Solid};
+use crate::import;
 use crate::runtime::{Host, HostRef, LiveProfileVertices, LiveTriangles};
+use anyhow::ensure;
 use glam::{DVec2, DVec3};
 use manifold3d::JoinType;
 use rquickjs::class::{JsClass, Readable, Trace, Tracer};
 use rquickjs::function::{Constructor, Rest, This};
+use rquickjs::object::Property;
 use rquickjs::{Class, Ctx, Function, IntoJs, JsLifetime, Object, Result, Value};
 use std::rc::Rc;
 
@@ -304,7 +307,122 @@ pub const GLOBALS: &[Entry] = &[
     ("hull(...solids)", |a| {
         solid(a, Ok(Solid::hull_all(&a.solids()?)))
     }),
+    ("importStl(path)", |a| {
+        let path = a.string(0, "path")?;
+        if !a.host.allow_file_imports {
+            return Err(a.error("file imports are disabled in this sandbox"));
+        }
+        solid(a, import::import_stl(&path, &a.host.exec))
+    }),
+    ("import3mf(path)", |a| {
+        let path = a.string(0, "path")?;
+        if !a.host.allow_file_imports {
+            return Err(a.error("file imports are disabled in this sandbox"));
+        }
+        solid(a, import::import_3mf(&path, &a.host.exec))
+    }),
 ];
+
+pub const PROPS_METHODS: &[Entry] = &[
+    ("phone()", |a| solid(a, prop_phone())),
+    ("tablet()", |a| solid(a, prop_tablet())),
+    ("sodaCan()", |a| solid(a, prop_soda_can())),
+    ("aaBattery()", |a| solid(a, prop_aa_battery())),
+    ("bearing608()", |a| solid(a, prop_bearing_608())),
+    ("m3Bolt(length_mm?)", |a| {
+        let length_mm = a.opt_number(0, "length_mm")?.unwrap_or(12.0);
+        solid(a, prop_m3_bolt(length_mm))
+    }),
+    ("creditCard()", |a| solid(a, prop_credit_card())),
+];
+
+/// Installs the frozen, read-only `props` reference-solid namespace onto `globals`.
+pub fn install_props<'js>(globals: &Object<'js>, host: &Rc<Host>) -> Result<()> {
+    let ctx = globals.ctx();
+    let props = Object::new(ctx.clone())?;
+    define(&props, host, "props.", PROPS_METHODS)?;
+    let object_ctor: Object = globals.get("Object")?;
+    let freeze: Function = object_ctor.get("freeze")?;
+    let _: Value = freeze.call((props.clone(),))?;
+    globals.prop("props", Property::from(props).enumerable())
+}
+
+/// Smartphone reference slab (75 × 8.5 × 155 mm, rounded screen corners, centered on XY, Z >= 0).
+fn prop_phone() -> anyhow::Result<Solid> {
+    Profile2D::rounded_rect(75.0, 155.0, 8.0, None)?
+        .extrude(8.5, None, 0.0, DVec2::ONE)?
+        .rotate(90.0, 0.0, 0.0)
+        .center_xy()?
+        .place_on_z(0.0)
+}
+
+/// Tablet reference slab (180 × 7 × 250 mm, rounded screen corners, centered on XY, Z >= 0).
+fn prop_tablet() -> anyhow::Result<Solid> {
+    Profile2D::rounded_rect(180.0, 250.0, 10.0, None)?
+        .extrude(7.0, None, 0.0, DVec2::ONE)?
+        .rotate(90.0, 0.0, 0.0)
+        .center_xy()?
+        .place_on_z(0.0)
+}
+
+/// Standard 355 ml beverage can (Ø66 × 122 mm with tapered neck and recessed base, centered on XY, Z >= 0).
+fn prop_soda_can() -> anyhow::Result<Solid> {
+    Profile2D::polygon(&[
+        [0.0, 0.0],
+        [27.0, 0.0],
+        [33.0, 7.0],
+        [33.0, 106.0],
+        [27.0, 122.0],
+        [0.0, 122.0],
+    ])?
+    .revolve(None, 360.0)
+}
+
+/// AA cell (Ø14.5 × 50.5 mm including positive button terminal, centered on XY, Z >= 0).
+fn prop_aa_battery() -> anyhow::Result<Solid> {
+    Profile2D::polygon(&[
+        [0.0, 0.0],
+        [7.25, 0.0],
+        [7.25, 49.0],
+        [2.75, 49.0],
+        [2.75, 50.5],
+        [0.0, 50.5],
+    ])?
+    .revolve(None, 360.0)
+}
+
+/// Standard 608 bearing (OD 22 mm, ID 8 mm, height 7 mm, centered on XY, Z >= 0).
+fn prop_bearing_608() -> anyhow::Result<Solid> {
+    let outer = Profile2D::circle(11.0, None)?;
+    let bore = Profile2D::circle(4.0, None)?;
+    outer
+        .subtract_all(&[bore])
+        .extrude(7.0, None, 0.0, DVec2::ONE)
+}
+
+/// M3 socket head cap screw (shank Ø3 × `length_mm` + head Ø5.5 × 3 mm on top, centered on XY, Z >= 0).
+fn prop_m3_bolt(length_mm: f64) -> anyhow::Result<Solid> {
+    ensure!(
+        length_mm.is_finite() && length_mm > 0.0,
+        "`length_mm` must be greater than 0, got {length_mm}"
+    );
+    Profile2D::polygon(&[
+        [0.0, 0.0],
+        [1.5, 0.0],
+        [1.5, length_mm],
+        [2.75, length_mm],
+        [2.75, length_mm + 3.0],
+        [0.0, length_mm + 3.0],
+    ])?
+    .revolve(None, 360.0)
+}
+
+/// ISO/IEC 7810 ID-1 card (85.6 × 53.98 × 0.76 mm, 3.18 mm corner radius, centered on XY, Z >= 0).
+fn prop_credit_card() -> anyhow::Result<Solid> {
+    Solid::rounded_box(85.6, 53.98, 0.76, 3.18, None)?
+        .center_xy()?
+        .place_on_z(0.0)
+}
 
 fn union_with_this<'js>(a: &Args<'js>) -> Result<Value<'js>> {
     let mut solids = vec![a.this_solid()?];

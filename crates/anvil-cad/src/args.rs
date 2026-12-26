@@ -107,6 +107,17 @@ impl<'js> Checked<'js> {
             .ok_or_else(|| self.expected("an array of finite numbers"))
     }
 
+    fn strings(&self) -> Parsed<Vec<String>> {
+        self.value
+            .as_array()
+            .and_then(|a| {
+                a.iter::<Value>()
+                    .map(|v| v.ok()?.as_string()?.to_string().ok())
+                    .collect()
+            })
+            .ok_or_else(|| self.expected("an array of strings"))
+    }
+
     fn vector<const N: usize>(&self) -> Parsed<[f64; N]> {
         self.numbers()
             .ok()
@@ -386,6 +397,10 @@ impl<'js> Opts<'js> {
 
     pub fn string(&self, key: &str) -> Result<Option<String>> {
         self.read(key, Checked::string)
+    }
+
+    pub fn strings(&self, key: &str) -> Result<Option<Vec<String>>> {
+        self.read(key, Checked::strings)
     }
 
     pub fn numbers(&self, key: &str) -> Result<Option<Vec<f64>>> {

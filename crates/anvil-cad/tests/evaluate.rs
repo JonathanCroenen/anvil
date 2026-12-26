@@ -4,8 +4,8 @@ use anvil_cad::{
     EvalLimits, evaluate_script, evaluate_script_with_limits, scripting_api_reference,
 };
 use anvil_core::{
-    Assembly, ColliderHint, ContactMode, JointKind, ParamOverrides, Part, export_stl_bytes,
-    export_threemf_bytes,
+    Assembly, ColliderHint, ContactMode, ExportFormat, JointKind, ParamOverrides, Part,
+    export_assembly, export_stl_bytes, export_threemf_bytes,
 };
 use glam::Vec3;
 use std::io::{Cursor, Read};
@@ -382,9 +382,10 @@ fn reference_documents_every_function_and_its_example_runs() {
         const methods = (o) => list(Object.getPrototypeOf(o)).map((n) => "." + n);
         const builtins = ["rect", "circle", "polygon", "roundedRect", "regularPolygon", "box", "cube", "roundedBox",
           "chamferedBox", "cylinder", "cone", "sphere", "torus", "hexNut", "countersunkHole", "spurGear", "rack",
-          "union", "hull", "param", "assembly"];
+          "union", "hull", "importStl", "import3mf", "param", "assembly"];
         for (const n of builtins) if (typeof globalThis[n] !== "function") throw new Error("missing " + n);
-        throw new Error("NAMES " + [...builtins, ...methods(cube(1)), ...methods(circle(1)), ...methods(assembly())].join(" ") + " END");
+        const propNames = list(props).map((n) => "props." + n);
+        throw new Error("NAMES " + [...builtins, ...propNames, ...methods(cube(1)), ...methods(circle(1)), ...methods(assembly())].join(" ") + " END");
         "#,
     );
     let names = names
@@ -990,4 +991,505 @@ fn test_expectations_are_parsed_and_validated() {
             );
         }
     }
+}
+
+#[test]
+fn bom_and_build_steps_are_authored_and_validated() {
+    let a = eval(
+        r#"
+        assembly("widget")
+          .step("Press bearing into base", {
+            parts: ["base"],
+            instruction: "Press the 608 bearing flush into the central bore.",
+            hardware: ["1x 608 bearing"],
+          })
+          .bom("M3x12 SHCS", 4, { spec: "DIN 912", notes: "stainless" })
+          .bom("608 bearing", 1)
+          .part("base", box(40, 40, 10))
+          .part("cap", box(40, 40, 4).translate(0, 0, 10))
+          .step("Attach cap", {
+            parts: ["base", "cap"],
+            instruction: "Fasten the cap to the base using four M3 bolts.",
+          });
+        "#,
+    );
+    assert_sound(&a);
+    assert_eq!(a.bom.len(), 2);
+    assert_eq!(a.bom[0].name, "M3x12 SHCS");
+    assert_eq!(a.bom[0].qty, 4);
+    assert_eq!(a.bom[0].spec.as_deref(), Some("DIN 912"));
+    assert_eq!(a.bom[0].notes.as_deref(), Some("stainless"));
+    assert_eq!(a.bom[1].name, "608 bearing");
+    assert_eq!(a.bom[1].qty, 1);
+    assert_eq!(a.bom[1].spec, None);
+    assert_eq!(a.bom[1].notes, None);
+
+    assert_eq!(a.build_steps.len(), 2);
+    assert_eq!(a.build_steps[0].title, "Press bearing into base");
+    assert_eq!(a.build_steps[0].parts, vec!["base"]);
+    assert_eq!(a.build_steps[0].hardware, vec!["1x 608 bearing"]);
+    assert_eq!(a.build_steps[1].title, "Attach cap");
+    assert_eq!(a.build_steps[1].parts, vec!["base", "cap"]);
+    assert!(a.build_steps[1].hardware.is_empty());
+
+    let guide = a.build_guide_markdown();
+    assert!(guide.contains("M3x12 SHCS"), "{guide}");
+    assert!(guide.contains("Press bearing into base"), "{guide}");
+
+    let bad_cases: &[(&str, &[&str])] = &[
+        (
+            "assembly().part('a', cube(1)).bom('', 1);",
+            &["bom(\"\")", "`name` must not be empty"],
+        ),
+        (
+            "assembly().part('a', cube(1)).bom('   ', 1);",
+            &["`name` must not be empty"],
+        ),
+        (
+            "assembly().part('a', cube(1)).bom('M3 bolt', 0);",
+            &["bom(\"M3 bolt\")", "`qty`", ">= 1"],
+        ),
+        (
+            "assembly().part('a', cube(1)).bom('M3 bolt', -2);",
+            &["`qty`"],
+        ),
+        (
+            "assembly().part('a', cube(1)).bom('M3 bolt', 1.5);",
+            &["`qty`"],
+        ),
+        (
+            "assembly().part('a', cube(1)).bom('M3 bolt', 2, { vendor: 'acme' });",
+            &["unknown option `vendor`"],
+        ),
+        (
+            "assembly().part('a', cube(1)).step('', { parts: ['a'], instruction: 'do it' });",
+            &["`title` must not be empty"],
+        ),
+        (
+            "assembly().part('a', cube(1)).step('s', { parts: ['a'], instruction: '  ' });",
+            &["`instruction` must not be empty"],
+        ),
+        (
+            "assembly().part('a', cube(1)).step('s', { parts: ['a'] });",
+            &["`instruction` is required"],
+        ),
+        (
+            "assembly().part('a', cube(1)).step('s', { instruction: 'do it' });",
+            &["`parts` is required"],
+        ),
+        (
+            "assembly().part('a', cube(1)).step('s', { parts: [''], instruction: 'do it' });",
+            &["`parts[0]` must not be empty"],
+        ),
+        (
+            "assembly().part('a', cube(1)).step('s', { parts: ['missing'], instruction: 'do it' });",
+            &["step(\"s\")", "part \"missing\" is not a part"],
+        ),
+        (
+            "assembly().part('a', cube(1)).step('s', { parts: ['a'], instruction: 'do it', hardware: [''] });",
+            &["`hardware[0]` must not be empty"],
+        ),
+        (
+            "assembly().part('a', cube(1)).step('s', { parts: ['a'], instruction: 'do it', extra: 1 });",
+            &["unknown option `extra`"],
+        ),
+    ];
+    for (script, expected) in bad_cases {
+        let message = eval_err(script);
+        for text in *expected {
+            assert!(
+                message.contains(text),
+                "{text:?} is missing for {script:?}:\n{message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn import_stl_and_3mf_roundtrip_and_boolean_subtract() {
+    let dir = std::env::temp_dir().join(format!(
+        "anvil_cad_import_test_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Build a 2-part assembly (30x20x10 block + 10x10x10 cube = 7000 mm^3) and export both STL and 3MF.
+    let src = eval(
+        r#"
+        assembly("roundtrip_src")
+          .part("block", box(30, 20, 10))
+          .part("post", cube(10).translate(40, 0, 0));
+        "#,
+    );
+    let stl_path = dir.join("export.stl");
+    let threemf_path = dir.join("export.3mf");
+    let ascii_path = dir.join("ascii_box.stl");
+
+    export_assembly(&src, &stl_path, ExportFormat::Stl, false).unwrap();
+    export_assembly(&src, &threemf_path, ExportFormat::ThreeMf, false).unwrap();
+
+    // Also write an ASCII STL (20x20x10 box = 4000 mm^3).
+    let ascii_stl = r#"solid box20
+  facet normal 0 0 -1
+    outer loop
+      vertex 0 0 0
+      vertex 0 20 0
+      vertex 20 20 0
+    endloop
+  endfacet
+  facet normal 0 0 -1
+    outer loop
+      vertex 0 0 0
+      vertex 20 20 0
+      vertex 20 0 0
+    endloop
+  endfacet
+  facet normal 0 0 1
+    outer loop
+      vertex 0 0 10
+      vertex 20 20 10
+      vertex 0 20 10
+    endloop
+  endfacet
+  facet normal 0 0 1
+    outer loop
+      vertex 0 0 10
+      vertex 20 0 10
+      vertex 20 20 10
+    endloop
+  endfacet
+  facet normal 0 -1 0
+    outer loop
+      vertex 0 0 0
+      vertex 20 0 0
+      vertex 20 0 10
+    endloop
+  endfacet
+  facet normal 0 -1 0
+    outer loop
+      vertex 0 0 0
+      vertex 20 0 10
+      vertex 0 0 10
+    endloop
+  endfacet
+  facet normal 0 1 0
+    outer loop
+      vertex 0 20 0
+      vertex 20 20 10
+      vertex 20 20 0
+    endloop
+  endfacet
+  facet normal 0 1 0
+    outer loop
+      vertex 0 20 0
+      vertex 0 20 10
+      vertex 20 20 10
+    endloop
+  endfacet
+  facet normal -1 0 0
+    outer loop
+      vertex 0 0 0
+      vertex 0 0 10
+      vertex 0 20 10
+    endloop
+  endfacet
+  facet normal -1 0 0
+    outer loop
+      vertex 0 0 0
+      vertex 0 20 10
+      vertex 0 20 0
+    endloop
+  endfacet
+  facet normal 1 0 0
+    outer loop
+      vertex 20 0 0
+      vertex 20 20 10
+      vertex 20 0 10
+    endloop
+  endfacet
+  facet normal 1 0 0
+    outer loop
+      vertex 20 0 0
+      vertex 20 20 0
+      vertex 20 20 10
+    endloop
+  endfacet
+endsolid box20
+"#;
+    std::fs::write(&ascii_path, ascii_stl).unwrap();
+
+    let script = format!(
+        r#"
+        const hole = cylinder(4, 14, 64).translate(15, 10, -2);
+        const fromStl = importStl({stl}).sub(hole);
+        const from3mf = import3mf({tmf}).sub(hole);
+        const fromAscii = importStl({ascii}).sub(box(4, 4, 14).translate(8, 8, -2));
+        assembly("reimported")
+          .part("from_stl", fromStl)
+          .part("from_3mf", from3mf)
+          .part("from_ascii", fromAscii);
+        "#,
+        stl = serde_json::to_string(&stl_path.to_string_lossy().as_ref()).unwrap(),
+        tmf = serde_json::to_string(&threemf_path.to_string_lossy().as_ref()).unwrap(),
+        ascii = serde_json::to_string(&ascii_path.to_string_lossy().as_ref()).unwrap(),
+    );
+
+    let reimported = eval(&script);
+    assert_sound(&reimported);
+
+    let expected_drilled = 7000.0 - std::f64::consts::PI * 16.0 * 10.0;
+    let stl_vol = part(&reimported, "from_stl").stats.volume_mm3;
+    let tmf_vol = part(&reimported, "from_3mf").stats.volume_mm3;
+    let ascii_vol = part(&reimported, "from_ascii").stats.volume_mm3;
+
+    assert!(
+        (stl_vol - expected_drilled).abs() < 2.0,
+        "stl_vol={stl_vol} expected={expected_drilled}"
+    );
+    assert!(
+        (tmf_vol - expected_drilled).abs() < 2.0,
+        "tmf_vol={tmf_vol} expected={expected_drilled}"
+    );
+    assert!((stl_vol - tmf_vol).abs() < 1e-2, "{stl_vol} vs {tmf_vol}");
+    assert!(
+        (ascii_vol - 3840.0).abs() < 1e-2,
+        "ascii_vol={ascii_vol} expected=3840"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_3mf_applies_transforms_units_custom_rels_and_components() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let dir = std::env::temp_dir().join(format!(
+        "anvil_cad_3mf_xform_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("transformed.3mf");
+
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default();
+        zip.start_file("_rels/.rels", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="r1" Target="/Custom/scene.model" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
+</Relationships>"#,
+        )
+        .unwrap();
+
+        // Unit is centimeter -> 1x2x1 unit box becomes 10x20x10 mm (2000 mm^3).
+        // Component wrapper shifts it by +2 cm (+20 mm) in X.
+        // Build instantiates two items: one at identity, one rotated 90 deg about Z and shifted +5 cm in Y.
+        let model_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="centimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+    <object id="1" type="model">
+      <mesh>
+        <vertices>
+          <vertex x="0" y="0" z="0"/>
+          <vertex x="1" y="0" z="0"/>
+          <vertex x="1" y="2" z="0"/>
+          <vertex x="0" y="2" z="0"/>
+          <vertex x="0" y="0" z="1"/>
+          <vertex x="1" y="0" z="1"/>
+          <vertex x="1" y="2" z="1"/>
+          <vertex x="0" y="2" z="1"/>
+        </vertices>
+        <triangles>
+          <triangle v1="0" v2="2" v3="1"/>
+          <triangle v1="0" v2="3" v3="2"/>
+          <triangle v1="4" v2="5" v3="6"/>
+          <triangle v1="4" v2="6" v3="7"/>
+          <triangle v1="0" v2="1" v3="5"/>
+          <triangle v1="0" v2="5" v3="4"/>
+          <triangle v1="2" v2="3" v3="7"/>
+          <triangle v1="2" v2="7" v3="6"/>
+          <triangle v1="0" v2="4" v3="7"/>
+          <triangle v1="0" v2="7" v3="3"/>
+          <triangle v1="1" v2="2" v3="6"/>
+          <triangle v1="1" v2="6" v3="5"/>
+        </triangles>
+      </mesh>
+    </object>
+    <object id="2" type="model">
+      <components>
+        <component objectid="1" transform="1 0 0 0 1 0 0 0 1 2 0 0"/>
+      </components>
+    </object>
+  </resources>
+  <build>
+    <item objectid="2"/>
+    <item objectid="1" transform="0 1 0 -1 0 0 0 0 1 0 5 0"/>
+  </build>
+</model>"#;
+        zip.start_file("Custom/scene.model", opts).unwrap();
+        zip.write_all(model_xml.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+    std::fs::write(&path, cursor.into_inner()).unwrap();
+
+    let script = format!(
+        "assembly('xform').part('m', import3mf({p}));",
+        p = serde_json::to_string(&path.to_string_lossy().as_ref()).unwrap()
+    );
+    let a = eval(&script);
+    assert_sound(&a);
+    let m = part(&a, "m");
+    // Two disjoint 10x20x10 mm blocks -> 4000 mm^3 total.
+    assert!(
+        (m.stats.volume_mm3 - 4000.0).abs() < 1e-2,
+        "vol={}",
+        m.stats.volume_mm3
+    );
+    // Item 1: X=[20,30], Y=[0,20], Z=[0,10].
+    // Item 2 (90° CCW in XY: (x,y)->(-y,x), then +50 in Y): X=[-20,0], Y=[50,60], Z=[0,10].
+    assert_close(m.stats.bounds_mm.min[0], -20.0, 1e-3);
+    assert_close(m.stats.bounds_mm.max[0], 30.0, 1e-3);
+    assert_close(m.stats.bounds_mm.min[1], 0.0, 1e-3);
+    assert_close(m.stats.bounds_mm.max[1], 60.0, 1e-3);
+    assert_close(m.stats.bounds_mm.min[2], 0.0, 1e-3);
+    assert_close(m.stats.bounds_mm.max[2], 10.0, 1e-3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_sandbox_and_error_handling() {
+    let dir = std::env::temp_dir().join(format!(
+        "anvil_cad_import_errs_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let sandbox = EvalLimits {
+        allow_file_imports: false,
+        ..EvalLimits::default()
+    };
+    for script in [
+        "importStl('/nonexistent/file.stl');",
+        "import3mf('/nonexistent/file.3mf');",
+    ] {
+        let err = evaluate_script_with_limits(script, &ParamOverrides::new(), &sandbox)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("file imports are disabled in this sandbox"),
+            "{err}"
+        );
+    }
+
+    // Directory path is rejected.
+    let dir_script = format!(
+        "importStl({});",
+        serde_json::to_string(&dir.to_string_lossy().as_ref()).unwrap()
+    );
+    assert!(eval_err(&dir_script).contains("not a regular file"));
+
+    // Truncated binary STL is rejected.
+    let bad_stl = dir.join("truncated.stl");
+    let mut bad_bytes = vec![0u8; 100];
+    bad_bytes[80..84].copy_from_slice(&5u32.to_le_bytes());
+    std::fs::write(&bad_stl, bad_bytes).unwrap();
+    let bad_stl_script = format!(
+        "importStl({});",
+        serde_json::to_string(&bad_stl.to_string_lossy().as_ref()).unwrap()
+    );
+    assert!(eval_err(&bad_stl_script).contains("size mismatch"));
+
+    // Invalid ZIP is rejected by import3mf.
+    let bad_3mf = dir.join("not_a_zip.3mf");
+    std::fs::write(&bad_3mf, b"not a zip file").unwrap();
+    let bad_3mf_script = format!(
+        "import3mf({});",
+        serde_json::to_string(&bad_3mf.to_string_lossy().as_ref()).unwrap()
+    );
+    assert!(eval_err(&bad_3mf_script).contains("valid 3MF ZIP archive"));
+
+    // Tilde expansion resolves against HOME.
+    if let Some(home) = std::env::var_os("HOME") {
+        let err = eval_err("importStl('~/__anvil_nonexistent_mesh_98765__.stl');");
+        assert!(
+            err.contains(&home.to_string_lossy().into_owned()),
+            "expected expanded HOME in error: {err}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn staging_props_dimensions_placement_immutability_and_readonly() {
+    let a = eval(
+        r#"
+        const phone = props.phone();
+        const phoneDrilled = phone.translate(0, 0, 10).sub(cylinder(5, 30, { centered: true }).translate(0, 0, 50));
+
+        // Verify props is frozen and read-only.
+        if (!Object.isFrozen(props)) throw new Error("props must be frozen");
+        let threwProp = false;
+        try { props.phone = () => cube(1); } catch (e) { threwProp = true; }
+        if (!threwProp) throw new Error("mutating props.phone should throw");
+        let threwAdd = false;
+        try { props.extra = 1; } catch (e) { threwAdd = true; }
+        if (!threwAdd) throw new Error("adding property to props should throw");
+        let threwGlobal = false;
+        try { globalThis.props = {}; } catch (e) { threwGlobal = true; }
+        if (!threwGlobal) throw new Error("reassigning globalThis.props should throw");
+
+        assembly("props_test")
+          .payload("phone", phone, { mass_g: 200 })
+          .payload("phone_drilled", phoneDrilled, { mass_g: 190 })
+          .payload("tablet", props.tablet(), { mass_g: 480 })
+          .payload("can", props.sodaCan(), { mass_g: 380 })
+          .payload("aa", props.aaBattery(), { mass_g: 23 })
+          .payload("bearing", props.bearing608(), { mass_g: 12 })
+          .payload("bolt12", props.m3Bolt(), { mass_g: 1.5 })
+          .payload("bolt20", props.m3Bolt(20), { mass_g: 2.0 })
+          .payload("card", props.creditCard(), { mass_g: 5 });
+        "#,
+    );
+    assert_sound(&a);
+
+    let check_prop = |name: &str, expected_size: [f32; 3]| {
+        let p = part(&a, name);
+        let b = &p.stats.bounds_mm;
+        for (i, exp) in expected_size.into_iter().enumerate() {
+            assert_close(p.stats.size_mm[i], exp, 0.05);
+        }
+        // Centered on XY, resting on Z = 0.
+        assert_close(0.5 * (b.min[0] + b.max[0]), 0.0, 0.02);
+        assert_close(0.5 * (b.min[1] + b.max[1]), 0.0, 0.02);
+        assert_close(b.min[2], 0.0, 1e-4);
+    };
+
+    check_prop("phone", [75.0, 8.5, 155.0]);
+    check_prop("tablet", [180.0, 7.0, 250.0]);
+    check_prop("can", [66.0, 66.0, 122.0]);
+    check_prop("aa", [14.5, 14.5, 50.5]);
+    check_prop("bearing", [22.0, 22.0, 7.0]);
+    check_prop("bolt12", [5.5, 5.5, 15.0]);
+    check_prop("bolt20", [5.5, 5.5, 23.0]);
+    check_prop("card", [85.6, 53.98, 0.76]);
+
+    // 608 bearing has an 8 mm ID bore: volume = pi * (11^2 - 4^2) * 7.
+    let expected_bearing_vol = std::f64::consts::PI * (121.0 - 16.0) * 7.0;
+    let bearing_vol = part(&a, "bearing").stats.volume_mm3;
+    assert!(
+        (bearing_vol - expected_bearing_vol).abs() < 5.0,
+        "bearing_vol={bearing_vol} expected={expected_bearing_vol}"
+    );
+
+    // Original phone was untouched by `.translate().sub()`.
+    assert!(part(&a, "phone_drilled").stats.volume_mm3 < part(&a, "phone").stats.volume_mm3);
+
+    // Invalid m3Bolt length is rejected.
+    assert!(eval_err("props.m3Bolt(0);").contains("`length_mm`"));
+    assert!(eval_err("props.m3Bolt(-5);").contains("`length_mm`"));
 }

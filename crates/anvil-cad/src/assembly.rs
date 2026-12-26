@@ -5,8 +5,8 @@ use crate::bindings::{Entry, define, script_class};
 use crate::geom::{Solid, rotation_xyz_deg};
 use crate::runtime::HostRef;
 use anvil_core::{
-    Assembly, ColliderHint, JointDef, JointKind, Material, MotionExpectation, ParamDef,
-    ParamOverrides, Part, PartStats, Pose, PushDef, SimTestDef,
+    Assembly, AssemblyStep, BomItem, ColliderHint, JointDef, JointKind, Material,
+    MotionExpectation, ParamDef, ParamOverrides, Part, PartStats, Pose, PushDef, SimTestDef,
 };
 use anyhow::{Result as AnyResult, bail, ensure};
 use glam::DQuat;
@@ -61,6 +61,8 @@ pub const ASSEMBLY_METHODS: &[Entry] = &[
         add_joint,
     ),
     ("test(name, opts?)", add_test),
+    ("bom(name, qty, { spec?, notes? }?)", add_bom),
+    ("step(title, { parts, instruction, hardware? })", add_step),
 ];
 
 fn param<'js>(a: &Args<'js>) -> Result<Value<'js>> {
@@ -485,6 +487,60 @@ fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
     Ok(a.this.clone())
 }
 
+fn add_bom<'js>(a: &Args<'js>) -> Result<Value<'js>> {
+    let name = a.string(0, "name")?;
+    let qty = a.count(1, "qty")?;
+    let keys = &["spec", "notes"];
+    let o = a.opts(2, &format!("bom({name:?})"), keys)?;
+    if name.trim().is_empty() {
+        return Err(o.error("`name` must not be empty"));
+    }
+    if qty < 1 {
+        return Err(o.error(format!("`qty` must be a positive integer >= 1, got {qty}")));
+    }
+    let item = BomItem {
+        name,
+        qty,
+        spec: o.string("spec")?,
+        notes: o.string("notes")?,
+    };
+    a.host.assembly.borrow_mut().bom.push(item);
+    Ok(a.this.clone())
+}
+
+fn add_step<'js>(a: &Args<'js>) -> Result<Value<'js>> {
+    let title = a.string(0, "title")?;
+    let keys = &["parts", "instruction", "hardware"];
+    let o = a.opts(1, &format!("step({title:?})"), keys)?;
+    if title.trim().is_empty() {
+        return Err(o.error("`title` must not be empty"));
+    }
+    let instruction = o.require("instruction", o.string("instruction")?)?;
+    if instruction.trim().is_empty() {
+        return Err(o.error("`instruction` must not be empty"));
+    }
+    let parts = o.require("parts", o.strings("parts")?)?;
+    for (i, part) in parts.iter().enumerate() {
+        if part.trim().is_empty() {
+            return Err(o.error(format!("`parts[{i}]` must not be empty")));
+        }
+    }
+    let hardware = o.strings("hardware")?.unwrap_or_default();
+    for (i, item) in hardware.iter().enumerate() {
+        if item.trim().is_empty() {
+            return Err(o.error(format!("`hardware[{i}]` must not be empty")));
+        }
+    }
+    let step = AssemblyStep {
+        title,
+        instruction,
+        parts,
+        hardware,
+    };
+    a.host.assembly.borrow_mut().build_steps.push(step);
+    Ok(a.this.clone())
+}
+
 /// Resolves names between parts, joints and tests, which may be declared in any order.
 pub fn finish(mut assembly: Assembly, overrides: &ParamOverrides) -> AnyResult<Assembly> {
     ensure!(
@@ -528,6 +584,11 @@ pub fn finish(mut assembly: Assembly, overrides: &ParamOverrides) -> AnyResult<A
         }
         for exp in &test.expect {
             require_part(format!("test({:?})", test.name), "expect part", &exp.part)?;
+        }
+    }
+    for step in &assembly.build_steps {
+        for part_name in &step.parts {
+            require_part(format!("step({:?})", step.title), "part", part_name)?;
         }
     }
 

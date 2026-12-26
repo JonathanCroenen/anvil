@@ -1,7 +1,8 @@
 # Anvil CAD scripting reference
 
-Scripts are plain JavaScript (ES2023, strict mode, no imports, no file or network access, no
-async). A script reads its parameters with `param()`, builds solids, and ends with one
+Scripts are plain JavaScript (ES2023, strict mode, no module imports, no network access, no
+async; local STL/3MF meshes may be read via `importStl()` and `import3mf()` when file imports are
+enabled). A script reads its parameters with `param()`, builds solids, and ends with one
 `assembly()` chain. `console.log()` output is shown when the script fails.
 
 ## Conventions
@@ -101,6 +102,37 @@ collider ignores interior bores, so make shaft holes with `bore` or hub-only `.s
 `union(list)` call is much faster than a chain. Let cutters stick out of the surface by about
 0.1 mm so that no thin skin is left.
 
+## Mesh imports
+
+- `importStl(path)` loads a binary or ASCII STL file (up to 25 MiB, `~/` home expansion supported),
+  welds coincident vertices on a 1e-5 mm grid, and returns a watertight `Solid`. Throws if the
+  mesh is empty, non-manifold, or file imports are disabled in the sandbox
+- `import3mf(path)` loads a 3MF archive (up to 25 MiB, `~/` home expansion supported), applies any
+  3×4 `<item transform="...">` matrices and unit scaling, unions all build objects, and returns a
+  watertight `Solid`
+
+Imported solids support every `Solid` method (`.translate()`, `.rotate()`, `.subtract()`,
+`.bounds()`, etc.).
+
+## Staging props (`props`)
+
+The read-only `props` global object provides realistic reference solids for payloads, clearances,
+and in-use staging. Every prop is centered on XY and rests on `z = 0`, and returns an immutable
+`Solid`:
+
+- `props.phone()` — smartphone rounded slab (`75 × 8.5 × 155 mm`; typical payload `mass_g: 200`)
+- `props.tablet()` — tablet rounded slab (`180 × 7 × 250 mm`; typical payload `mass_g: 480`)
+- `props.sodaCan()` — 355 ml beverage can (`Ø66 × 122 mm` with tapered neck; typical payload
+  `mass_g: 380` full)
+- `props.aaBattery()` — AA cell (`Ø14.5 × 50.5 mm` with positive button; typical payload
+  `mass_g: 23`)
+- `props.bearing608()` — 608 skateboard/3D-printer bearing (`OD 22 mm, ID 8 mm, height 7 mm`;
+  typical payload `mass_g: 12`)
+- `props.m3Bolt(length_mm?)` — M3 socket head cap screw (default `length_mm` is `12`; head
+  `Ø5.5 × 3 mm` atop shank `Ø3 × length_mm`; typical payload `mass_g: 1.5`)
+- `props.creditCard()` — ISO/IEC 7810 ID-1 card (`85.6 × 53.98 × 0.76 mm` with 3.18 mm rounded
+  corners; typical payload `mass_g: 5`)
+
 ## Assembly
 
 `assembly(name?)` starts the assembly and is called once. Its methods can be chained.
@@ -152,6 +184,15 @@ is simulated but not printed, such as a phone. Options:
   motion assertions checked against each named part (bounds must be non-negative, at least one
   bound is required, and `min <= max`). Any failed assertion fails the test, e.g.
   `expect: [{ part: "gear_driven", min_rotation_deg: 45 }]`
+
+`.bom(name, qty, { spec?, notes? }?)` adds an off-the-shelf hardware item to the assembly bill of
+materials and returns the assembly for chaining. `name` must be non-empty and `qty` must be a
+positive integer (`>= 1`).
+
+`.step(title, { parts, instruction, hardware? })` adds one step to the assembly build guide and
+returns the assembly for chaining. `title` and `instruction` must be non-empty, `parts` is an
+array of non-empty part names (every named part must exist in the assembly), and optional
+`hardware` is an array of non-empty hardware item descriptions.
 
 ## Example
 

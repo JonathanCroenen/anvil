@@ -8,6 +8,7 @@ mod assembly;
 mod bindings;
 pub mod gears;
 pub mod geom;
+mod import;
 mod runtime;
 
 pub use runtime::{EvalLimits, evaluate_script, evaluate_script_with_limits};
