@@ -115,6 +115,8 @@ pub fn run_simulation(
         tip_sweep,
         interference_events: monitor.events,
         min_observed_clearance_mm: monitor.min_clearance.map(|(d, _, _)| d),
+        warnings: Vec::new(),
+        expectation_failures: Vec::new(),
         keyframes,
     })
 }

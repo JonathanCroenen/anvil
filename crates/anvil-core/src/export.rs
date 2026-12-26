@@ -1,12 +1,16 @@
 use crate::mesh::MeshData;
-use crate::types::Assembly;
+use crate::types::{Assembly, Part, Pose};
 use anyhow::{Context, Result, bail};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
 use std::path::Path;
-use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+/// Default gap (mm) between parts when packing onto a print plate.
+pub const DEFAULT_PRINT_SPACING_MM: f32 = 6.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -16,15 +20,118 @@ pub enum ExportFormat {
     ThreeMf,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportLayout {
+    /// Keep parts in their designed assembled poses.
+    #[default]
+    Assembled,
+    /// Drop every part flat onto `Z = 0` and shelf-pack side-by-side for direct slicing.
+    Print,
+}
+
+/// Computes world poses that drop every selected part flat onto `Z = 0` (preserving its
+/// orientation) and shelf-pack them side-by-side centered around the XY origin.
+pub fn compute_print_layout_poses(
+    assembly: &Assembly,
+    include_payloads: bool,
+    spacing_mm: f32,
+) -> BTreeMap<String, Pose> {
+    let spacing = if spacing_mm.is_finite() && spacing_mm >= 0.0 {
+        spacing_mm
+    } else {
+        DEFAULT_PRINT_SPACING_MM
+    };
+    let mut items: Vec<(&Part, [f32; 3], [f32; 3])> = assembly
+        .parts
+        .iter()
+        .filter(|p| include_payloads || !p.is_payload)
+        .map(|p| {
+            let bounds = p.mesh.transformed(p.initial_pose.to_mat4()).bounds();
+            (p, bounds.min, bounds.size())
+        })
+        .collect();
+
+    if items.is_empty() {
+        return BTreeMap::new();
+    }
+
+    // Sort tallest-Y / largest footprint first for tidy shelf packing.
+    items.sort_by(|a, b| {
+        b.2[1]
+            .total_cmp(&a.2[1])
+            .then_with(|| b.2[0].total_cmp(&a.2[0]))
+            .then_with(|| a.0.name.cmp(&b.0.name))
+    });
+
+    let total_area: f32 = items.iter().map(|(_, _, s)| (s[0] + spacing) * (s[1] + spacing)).sum();
+    let max_width = items.iter().map(|(_, _, s)| s[0]).fold(0.0_f32, f32::max);
+    let target_row_width = total_area.sqrt().max(max_width);
+
+    let mut placements: Vec<(&Part, [f32; 3])> = Vec::with_capacity(items.len());
+    let mut cursor_x = 0.0_f32;
+    let mut cursor_y = 0.0_f32;
+    let mut row_depth = 0.0_f32;
+    let mut used_width = 0.0_f32;
+
+    for (part, min_pt, size) in items {
+        if cursor_x > 0.0 && cursor_x + size[0] > target_row_width {
+            cursor_x = 0.0;
+            cursor_y += row_depth + spacing;
+            row_depth = 0.0;
+        }
+        let delta = [cursor_x - min_pt[0], cursor_y - min_pt[1], -min_pt[2]];
+        placements.push((part, delta));
+        cursor_x += size[0] + spacing;
+        used_width = used_width.max(cursor_x - spacing);
+        row_depth = row_depth.max(size[1]);
+    }
+    let used_depth = cursor_y + row_depth;
+    let center_x = 0.5 * used_width;
+    let center_y = 0.5 * used_depth;
+
+    let mut poses = BTreeMap::new();
+    for (part, delta) in placements {
+        let mut pose = part.initial_pose;
+        pose.position[0] += delta[0] - center_x;
+        pose.position[1] += delta[1] - center_y;
+        pose.position[2] += delta[2];
+        poses.insert(part.name.clone(), pose);
+    }
+    poses
+}
+
 pub fn export_assembly(
     assembly: &Assembly,
     path: &Path,
     format: ExportFormat,
     include_payloads: bool,
 ) -> Result<usize> {
+    export_assembly_with_layout(
+        assembly,
+        path,
+        format,
+        include_payloads,
+        ExportLayout::Assembled,
+        DEFAULT_PRINT_SPACING_MM,
+    )
+}
+
+pub fn export_assembly_with_layout(
+    assembly: &Assembly,
+    path: &Path,
+    format: ExportFormat,
+    include_payloads: bool,
+    layout: ExportLayout,
+    spacing_mm: f32,
+) -> Result<usize> {
     let bytes = match format {
-        ExportFormat::Stl => export_stl_bytes(assembly, include_payloads)?,
-        ExportFormat::ThreeMf => export_threemf_bytes(assembly, include_payloads)?,
+        ExportFormat::Stl => {
+            export_stl_bytes_with_layout(assembly, include_payloads, layout, spacing_mm)?
+        }
+        ExportFormat::ThreeMf => {
+            export_threemf_bytes_with_layout(assembly, include_payloads, layout, spacing_mm)?
+        }
     };
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -37,11 +144,34 @@ pub fn export_assembly(
 
 /// Writes binary STL combining all selected parts in world coordinates (mm).
 pub fn export_stl_bytes(assembly: &Assembly, include_payloads: bool) -> Result<Vec<u8>> {
+    export_stl_bytes_with_layout(
+        assembly,
+        include_payloads,
+        ExportLayout::Assembled,
+        DEFAULT_PRINT_SPACING_MM,
+    )
+}
+
+/// Writes binary STL combining all selected parts using the requested export layout.
+pub fn export_stl_bytes_with_layout(
+    assembly: &Assembly,
+    include_payloads: bool,
+    layout: ExportLayout,
+    spacing_mm: f32,
+) -> Result<Vec<u8>> {
+    let print_poses = matches!(layout, ExportLayout::Print)
+        .then(|| compute_print_layout_poses(assembly, include_payloads, spacing_mm));
     let meshes: Vec<MeshData> = assembly
         .parts
         .iter()
         .filter(|p| include_payloads || !p.is_payload)
-        .map(|p| p.mesh.transformed(p.initial_pose.to_mat4()))
+        .map(|p| {
+            let pose = print_poses
+                .as_ref()
+                .and_then(|map| map.get(&p.name).copied())
+                .unwrap_or(p.initial_pose);
+            p.mesh.transformed(pose.to_mat4())
+        })
         .collect();
 
     let total_tris: u32 = meshes.iter().try_fold(0u32, |acc, m| {
@@ -109,6 +239,23 @@ pub fn export_stl_bytes(assembly: &Assembly, include_payloads: bool) -> Result<V
 
 /// Writes a valid 3MF archive preserving individual named objects, materials, and sRGB colors.
 pub fn export_threemf_bytes(assembly: &Assembly, include_payloads: bool) -> Result<Vec<u8>> {
+    export_threemf_bytes_with_layout(
+        assembly,
+        include_payloads,
+        ExportLayout::Assembled,
+        DEFAULT_PRINT_SPACING_MM,
+    )
+}
+
+/// Writes a valid 3MF archive using the requested export layout.
+pub fn export_threemf_bytes_with_layout(
+    assembly: &Assembly,
+    include_payloads: bool,
+    layout: ExportLayout,
+    spacing_mm: f32,
+) -> Result<Vec<u8>> {
+    let print_poses = matches!(layout, ExportLayout::Print)
+        .then(|| compute_print_layout_poses(assembly, include_payloads, spacing_mm));
     let mut cursor = Cursor::new(Vec::new());
     {
         let mut zip = ZipWriter::new(&mut cursor);
@@ -167,7 +314,11 @@ pub fn export_threemf_bytes(assembly: &Assembly, include_payloads: bool) -> Resu
 
         for (idx, part) in parts.iter().enumerate() {
             let obj_id = idx + 2;
-            let mesh = part.mesh.transformed(part.initial_pose.to_mat4());
+            let pose = print_poses
+                .as_ref()
+                .and_then(|map| map.get(&part.name).copied())
+                .unwrap_or(part.initial_pose);
+            let mesh = part.mesh.transformed(pose.to_mat4());
             let n_verts = mesh.positions.len();
             xml.push_str(&format!(
                 "    <object id=\"{}\" name=\"{}\" type=\"model\" pid=\"1\" pindex=\"{}\">\n      <mesh>\n        <vertices>\n",

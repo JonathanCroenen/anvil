@@ -287,6 +287,8 @@ mod tests {
             tip_sweep: Vec::new(),
             interference_events: events.collect(),
             min_observed_clearance_mm: None,
+            warnings: Vec::new(),
+            expectation_failures: Vec::new(),
             keyframes: Vec::new(),
         };
         let summary = simulation(&result);

@@ -515,6 +515,8 @@ mod tests {
             tip_sweep: Vec::new(),
             interference_events: Vec::new(),
             min_observed_clearance_mm: Some(0.5),
+            warnings: Vec::new(),
+            expectation_failures: Vec::new(),
             keyframes: vec![SimKeyframe {
                 time_s: 0.0,
                 poses: BTreeMap::new(),
@@ -591,6 +593,8 @@ mod tests {
             tip_sweep: Vec::new(),
             interference_events: Vec::new(),
             min_observed_clearance_mm: None,
+            warnings: Vec::new(),
+            expectation_failures: Vec::new(),
             keyframes: Vec::new(),
         }
     }

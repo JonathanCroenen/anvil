@@ -190,6 +190,19 @@ pub enum ColliderHint {
     TriMesh,
 }
 
+impl ColliderHint {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::AutoVhacd => "auto_vhacd",
+            Self::ConvexHull => "convex_hull",
+            Self::CompoundConvex(_) => "compound_convex",
+            Self::Box { .. } => "box",
+            Self::Cylinder { .. } => "cylinder",
+            Self::TriMesh => "trimesh",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct GearMeta {
     pub teeth: u32,
@@ -209,6 +222,8 @@ pub struct PartStats {
     pub center_of_mass_mm: [f32; 3],
     pub triangle_count: usize,
     pub watertight: bool,
+    #[serde(default)]
+    pub collider_kind: String,
     #[serde(default)]
     pub gear: Option<GearMeta>,
 }
@@ -254,6 +269,7 @@ impl Part {
             center_of_mass_mm: com_mm,
             triangle_count: self.mesh.indices.len(),
             watertight: self.mesh.is_watertight_manifold(),
+            collider_kind: self.collider_hint.kind_name().to_string(),
             gear,
         };
     }
@@ -335,6 +351,25 @@ fn default_push_duration() -> f32 {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct MotionExpectation {
+    /// Name of the part whose motion is checked.
+    pub part: String,
+    /// Minimum linear displacement (mm) required during the test.
+    #[serde(default)]
+    pub min_travel_mm: Option<f32>,
+    /// Maximum linear displacement (mm) allowed during the test.
+    #[serde(default)]
+    pub max_travel_mm: Option<f32>,
+    /// Minimum cumulative rotation (deg) required during the test.
+    #[serde(default)]
+    pub min_rotation_deg: Option<f32>,
+    /// Maximum cumulative rotation (deg) allowed during the test.
+    #[serde(default)]
+    pub max_rotation_deg: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SimTestDef {
     /// Name of the simulation test.
     pub name: String,
@@ -371,6 +406,9 @@ pub struct SimTestDef {
     /// Contact resolution mode (`hybrid`, `kinematic_coupled`, or `full_contact`).
     #[serde(default)]
     pub contact_mode: ContactMode,
+    /// Optional motion assertions checked against part summaries; any failure fails the test.
+    #[serde(default)]
+    pub expect: Vec<MotionExpectation>,
 }
 
 fn default_sim_duration() -> f32 {
@@ -404,6 +442,7 @@ impl Default for SimTestDef {
             check_interference: true,
             min_clearance_mm: default_min_clearance(),
             contact_mode: ContactMode::Hybrid,
+            expect: Vec::new(),
         }
     }
 }
@@ -497,6 +536,10 @@ pub struct SimResult {
     pub tip_sweep: Vec<TipSweepEntry>,
     pub interference_events: Vec<InterferenceEvent>,
     pub min_observed_clearance_mm: Option<f32>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub expectation_failures: Vec<String>,
     pub keyframes: Vec<SimKeyframe>,
 }
 

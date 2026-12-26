@@ -3,7 +3,11 @@ pub mod ipc;
 pub mod mesh;
 pub mod types;
 
-pub use export::{ExportFormat, export_assembly, export_stl_bytes, export_threemf_bytes};
+pub use export::{
+    DEFAULT_PRINT_SPACING_MM, ExportFormat, ExportLayout, compute_print_layout_poses,
+    export_assembly, export_assembly_with_layout, export_stl_bytes, export_stl_bytes_with_layout,
+    export_threemf_bytes, export_threemf_bytes_with_layout,
+};
 pub use ipc::{
     BED_CONTACT_TOLERANCE_MM, BridgeCommand, BridgeResponse, DEFAULT_BRIDGE_PORT,
     OVERHANG_ANGLE_TOLERANCE_DEG, design_fingerprint, script_fingerprint,
@@ -143,5 +147,56 @@ mod tests {
     fn sim_test_def_rejects_unknown_json_fields() {
         let err = serde_json::from_str::<SimTestDef>(r#"{"name":"t","duration":1.0}"#);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn print_layout_drops_parts_to_z0_without_overlap() {
+        let make_part = |name: &str, sx: f32, sy: f32, sz: f32, z: f32| {
+            let mesh = unit_cube().transformed(Mat4::from_scale(Vec3::new(sx, sy, sz)));
+            let mut part = Part {
+                name: name.into(),
+                mesh,
+                color: [0.5, 0.5, 0.5, 1.0],
+                material: Material::default(),
+                infill: 0.2,
+                mass_override_g: None,
+                is_payload: false,
+                fixed: false,
+                initial_pose: Pose::from_pos_euler_deg([0.0, 0.0, z], [0.0; 3]),
+                collider_hint: ColliderHint::AutoVhacd,
+                explode_dir: None,
+                stats: PartStats::default(),
+            };
+            part.recompute_stats();
+            part
+        };
+        let asm = Assembly {
+            name: "stack".into(),
+            parts: vec![
+                make_part("base", 40.0, 20.0, 5.0, 0.0),
+                make_part("upper", 20.0, 20.0, 10.0, 12.0),
+                make_part("cap", 15.0, 15.0, 4.0, 25.0),
+            ],
+            ..Default::default()
+        };
+        let poses = compute_print_layout_poses(&asm, false, 6.0);
+        assert_eq!(poses.len(), 3);
+        let bounds: Vec<Aabb3> = asm
+            .parts
+            .iter()
+            .map(|p| p.mesh.transformed(poses[&p.name].to_mat4()).bounds())
+            .collect();
+        for b in &bounds {
+            assert!(b.min[2].abs() < 1e-4, "part not on Z=0: {b:?}");
+        }
+        for i in 0..bounds.len() {
+            for j in (i + 1)..bounds.len() {
+                let a = &bounds[i];
+                let b = &bounds[j];
+                let sep_x = (a.min[0] - b.max[0]).max(b.min[0] - a.max[0]);
+                let sep_y = (a.min[1] - b.max[1]).max(b.min[1] - a.max[1]);
+                assert!(sep_x >= 5.9 || sep_y >= 5.9, "parts overlap: {a:?} vs {b:?}");
+            }
+        }
     }
 }

@@ -154,6 +154,8 @@ mod tests {
                     tip_sweep: Vec::new(),
                     interference_events: Vec::new(),
                     min_observed_clearance_mm: None,
+                    warnings: Vec::new(),
+                    expectation_failures: Vec::new(),
                     keyframes: Vec::new(),
                 },
                 expected_design_hash: None,

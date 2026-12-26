@@ -424,6 +424,7 @@ fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
             .unwrap_or(d.check_interference),
         min_clearance_mm: f32_non_neg(&o, "min_clearance_mm")?.unwrap_or(d.min_clearance_mm),
         contact_mode: o.choice("contact_mode")?.unwrap_or(d.contact_mode),
+        expect: Vec::new(),
         name,
     };
     let mut assembly = a.host.assembly.borrow_mut();
