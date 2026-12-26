@@ -1,9 +1,10 @@
 //! Static clearance measurement between parts at their initial poses.
 
 use crate::convert::pose_mm;
-use crate::geometry::{Solid, signed_distance};
+use crate::geometry::{Solid, separation};
 use anvil_core::{Assembly, ClearancePair, Part, SimTestDef};
 use anyhow::{Context, Result, bail};
+use rapier3d::math::Vector;
 
 /// Overlap below this depth is treated as surfaces touching.
 pub(crate) const TOUCHING_MM: f32 = 1.0e-3;
@@ -21,6 +22,10 @@ pub(crate) fn is_tight(distance_mm: f32, min_clearance_mm: f32) -> bool {
 /// one reaches into the other. `status` is `"intersecting"`, `"tight"` (closer than
 /// `min_clearance_mm`, including touching) or `"ok"`. A gap within a micrometer of
 /// `min_clearance_mm` counts as wide enough. Parts without geometry are skipped.
+///
+/// The closest points are where that distance was measured, one on the surface of each part. Where
+/// parts overlap, they are the deepest point of one inside the other and the nearest point of the
+/// surface it went through; where they only touch, they are the same.
 pub fn check_clearances(assembly: &Assembly, min_clearance_mm: f32) -> Vec<ClearancePair> {
     clearances_between(assembly.parts.iter(), min_clearance_mm)
 }
@@ -63,13 +68,18 @@ pub(crate) fn clearances_between<'a>(
     pairs
 }
 
+fn finite(point: Vector) -> Option<[f32; 3]> {
+    point.is_finite().then(|| point.to_array())
+}
+
 fn measure(a: &(&Part, Solid), b: &(&Part, Solid), min_clearance_mm: f32) -> ClearancePair {
-    let distance = signed_distance(
+    let separation = separation(
         &a.1,
         &pose_mm(&a.0.initial_pose),
         &b.1,
         &pose_mm(&b.0.initial_pose),
     );
+    let distance = separation.distance;
     let status = if distance < -TOUCHING_MM {
         "intersecting"
     } else if is_tight(distance, min_clearance_mm) {
@@ -82,8 +92,8 @@ fn measure(a: &(&Part, Solid), b: &(&Part, Solid), min_clearance_mm: f32) -> Cle
         part_b: b.0.name.clone(),
         signed_distance_mm: distance,
         status: status.into(),
-        closest_point_a_mm: None,
-        closest_point_b_mm: None,
+        closest_point_a_mm: finite(separation.on_a),
+        closest_point_b_mm: finite(separation.on_b),
     }
 }
 
@@ -92,6 +102,7 @@ mod tests {
     use super::*;
     use crate::test_meshes::{assembly, box_mesh, gear, part, part_at};
     use anvil_core::Pose;
+    use rapier3d::parry::query::PointQuery;
 
     fn cube(name: &str, x: f32) -> Part {
         part_at(name, box_mesh([0.0; 3], [10.0; 3]), [x, 0.0, 0.0])
@@ -183,5 +194,96 @@ mod tests {
         let error = measure_between_parts(&scene, "a", "nope").unwrap_err();
         assert!(error.to_string().contains("nope"), "{error}");
         assert!(measure_between_parts(&scene, "a", "a").is_err());
+    }
+
+    /// The closest points of two parts after checking that they are on their surfaces, at the
+    /// reported distance from each other.
+    fn witnesses(scene: &Assembly, a: &str, b: &str) -> ([f32; 3], [f32; 3]) {
+        let pair = measure_between_parts(scene, a, b).unwrap();
+        let points = [pair.closest_point_a_mm, pair.closest_point_b_mm].map(Option::unwrap);
+        for (name, point) in [a, b].into_iter().zip(points) {
+            let part = scene.part_by_name(name).unwrap();
+            let solid = Solid::new(&part.mesh).unwrap();
+            let local = pose_mm(&part.initial_pose).inverse_transform_point(Vector::from(point));
+            let off = solid.mesh.distance_to_local_point(local, false);
+            assert!(off < 1e-3, "{point:?} is {off} mm off the surface of {name}");
+        }
+        let apart = (Vector::from(points[0]) - Vector::from(points[1])).length();
+        assert!(
+            (apart - pair.signed_distance_mm.abs()).abs() < 1e-3,
+            "{pair:?}"
+        );
+        (points[0], points[1])
+    }
+
+    #[test]
+    fn closest_points_span_the_gap_in_world_space() {
+        let mut turned = cube("b", 0.0);
+        turned.initial_pose = Pose::from_pos_euler_deg([20.0, -2.0, 0.0], [0.0, 0.0, 45.0]);
+        let mut raised = cube("a", 0.0);
+        raised.initial_pose.position = [0.0, 0.0, 3.0];
+        let scene = assembly(vec![raised, turned], vec![]);
+        let (on_a, on_b) = witnesses(&scene, "a", "b");
+        // The left corner of the turned cube faces the right side of the other one.
+        let y = -2.0 + 50.0_f32.sqrt();
+        assert!((on_a[0] - 10.0).abs() < 1e-3 && (on_a[1] - y).abs() < 1e-3);
+        assert!((on_b[0] - (20.0 - 50.0_f32.sqrt())).abs() < 1e-3 && (on_b[1] - y).abs() < 1e-3);
+        assert!((3.0..=10.0).contains(&on_a[2]), "{on_a:?}");
+
+        let (swapped_b, swapped_a) = witnesses(&scene, "b", "a");
+        assert!((swapped_a[0] - on_a[0]).abs() < 1e-3 && (swapped_b[0] - on_b[0]).abs() < 1e-3);
+    }
+
+    #[test]
+    fn closest_points_between_skew_edges_are_on_the_edges() {
+        let mut upper = part("b", box_mesh([-20.0, -1.0, -1.0], [20.0, 1.0, 1.0]));
+        upper.initial_pose = Pose::from_pos_euler_deg([0.0, 0.0, 10.0], [45.0, 0.0, 0.0]);
+        let mut lower = part("a", box_mesh([-1.0, -20.0, -1.0], [1.0, 20.0, 1.0]));
+        lower.initial_pose = Pose::from_pos_euler_deg([0.0; 3], [0.0, 45.0, 0.0]);
+        let scene = assembly(vec![lower, upper], vec![]);
+        let (on_a, on_b) = witnesses(&scene, "a", "b");
+        let r = 2.0_f32.sqrt();
+        for (point, expected) in [(on_a, [0.0, 0.0, r]), (on_b, [0.0, 0.0, 10.0 - r])] {
+            let off = (Vector::from(point) - Vector::from(expected)).length();
+            assert!(off < 1e-3, "{point:?} instead of {expected:?}");
+        }
+    }
+
+    #[test]
+    fn closest_points_locate_contact_and_overlap() {
+        let scene = assembly(vec![cube("a", 0.0), cube("b", 10.0)], vec![]);
+        let (on_a, on_b) = witnesses(&scene, "a", "b");
+        assert!((on_a[0] - 10.0).abs() < 1e-3 && (on_b[0] - 10.0).abs() < 1e-3);
+
+        // Neither bar has a corner inside the other.
+        let bar = |name: &str, half: [f32; 3], z: f32| {
+            part_at(name, box_mesh(half.map(|h| -h), half), [100.0, 50.0, z])
+        };
+        let scene = assembly(
+            vec![
+                bar("a", [20.0, 2.0, 2.0], 0.0),
+                bar("b", [2.0, 20.0, 2.0], 3.0),
+            ],
+            vec![],
+        );
+        for (first, second) in [("a", "b"), ("b", "a")] {
+            let (one, other) = witnesses(&scene, first, second);
+            for point in [one, other] {
+                assert!((point[0] - 100.0).abs() < 2.01, "{point:?}");
+                assert!((point[1] - 50.0).abs() < 2.01, "{point:?}");
+                assert!((0.99..=2.01).contains(&point[2]), "{point:?}");
+            }
+        }
+
+        // A part swallowed whole.
+        let scene = assembly(
+            vec![
+                part("a", box_mesh([-10.0; 3], [10.0; 3])),
+                part("b", box_mesh([4.0, -1.0, -1.0], [6.0, 1.0, 1.0])),
+            ],
+            vec![],
+        );
+        let (on_a, on_b) = witnesses(&scene, "a", "b");
+        assert!((on_a[0] - 10.0).abs() < 1e-3 && (on_b[0] - 4.0).abs() < 1e-3);
     }
 }

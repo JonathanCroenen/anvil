@@ -646,3 +646,164 @@ fn tilted_bar_standing_on_an_edge_does_not_spike_at_the_corner() {
         );
     }
 }
+
+/// Corners of the display mesh, triangle by triangle.
+fn field_triangles(analysis: &StressAnalysis) -> Vec<[Vec3; 3]> {
+    let field = analysis.stress_field.as_ref().unwrap();
+    assert_eq!(field.positions.len(), field.severity.len());
+    assert_eq!(field.positions.len(), field.normals.len());
+    let (triangles, rest) = field.positions.as_chunks::<3>();
+    assert!(rest.is_empty());
+    triangles.iter().map(|t| t.map(Vec3::from)).collect()
+}
+
+fn longest_edge(triangles: &[[Vec3; 3]]) -> f32 {
+    let longest = |[a, b, c]: &[Vec3; 3]| a.distance(*b).max(b.distance(*c)).max(c.distance(*a));
+    triangles.iter().map(longest).fold(0.0, f32::max)
+}
+
+/// Checks that every edge in the plane z = 0 away from its rim has a triangle on both sides, so
+/// that no corner of one lies in the middle of an edge of another.
+fn assert_seamless_at_the_bottom(triangles: &[[Vec3; 3]], is_rim: impl Fn(Vec3) -> bool) {
+    let mut sides: std::collections::HashMap<[[u32; 3]; 2], (usize, Vec3)> = Default::default();
+    for t in triangles.iter().filter(|t| t.iter().all(|p| p.z == 0.0)) {
+        for (p, q) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            let mut key = [p, q].map(|v| (v + 0.0).to_array().map(f32::to_bits));
+            key.sort_unstable();
+            sides.entry(key).or_insert((0, 0.5 * (p + q))).0 += 1;
+        }
+    }
+    assert!(!sides.is_empty());
+    for (count, middle) in sides.into_values() {
+        assert!(count == 2 || count == 1 && is_rim(middle), "{count} at {middle}");
+    }
+}
+
+#[test]
+fn resolution_sets_the_density_of_the_display_mesh_and_the_cuts() {
+    let run = |resolution| {
+        let case = LoadCase {
+            resolution,
+            ..load("beam", [0.0, 0.0, -10.0], SupportMode::MinX)
+        };
+        let beam = part("beam", box_mesh([0.0, -5.0, 0.0], [100.0, 5.0, 10.0]));
+        analyze(beam, case)
+    };
+    let mut previous = 0;
+    for (resolution, min_edge, max_tris) in [
+        (StressResolution::Fast, 3.0, 16_000),
+        (StressResolution::Standard, 1.8, 48_000),
+        (StressResolution::Fine, 1.0, 120_000),
+    ] {
+        let analysis = run(resolution);
+        let triangles = field_triangles(&analysis);
+        assert!(triangles.len() > previous, "{resolution:?}");
+        assert!(triangles.len() <= max_tris, "{resolution:?}");
+        assert!(longest_edge(&triangles) <= min_edge, "{resolution:?}");
+        previous = triangles.len();
+        // 6 F L / (b h²)
+        assert_close(analysis.report.max_stress_mpa, 6.0, 0.02);
+    }
+
+    let [fast, standard, fine] = [
+        StressResolution::Fast,
+        StressResolution::Standard,
+        StressResolution::Fine,
+    ]
+    .map(|resolution| {
+        let beam = part("beam", box_mesh([0.0, -5.0, 0.0], [100.0, 5.0, 10.0]));
+        let mesh = beam.mesh;
+        let surface = Surface::new(&mesh).unwrap();
+        let problem = Problem {
+            surface: &surface,
+            force: DVec3::NEG_Z,
+            load: &Region::face(&surface, 0, true),
+            support: &Region::face(&surface, 0, false),
+            fused: false,
+            slicing: Detail::of(resolution).slicing,
+        };
+        Cuts::new(&problem, DVec3::X).unwrap().sections.len()
+    });
+    assert!(fast < standard && standard < fine, "{fast} {standard} {fine}");
+}
+
+#[test]
+fn large_flat_face_of_a_detailed_mesh_is_divided_evenly() {
+    // The rim of the disc has thousands of facets, and its bottom consists of slivers that all meet
+    // in the middle.
+    let mut plate = part("plate", cylinder_mesh(60.0, 0.0, 4.0, 4000));
+    plate.recompute_stats();
+    let source = plate.mesh.indices.len();
+    assert!(source > 15_000);
+    let mut counts = Vec::new();
+    for resolution in [
+        StressResolution::Fast,
+        StressResolution::Standard,
+        StressResolution::Fine,
+    ] {
+        let case = LoadCase {
+            resolution,
+            ..load("plate", [0.0, 0.0, -5.0], SupportMode::MinX)
+        };
+        let analysis = analyze(plate.clone(), case);
+        let triangles = field_triangles(&analysis);
+        let budget = Detail::of(resolution).max_tris.max(source + 16_000);
+        assert!(triangles.len() <= budget, "{resolution:?}");
+        assert!(triangles.len() > source, "{resolution:?}");
+        assert_seamless_at_the_bottom(&triangles, |p| p.truncate().length() > 59.9);
+        counts.push((triangles.len(), longest_edge(&triangles)));
+    }
+    // Halving equal slivers only gives steps of a factor of two.
+    assert!(counts.is_sorted_by(|a, b| a.0 <= b.0 && a.1 >= b.1), "{counts:?}");
+    assert!(counts[0].0 < counts[2].0, "{counts:?}");
+}
+
+#[test]
+fn two_triangle_backplate_next_to_dense_corners_gets_no_seam() {
+    // The bottom and the top are two triangles each, while the rest of the mesh is a detailed ball
+    // that comes first in the index order.
+    let mut mesh = sphere_mesh(5.0, 112);
+    for p in &mut mesh.positions {
+        p[2] += 40.0;
+    }
+    let first = mesh.positions.len() as u32;
+    let plate = box_mesh([-80.0, -40.0, 0.0], [80.0, 40.0, 3.0]);
+    mesh.positions.extend(&plate.positions);
+    let shifted = plate.indices.iter().map(|t| t.map(|v| v + first));
+    mesh.indices.extend(shifted);
+    mesh.recompute_normals();
+    assert!(mesh.indices.len() > 12_000);
+    let mut previous = (0, f32::INFINITY);
+    for (resolution, coarsest) in [
+        (StressResolution::Fast, 5.0),
+        (StressResolution::Standard, 3.0),
+        (StressResolution::Fine, 1.5),
+    ] {
+        let case = LoadCase {
+            resolution,
+            ..load("case", [0.0, 0.0, -5.0], SupportMode::MinX)
+        };
+        let triangles = field_triangles(&analyze(part("case", mesh.clone()), case));
+        assert_seamless_at_the_bottom(&triangles, |p| p.x.abs() == 80.0 || p.y.abs() == 40.0);
+        let current = (triangles.len(), longest_edge(&triangles));
+        assert!(current.0 > previous.0 && current.1 < previous.1, "{current:?} {previous:?}");
+        assert!(current.1 <= coarsest, "{resolution:?}: {current:?}");
+        previous = current;
+    }
+}
+
+#[test]
+fn unusable_corners_do_not_stop_the_division() {
+    let mut mesh = post_mesh();
+    let first = mesh.positions.len() as u32;
+    mesh.positions
+        .extend([[f32::NAN, 0.0, 0.0], [f32::INFINITY, 0.0, 9.0]]);
+    mesh.indices.extend([[0, 1, first], [0, 1, first + 1]]);
+    let detail = Detail::of(StressResolution::Standard);
+    assert_eq!(uniform_edge_length(&mesh, &detail), detail.min_edge);
+
+    let push = || load("post", [1.0, 0.0, 0.0], SupportMode::BedContact);
+    let damaged = field_triangles(&analyze(part("post", mesh), push()));
+    let sound = field_triangles(&analyze(part("post", post_mesh()), push()));
+    assert_eq!(damaged.len(), sound.len());
+}

@@ -27,6 +27,7 @@ pub(super) fn expectation_failures(
             continue;
         };
         let (travel, turn) = (part.max_displacement_mm, part.total_rotation_deg);
+        let tilt = part.max_tilt_deg;
         for (verb, actual, unit, min, max) in [
             (
                 "moved",
@@ -42,6 +43,7 @@ pub(super) fn expectation_failures(
                 expected.min_rotation_deg,
                 expected.max_rotation_deg,
             ),
+            ("tilted", tilt, "°", None, expected.max_tilt_deg),
         ] {
             let mut fail = |bound: &str, limit: f32| {
                 failures.push(format!(

@@ -11,12 +11,17 @@ use crate::geometry::DisjointSets;
 use glam::{DVec2, DVec3};
 use std::collections::BTreeMap;
 
-/// Evenly spaced planes between the ends of the part and the load.
-const EVEN_PLANES: usize = 48;
-/// Vertex heights that get planes of their own, at most, so that short notches are not missed.
-const VERTEX_LEVELS: f64 = 256.0;
 /// Distance between the planes on either side of a face that is parallel to them.
 const STEP_MM: f64 = 1.0e-3;
+
+/// How closely the planes that cut the part follow each other.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Slicing {
+    /// Evenly spaced planes between the ends of the part and the load.
+    pub even_planes: usize,
+    /// Vertex heights that get planes of their own, at most, so that short notches are not missed.
+    pub vertex_levels: usize,
+}
 
 /// The static problem to solve.
 pub(super) struct Problem<'a> {
@@ -27,6 +32,7 @@ pub(super) struct Problem<'a> {
     /// Whether to treat the part as one piece everywhere, because its load and its support are on
     /// different shells of the mesh.
     pub fused: bool,
+    pub slicing: Slicing,
 }
 
 /// The stressed cross-sections along one direction.
@@ -53,7 +59,7 @@ impl Cuts {
         let mut sections = Vec::new();
         let mut lowest = upper;
         let steps = [frame.height(problem.support.center)];
-        for height in plane_heights(&sweep.heights, &steps, lower, upper) {
+        for height in plane_heights(&sweep.heights, &steps, lower, upper, problem.slicing) {
             let pieces = sweep.advance(height);
             let loaded = sweep.roots(problem.load, height);
             if loaded.is_empty() {
@@ -188,13 +194,20 @@ fn probe([a, b, c]: [DVec3; 3]) -> DVec3 {
 
 /// Heights to cut at between two others, from high to low: evenly spaced ones, and one on either
 /// side of the vertices and of the given steps.
-fn plane_heights(vertices: &[f64], steps: &[f64], lower: f64, upper: f64) -> Vec<f64> {
+fn plane_heights(
+    vertices: &[f64],
+    steps: &[f64],
+    lower: f64,
+    upper: f64,
+    slicing: Slicing,
+) -> Vec<f64> {
+    let even_planes = slicing.even_planes;
     let range = upper - lower;
     if range <= STEP_MM {
         return Vec::new();
     }
     let step = STEP_MM.min(1.0e-4 * range);
-    let gap = (range / VERTEX_LEVELS).max(2.5 * step);
+    let gap = (range / slicing.vertex_levels as f64).max(2.5 * step);
     let mut levels: Vec<f64> = vertices.to_vec();
     levels.push(upper);
     levels.sort_unstable_by(f64::total_cmp);
@@ -210,7 +223,7 @@ fn plane_heights(vertices: &[f64], steps: &[f64], lower: f64, upper: f64) -> Vec
         .iter()
         .chain(steps)
         .flat_map(|level| [level - step, level + step])
-        .chain((0..EVEN_PLANES).map(|i| lower + range * (i as f64 + 0.5) / EVEN_PLANES as f64))
+        .chain((0..even_planes).map(|i| lower + range * (i as f64 + 0.5) / even_planes as f64))
         .filter(|&h| h > lower && h < upper)
         .collect();
     planes.sort_unstable_by(|a, b| b.total_cmp(a));

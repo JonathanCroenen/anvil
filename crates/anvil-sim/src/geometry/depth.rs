@@ -1,6 +1,6 @@
 //! How far two overlapping surfaces reach into each other.
 
-use super::Solid;
+use super::{Separation, Solid};
 use rapier3d::math::{Pose as RPose, Vector};
 use rapier3d::parry::bounding_volume::{Aabb, BoundingVolume};
 use rapier3d::parry::partitioning::{BvhNodeIndex, TraversalAction};
@@ -18,14 +18,20 @@ const RELATIVE_TOLERANCE: f32 = 0.01;
 /// a climb from every point that was the best at its time.
 const MAX_SAMPLES: usize = 6000;
 
-/// Depth of the deepest surface point of either solid inside the other, or zero without one.
+/// The deepest surface point of either solid inside the other, in the frame of `a`, with minus its
+/// depth as the distance. `None` when no surface point of one is inside the other.
 ///
 /// A point at depth `d` has no point deeper than `d + r` within a distance `r`. The search follows
 /// the bounding volume hierarchies of both surfaces and then subdivides their triangles, always
 /// continuing where this bound is highest, so that its effort goes to the places where the solids
 /// overlap no matter how small these are compared to the parts. Whenever it finds a deeper point, it
 /// climbs from there to the local maximum, which rules out most of the other places at once.
-pub(super) fn penetration_depth(a: &Solid, a_in_b: &RPose, b: &Solid, b_in_a: &RPose) -> f32 {
+pub(super) fn deepest_overlap(
+    a: &Solid,
+    a_in_b: &RPose,
+    b: &Solid,
+    b_in_a: &RPose,
+) -> Option<Separation> {
     let mut search = DepthSearch {
         sides: [
             Side {
@@ -40,12 +46,27 @@ pub(super) fn penetration_depth(a: &Solid, a_in_b: &RPose, b: &Solid, b_in_a: &R
             },
         ],
         deepest: 0.0,
+        deepest_at: None,
         samples: 0,
         queue: BinaryHeap::new(),
     };
     search.probe_crossings();
     search.run();
-    search.deepest
+    let (side, point) = search.deepest_at?;
+    let way_out = search.sides[side].outer.project(point);
+    let (on_a, on_b) = if side == 0 {
+        (
+            b_in_a.transform_point(point),
+            b_in_a.transform_point(way_out),
+        )
+    } else {
+        (way_out, point)
+    };
+    Some(Separation {
+        distance: -search.deepest,
+        on_a,
+        on_b,
+    })
 }
 
 /// The surface of `inner`, examined in the frame of `outer`.
@@ -58,6 +79,8 @@ struct Side<'a> {
 struct DepthSearch<'a> {
     sides: [Side<'a>; 2],
     deepest: f32,
+    /// Side and place of the deepest point, in the frame of the outer solid.
+    deepest_at: Option<(usize, Vector)>,
     samples: usize,
     queue: BinaryHeap<Region>,
 }
@@ -131,15 +154,18 @@ impl DepthSearch<'_> {
     fn sample_surface(&mut self, side: usize, point: Vector) -> (Triangle, f32) {
         let (closest, depth) = self.sample(side, point);
         if self.is_promising(depth) {
-            self.deepest = self.climb(side, point, depth);
-        } else {
-            self.deepest = self.deepest.max(depth);
+            let (summit, depth) = self.climb(side, point, depth);
+            self.deepest = depth;
+            self.deepest_at = Some((side, summit));
+        } else if depth > self.deepest {
+            self.deepest = depth;
+            self.deepest_at = Some((side, point));
         }
         (closest, depth)
     }
 
-    /// Follows the inner surface to ever deeper points and returns the depth of the last one.
-    fn climb(&mut self, side: usize, start: Vector, mut depth: f32) -> f32 {
+    /// Follows the inner surface to ever deeper points and returns the last one with its depth.
+    fn climb(&mut self, side: usize, start: Vector, mut depth: f32) -> (Vector, f32) {
         /// Turn of the directions tried after every round, so that they never line up with a ridge
         /// for long.
         const TURN_RAD: f32 = 1.0;
@@ -178,7 +204,7 @@ impl DepthSearch<'_> {
             }
             turn += TURN_RAD;
         }
-        depth
+        (to_outer.transform_point(position), depth)
     }
 
     /// Queues the children of a node, or of the root.
@@ -316,7 +342,7 @@ fn halves(triangle: &Triangle) -> [Triangle; 2] {
 }
 
 /// A point on the line along which two triangles cross; `None` when they do not.
-fn crossing_point(a: &Triangle, b: &Triangle) -> Option<Vector> {
+pub(super) fn crossing_point(a: &Triangle, b: &Triangle) -> Option<Vector> {
     let mut sum = Vector::ZERO;
     let mut count = 0.0;
     for (edges, face) in [(a, b), (b, a)] {

@@ -10,9 +10,14 @@ use glam::{DQuat, DVec3, Mat4, Quat};
 use rapier3d::math::{Pose as RPose, Vector};
 use rapier3d::parry::query::{Ray, RayCast};
 use rapier3d::parry::shape::Triangle;
+use std::cell::LazyCell;
 use std::collections::BTreeMap;
 
 const SEVERE_OVERHANG_DEG: f32 = 60.0;
+/// Angle from vertical beyond which a downward face counts as a flat ceiling.
+const CEILING_DEG: f32 = 80.0;
+/// Longest gap that a flat ceiling can span between two walls without support.
+const MAX_BRIDGE_MM: f32 = 15.0;
 /// Overhanging area too small to be worth a warning.
 const NEGLIGIBLE_OVERHANG_MM2: f64 = 1.0;
 /// Height of a loose shell above the bed from which it cannot be printed without support.
@@ -30,7 +35,8 @@ const WALL_TOLERANCE_MM: f32 = 0.01;
 /// Checks every printable part of the assembly in its world orientation.
 ///
 /// Each part is assumed to be printed standing on its own lowest point. `overhang_angle_deg` is
-/// measured from vertical, so 0° is a wall and 90° a horizontal ceiling. Clearances are reported
+/// measured from vertical, so 0° is a wall and 90° a horizontal ceiling. Flat ceilings that span at
+/// most 15 mm between two walls are reported as bridges rather than as overhangs. Clearances are reported
 /// between printable parts, against `min_clearance_mm`.
 pub fn analyze_printability(
     assembly: &Assembly,
@@ -614,8 +620,8 @@ fn analyze_part_at(
         ));
     }
 
-    let min_wall_estimate_mm = min_wall_thickness(&welded);
-    if let Some(wall) = min_wall_estimate_mm
+    let thinnest = min_wall_thickness(&welded);
+    if let Some((wall, _)) = thinnest
         && wall < 2.0 * nozzle_mm - WALL_TOLERANCE_MM
     {
         warnings.push(format!(
@@ -641,9 +647,9 @@ fn analyze_part_at(
         overhang_area_mm2: faces.overhang,
         overhang_percent: percent(faces.overhang),
         severe_overhang_percent: percent(faces.severe),
-        bridge_area_mm2: 0.0,
-        min_wall_estimate_mm,
-        min_wall_point_mm: None,
+        bridge_area_mm2: faces.bridge,
+        min_wall_estimate_mm: thinnest.map(|(wall, _)| wall),
+        min_wall_point_mm: thinnest.map(|(_, middle)| middle),
         bed_contact_area_mm2: faces.bed_contact,
         floating_parts: !floating.is_empty(),
         warnings,
@@ -654,23 +660,32 @@ fn analyze_part_at(
 #[derive(Default)]
 struct FaceAreas {
     total: f64,
+    /// Overhangs that need support, which leaves out bridges.
     overhang: f64,
     severe: f64,
+    /// Flat ceilings short enough to print from one wall to the other.
+    bridge: f64,
     bed_contact: f64,
 }
 
 impl FaceAreas {
     fn new(mesh: &WeldedMesh, min_z: f32, threshold_deg: f32) -> Self {
         let mut areas = Self::default();
+        let solid = LazyCell::new(|| Solid::from_welded(mesh));
         for i in 0..mesh.indices.len() {
             let tri = mesh.triangle(i);
             let area = f64::from(tri.area());
             areas.total += area;
             let angle = overhang_angle(&tri, min_z);
             if angle > threshold_deg + OVERHANG_ANGLE_TOLERANCE_DEG {
-                areas.overhang += area;
+                let bridge = match &*solid {
+                    Some(solid) if angle > CEILING_DEG => area * bridged_share(solid, &tri),
+                    _ => 0.0,
+                };
+                areas.bridge += bridge;
+                areas.overhang += area - bridge;
                 if angle > SEVERE_OVERHANG_DEG + OVERHANG_ANGLE_TOLERANCE_DEG {
-                    areas.severe += area;
+                    areas.severe += area - bridge;
                 }
             }
             if tri.normal().is_some_and(|n| n.z < -0.7) && rests_on_bed(&tri, min_z) {
@@ -679,6 +694,62 @@ impl FaceAreas {
         }
         areas
     }
+}
+
+/// Share of a flat ceiling triangle, from 0 to 1, that lies on a bridge.
+fn bridged_share(solid: &Solid, ceiling: &Triangle) -> f64 {
+    /// Area judged by a single point, so that a large triangle may be a bridge in part.
+    const SAMPLE_MM2: f32 = 4.0;
+    let Some(normal) = ceiling.normal() else {
+        return 0.0;
+    };
+    let divisions = (ceiling.area() / SAMPLE_MM2).sqrt().ceil().clamp(1.0, 12.0) as usize;
+    let bridged = subdivision_centers(ceiling, divisions)
+        .filter(|&point| is_bridged(solid, point, normal))
+        .count();
+    bridged as f64 / (divisions * divisions) as f64
+}
+
+/// Whether the ceiling at `point` reaches a wall on two opposite sides, along X or along Y, within
+/// the length of a bridge. `normal` points out of the ceiling, down into the open.
+fn is_bridged(solid: &Solid, point: Vector, normal: Vector) -> bool {
+    const TOLERANCE_MM: f32 = 0.01;
+    [Vector::X, Vector::Y].into_iter().any(|axis| {
+        let along = (axis - normal * normal.dot(axis)).normalize_or_zero();
+        let reach = |direction| distance_to_wall(solid, point, normal, direction);
+        reach(along)
+            .zip(reach(-along))
+            .is_some_and(|(ahead, behind)| ahead + behind <= MAX_BRIDGE_MM + TOLERANCE_MM)
+    })
+}
+
+/// Distance along a ceiling to the wall that carries it. `None` when there is no wall within the
+/// length of a bridge or when the ceiling ends before it.
+fn distance_to_wall(
+    solid: &Solid,
+    point: Vector,
+    normal: Vector,
+    direction: Vector,
+) -> Option<f32> {
+    /// Distance from the ceiling of the rays that follow it, one in the open and one in the
+    /// material.
+    const OFFSET_MM: f32 = 0.1;
+
+    let open = Ray::new(point + normal * OFFSET_MM, direction);
+    let hit = solid
+        .mesh
+        .cast_local_ray_and_get_normal(&open, MAX_BRIDGE_MM, false)?;
+    let facing = solid.mesh.triangle(hit.subshape).normal()?;
+    // Another ceiling needs support itself, and a face turned away means that the ray started
+    // inside the material.
+    let is_wall = facing.dot(direction) < 0.0 && -facing.z <= CEILING_DEG.to_radians().sin();
+    let inside = Ray::new(point - normal * OFFSET_MM, direction);
+    let distance = hit.time_of_impact;
+    let is_continuous = solid
+        .mesh
+        .cast_local_ray(&inside, (distance - OFFSET_MM).max(0.0), false)
+        .is_none();
+    (is_wall && is_continuous).then_some(distance)
 }
 
 /// Lowest height of every shell that starts above the bed without touching a supported shell.
@@ -722,9 +793,9 @@ fn floating_shells(mesh: &WeldedMesh, min_z: f32) -> Vec<f32> {
         .collect()
 }
 
-/// Thinnest wall found by casting rays from the surface straight into the material. `None` when no
-/// two faces enclose one.
-fn min_wall_thickness(mesh: &WeldedMesh) -> Option<f32> {
+/// Thinnest wall found by casting rays from the surface straight into the material, and the point
+/// in the middle of it. `None` when no two faces enclose one.
+fn min_wall_thickness(mesh: &WeldedMesh) -> Option<(f32, [f32; 3])> {
     /// Distance by which a ray starts below the surface, to skip the face it leaves from.
     const INSET_MM: f32 = 1.0e-3;
     /// Only faces turned at least this much towards each other bound a wall; the converging
@@ -743,7 +814,7 @@ fn min_wall_thickness(mesh: &WeldedMesh) -> Option<f32> {
         0.0
     };
 
-    let mut thinnest: Option<f32> = None;
+    let mut thinnest: Option<(f32, [f32; 3])> = None;
     let mut unseen_area = 0.0;
     for (i, corners) in mesh.indices.iter().enumerate() {
         let tri = mesh.triangle(i);
@@ -768,7 +839,7 @@ fn min_wall_thickness(mesh: &WeldedMesh) -> Option<f32> {
                 continue;
             };
             let wall = hit.time_of_impact + INSET_MM;
-            if thinnest.is_some_and(|t| wall >= t) {
+            if thinnest.is_some_and(|(t, _)| wall >= t) {
                 continue;
             }
             // The sides of an edge or tip come arbitrarily close where they meet.
@@ -782,7 +853,7 @@ fn min_wall_thickness(mesh: &WeldedMesh) -> Option<f32> {
                 .is_some_and(|n| n.dot(normal) < MAX_FACING);
             let middle = ray.point_at(0.5 * hit.time_of_impact);
             if !is_adjacent && faces_back && solid.contains(middle) {
-                thinnest = Some(wall);
+                thinnest = Some((wall, middle.to_array()));
             }
         }
     }
@@ -1126,5 +1197,122 @@ mod tests {
         let bad = analyze_printability_with_poses(&long_scene, Some(&unrotated), 0.4, 45.0, rect_bed, 0.2);
         assert!(!bad.fits_bed);
         assert!(!bad.warnings.is_empty(), "expected warning when fits_bed is false");
+    }
+
+    /// Two 10 mm wide and 20 mm high blocks along Y with a 5 mm thick slab over the gap between
+    /// them.
+    fn portal(gap: f32) -> MeshData {
+        grid_solid(
+            &[0.0, 10.0, 10.0 + gap, 20.0 + gap],
+            &[0.0, 40.0],
+            &[0.0, 15.0, 20.0],
+            |i, _, k| k == 1 || i != 1,
+        )
+    }
+
+    #[test]
+    fn short_span_between_two_walls_is_a_bridge() {
+        for gap in [7.0, 14.0, 15.0] {
+            let report = single(portal(gap));
+            let area = f64::from(gap) * 40.0;
+            assert!((report.bridge_area_mm2 - area).abs() < 0.1, "{report:?}");
+            assert_eq!(report.overhang_area_mm2, 0.0, "{report:?}");
+            assert_eq!(report.severe_overhang_percent, 0.0, "{report:?}");
+            assert!(report.warnings.is_empty(), "{report:?}");
+        }
+        // The other way round, and turned by a quarter.
+        let mut turned = part("p", portal(14.0));
+        turned.initial_pose = Pose::from_pos_euler_deg([0.0; 3], [0.0, 0.0, 90.0]);
+        let report = analyze(vec![turned]).parts.remove(0);
+        assert!((report.bridge_area_mm2 - 560.0).abs() < 0.1, "{report:?}");
+    }
+
+    #[test]
+    fn long_span_and_one_sided_ceiling_are_overhangs() {
+        let report = single(portal(16.0));
+        assert_eq!(report.bridge_area_mm2, 0.0, "{report:?}");
+        assert!((report.overhang_area_mm2 - 640.0).abs() < 0.1, "{report:?}");
+        assert!(has_warning(&report, "overhang"), "{report:?}");
+        assert_eq!(single(ledge()).bridge_area_mm2, 0.0);
+
+        // A ledge that ends 2 mm before a separate post.
+        let gapped = grid_solid(
+            &[0.0, 10.0, 16.0, 18.0, 28.0],
+            &[0.0, 10.0],
+            &[0.0, 15.0, 20.0],
+            |i, _, k| i == 0 || i == 3 || (i == 1 && k == 1),
+        );
+        let report = single(gapped);
+        assert_eq!(report.bridge_area_mm2, 0.0, "{report:?}");
+        assert!((report.overhang_area_mm2 - 60.0).abs() < 0.1, "{report:?}");
+    }
+
+    #[test]
+    fn ceiling_is_a_bridge_only_where_it_is_short() {
+        // A 40 x 40 mm room with a 10 mm wide and 20 mm long corridor leading into it.
+        let room = grid_solid(
+            &[0.0, 5.0, 20.0, 30.0, 45.0, 50.0],
+            &[0.0, 5.0, 45.0, 65.0],
+            &[0.0, 10.0, 15.0],
+            |i, j, k| k == 1 || !((1..=3).contains(&i) && j == 1 || i == 2 && j == 2),
+        );
+        let report = single(room);
+        assert!((report.bridge_area_mm2 - 200.0).abs() < 0.1, "{report:?}");
+        assert!((report.overhang_area_mm2 - 1600.0).abs() < 0.1, "{report:?}");
+    }
+
+    /// 160 x 75 mm backplate, 3 mm thick, inside a 2 mm wide rim that rises another 5 mm, with two
+    /// 7 mm wide and 1.5 mm deep channels along its underside.
+    fn phone_case() -> MeshData {
+        grid_solid(
+            &[0.0, 2.0, 10.0, 150.0, 158.0, 160.0],
+            &[0.0, 2.0, 20.0, 27.0, 48.0, 55.0, 73.0, 75.0],
+            &[0.0, 1.5, 3.0, 8.0],
+            |i, j, k| match k {
+                0 => i != 2 || (j != 2 && j != 4),
+                1 => true,
+                _ => i == 0 || i == 4 || j == 0 || j == 6,
+            },
+        )
+    }
+
+    #[test]
+    fn phone_case_with_underside_channels_is_laid_flat() {
+        for authored in [[0.0; 3], [90.0, 0.0, 0.0], [0.0, 90.0, 0.0], [180.0, 0.0, 0.0]] {
+            let mut case = part("case", phone_case());
+            case.initial_pose = Pose::from_pos_euler_deg([0.0; 3], authored);
+            let scene = assembly(vec![case], vec![]);
+            let poses = compute_optimal_print_layout_for_bed(&scene, 45.0, 6.0, Some([220.0; 2]));
+            let report = analyze_printability_with_poses(&scene, Some(&poses), 0.4, 45.0, BED, 0.2);
+            let case = &report.parts[0];
+            assert!((case.size_mm[2] - 8.0).abs() < 0.01, "{authored:?}: {case:?}");
+            assert!((case.bed_contact_area_mm2 - 10_040.0).abs() < 1.0, "{case:?}");
+            assert!((case.bridge_area_mm2 - 1960.0).abs() < 1.0, "{case:?}");
+            assert!(case.overhang_area_mm2 < 0.1, "{case:?}");
+            assert!(!has_warning(case, "overhang"), "{case:?}");
+        }
+    }
+
+    #[test]
+    fn thinnest_wall_is_located_in_world_space() {
+        // A 0.4 mm fin at x = 10 on a base, in a part that is turned and moved.
+        let mesh = grid_solid(
+            &[0.0, 10.0, 10.4, 20.0],
+            &[0.0, 20.0],
+            &[0.0, 5.0, 25.0],
+            |i, _, k| k == 0 || i == 1,
+        );
+        let mut fin = part("fin", mesh);
+        fin.initial_pose = Pose::from_pos_euler_deg([100.0, 50.0, 3.0], [0.0, 0.0, 90.0]);
+        let report = analyze(vec![fin]).parts.remove(0);
+        assert!((report.min_wall_estimate_mm.unwrap() - 0.4).abs() < 0.01);
+        let [x, y, z] = report.min_wall_point_mm.unwrap();
+        assert!((80.0..=100.0).contains(&x), "{x}");
+        assert!((y - 60.2).abs() < 0.01, "{y}");
+        assert!((8.0..=28.0).contains(&z), "{z}");
+
+        let mut open = part("open", MeshData::default());
+        open.recompute_stats();
+        assert_eq!(analyze(vec![open]).parts[0].min_wall_point_mm, None);
     }
 }

@@ -3,13 +3,14 @@
 
 mod depth;
 
-use self::depth::penetration_depth;
+use self::depth::{crossing_point, deepest_overlap};
 use crate::convert::dvec;
 use anvil_core::MeshData;
 use glam::{DMat3, DVec3};
 use rapier3d::math::{Pose as RPose, Vector};
 use rapier3d::parry::bounding_volume::Aabb;
-use rapier3d::parry::query::{self, PointQueryWithLocation, Ray, RayCast};
+use rapier3d::parry::query::details::closest_points_segment_segment_with_locations;
+use rapier3d::parry::query::{self, PointQuery, PointQueryWithLocation, Ray, RayCast};
 use rapier3d::parry::shape::{TriMesh, TriMeshFlags, Triangle};
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -319,14 +320,44 @@ fn aabb_gap(a: &Aabb, b: &Aabb) -> f32 {
         .length()
 }
 
-/// Signed distance in millimeters: the gap between the surfaces when the solids are apart, zero
-/// when they touch, and minus the depth of the deepest surface point of either solid inside the
-/// other when they overlap.
+/// How far two solids are apart, and where.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Separation {
+    /// The gap between the surfaces when the solids are apart, zero when they touch, and minus the
+    /// depth of the deepest surface point of either solid inside the other when they overlap (mm).
+    pub distance: f32,
+    /// The point on the surface of each solid where that was measured. For an overlap, one is the
+    /// deepest point and the other the closest way out for it.
+    pub on_a: Vector,
+    pub on_b: Vector,
+}
+
+impl Separation {
+    fn transformed(self, pose: &RPose) -> Self {
+        Self {
+            distance: self.distance,
+            on_a: pose.transform_point(self.on_a),
+            on_b: pose.transform_point(self.on_b),
+        }
+    }
+}
+
+/// Signed distance between two solids in millimeters, see [`Separation::distance`].
 pub(crate) fn signed_distance(a: &Solid, pose_a: &RPose, b: &Solid, pose_b: &RPose) -> f32 {
+    separation(a, pose_a, b, pose_b).distance
+}
+
+/// Signed distance between two solids and the world-space points it was measured at.
+pub(crate) fn separation(a: &Solid, pose_a: &RPose, b: &Solid, pose_b: &RPose) -> Separation {
     let b_in_a = pose_a.inv_mul(pose_b);
+    local_separation(a, b, &b_in_a).transformed(pose_a)
+}
+
+/// Like [`separation`], in the frame of `a`.
+fn local_separation(a: &Solid, b: &Solid, b_in_a: &RPose) -> Separation {
     let a_in_b = b_in_a.inverse();
-    let gap = surface_distance(a, b, &b_in_a);
-    if gap > TOUCH_MM {
+    let approach = closest_approach(a, b, b_in_a);
+    if approach.distance > TOUCH_MM {
         let nested = b
             .shell_points
             .iter()
@@ -335,26 +366,47 @@ pub(crate) fn signed_distance(a: &Solid, pose_a: &RPose, b: &Solid, pose_b: &RPo
                 .iter()
                 .any(|&p| b.contains(a_in_b.transform_point(p)));
         if !nested {
-            return gap;
+            return approach;
         }
     }
-    let depth = penetration_depth(a, &a_in_b, b, &b_in_a);
-    if depth > TOUCH_MM { -depth } else { 0.0 }
+    deepest_overlap(a, &a_in_b, b, b_in_a)
+        .filter(|overlap| overlap.distance < -TOUCH_MM)
+        .unwrap_or(Separation {
+            distance: 0.0,
+            ..approach
+        })
 }
 
 /// Smallest distance between the two surfaces (zero when they cross).
 pub(crate) fn surface_distance(a: &Solid, b: &Solid, b_in_a: &RPose) -> f32 {
+    closest_approach(a, b, b_in_a).distance
+}
+
+/// Where the two surfaces are closest, in the frame of `a`. The distance is zero when they cross.
+fn closest_approach(a: &Solid, b: &Solid, b_in_a: &RPose) -> Separation {
     // Alternating projections give a tight upper bound that prunes most of the pair traversal.
     let a_in_b = b_in_a.inverse();
     let mut on_b = b_in_a.transform_point(b.mesh.local_aabb().center());
-    let mut bound = f32::MAX;
+    let mut bound = Separation {
+        distance: f32::MAX,
+        on_a: on_b,
+        on_b,
+    };
     for _ in 0..8 {
         let on_a = a.project(on_b);
         on_b = b_in_a.transform_point(b.project(a_in_b.transform_point(on_a)));
-        bound = bound.min((on_a - on_b).length());
+        let distance = (on_a - on_b).length();
+        if distance < bound.distance {
+            bound = Separation {
+                distance,
+                on_a,
+                on_b,
+            };
+        }
     }
 
-    let best = Cell::new(bound);
+    let best = Cell::new(bound.distance);
+    let mut closest: Option<(Triangle, Triangle)> = None;
     let pairs = a.mesh.bvh().leaf_pairs(b.mesh.bvh(), |na, nb| {
         aabb_gap(&na.aabb(), &nb.aabb().transform_by(b_in_a)) < best.get()
     });
@@ -370,12 +422,43 @@ pub(crate) fn surface_distance(a: &Solid, b: &Solid, b_in_a: &RPose) -> f32 {
             && hit.distance < best.get()
         {
             best.set(hit.distance);
+            closest = Some((ta, tb));
             if hit.distance <= 0.0 {
-                return 0.0;
+                break;
             }
         }
     }
-    best.get()
+    closest.map_or(bound, |(ta, tb)| {
+        let (on_a, on_b) = closest_points(&ta, &tb);
+        Separation {
+            distance: best.get().max(0.0),
+            on_a,
+            on_b,
+        }
+    })
+}
+
+/// The points of two triangles that are closest to each other; a common one when they meet.
+fn closest_points(a: &Triangle, b: &Triangle) -> (Vector, Vector) {
+    if let Some(common) = crossing_point(a, b) {
+        return (common, common);
+    }
+    // Triangles that do not cross are closest at a corner of one of them or between two edges.
+    let onto = |triangle: &Triangle, point: Vector| triangle.project_local_point(point, true).point;
+    let corners_of_a = a.vertices().iter().map(|&v| (v, onto(b, v)));
+    let corners_of_b = b.vertices().iter().map(|&v| (onto(a, v), v));
+    let edges = a.edges().into_iter().flat_map(|ea| {
+        b.edges().map(|eb| {
+            let (on_a, on_b) =
+                closest_points_segment_segment_with_locations(&RPose::IDENTITY, &ea, &eb);
+            (ea.point_at(&on_a), eb.point_at(&on_b))
+        })
+    });
+    corners_of_a
+        .chain(corners_of_b)
+        .chain(edges)
+        .min_by(|p, q| (p.0 - p.1).length().total_cmp(&(q.0 - q.1).length()))
+        .unwrap_or((a.a, b.a))
 }
 
 #[cfg(test)]

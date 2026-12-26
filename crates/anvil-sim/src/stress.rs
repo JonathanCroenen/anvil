@@ -13,19 +13,14 @@ mod surface;
 #[cfg(test)]
 mod tests;
 
-use self::cuts::{Cuts, Problem};
+use self::cuts::{Cuts, Problem, Slicing};
 use self::surface::{Region, Surface};
 use anvil_core::{
     Assembly, JointKind, LoadCase, MeshData, Part, StressAnalysis, StressField, StressReport,
-    SupportMode,
+    StressResolution, SupportMode,
 };
 use anyhow::{Context, Result, bail};
 use glam::{DVec3, Mat4, Vec3};
-
-/// Maximum number of triangles produced when subdividing a coarse mesh for smooth stress display.
-const MAX_STRESS_FIELD_TRIS: usize = 24_000;
-/// Maximum recursive longest-edge bisection depth per source triangle.
-const MAX_SUBDIV_DEPTH: u8 = 10;
 
 /// Safety factor below which a part gets a warning.
 const MIN_SAFETY_FACTOR: f32 = 1.5;
@@ -36,6 +31,33 @@ const MIN_FILL_FACTOR: f32 = 0.20;
 /// Distance between a load and the part from which it is worth a warning.
 const DETACHED_LOAD_MM: f64 = 1.0;
 
+/// How finely the part is cut and its display mesh is divided.
+struct Detail {
+    slicing: Slicing,
+    /// Triangles that the display mesh may have.
+    max_tris: usize,
+    /// Edge length below which the display mesh is not divided further (mm).
+    min_edge: f32,
+}
+
+impl Detail {
+    fn of(resolution: StressResolution) -> Self {
+        let (even_planes, vertex_levels, max_tris, min_edge) = match resolution {
+            StressResolution::Fast => (18, 64, 16_000, 3.0),
+            StressResolution::Standard => (48, 256, 48_000, 1.8),
+            StressResolution::Fine => (96, 512, 120_000, 1.0),
+        };
+        Self {
+            slicing: Slicing {
+                even_planes,
+                vertex_levels,
+            },
+            max_tris,
+            min_edge,
+        }
+    }
+}
+
 /// Estimates the stress in one part that is held at its support while a force acts on it.
 ///
 /// The part is analyzed in its world pose, which is also its print orientation. Strengths in the
@@ -43,6 +65,9 @@ const DETACHED_LOAD_MM: f64 = 1.0;
 /// them directly with the stress of a solid cross-section. The severity of every mesh triangle is
 /// the share of its strength in use, in the plane of the layers or across them, whichever is worse:
 /// 0 is unstressed, 0.5 a safety factor of two and 1 at or beyond failure.
+///
+/// The resolution of the load sets how many cross-sections are examined and how fine the display
+/// mesh of the stress field is.
 ///
 /// Fails when the part is unknown or has no solid geometry, or when the load is not usable.
 pub fn analyze_stress(assembly: &Assembly, load: &LoadCase) -> Result<StressAnalysis> {
@@ -91,12 +116,14 @@ pub fn analyze_stress(assembly: &Assembly, load: &LoadCase) -> Result<StressAnal
         None => opposite_end(&surface, &support, force),
     };
 
+    let detail = Detail::of(load.resolution);
     let problem = Problem {
         fused: !surface.connects(&loaded, &support.region),
         surface: &surface,
         force,
         load: &loaded,
         support: &support.region,
+        slicing: detail.slicing,
     };
     let axis = main_axis(&surface, support.region.center, loaded.center);
     let mut cuts: Vec<Cuts> = cutting_directions(axis)
@@ -125,7 +152,7 @@ pub fn analyze_stress(assembly: &Assembly, load: &LoadCase) -> Result<StressAnal
             used.fold(0.0, f64::max).clamp(0.0, 1.0) as f32
         })
         .collect();
-    let stress_field = build_stress_field(part, &cuts, &strength);
+    let stress_field = build_stress_field(part, &cuts, &strength, &detail);
 
     let peak = Peak::of(&cuts);
     let mut report = StressReport {
@@ -154,45 +181,32 @@ pub fn analyze_stress(assembly: &Assembly, load: &LoadCase) -> Result<StressAnal
     })
 }
 
-/// Builds a uniformly-spaced subdivided display mesh in part-local coordinates with exact
-/// per-vertex stress severity so large flat CAD faces display smooth FEA color gradients.
-fn build_stress_field(part: &Part, cuts: &[Cuts], strength: &Strength) -> StressField {
+/// Builds a display mesh in part-local coordinates with exact per-vertex stress severity, divided
+/// finely enough that large flat CAD faces show smooth color gradients.
+///
+/// Every edge longer than one limit for the whole part is halved until its pieces are not. That
+/// depends on the edge alone, so the triangles on both sides of it always share their corners.
+fn build_stress_field(
+    part: &Part,
+    cuts: &[Cuts],
+    strength: &Strength,
+    detail: &Detail,
+) -> StressField {
     let pose = part.initial_pose.to_mat4();
-    let bounds = part.stats.bounds_mm;
-    let diag = if bounds.is_valid() {
-        bounds.diagonal()
-    } else {
-        part.mesh.bounds().diagonal()
-    };
-    // Target ~30 samples across the part diagonal (1.5..4.5 mm spacing), raising the target if a
-    // dense mesh would otherwise exceed the triangle budget.
-    let base_edge = (diag / 30.0).clamp(1.5, 4.5);
-    let max_edge = if part.mesh.indices.len() >= MAX_STRESS_FIELD_TRIS / 2 {
-        f32::INFINITY
-    } else {
-        base_edge
-    };
-    let max_edge_sq = max_edge * max_edge;
-
-    let mut positions = Vec::with_capacity(part.mesh.indices.len() * 3);
-    let mut normals = Vec::with_capacity(part.mesh.indices.len() * 3);
-    let mut severity = Vec::with_capacity(part.mesh.indices.len() * 3);
-
-    // Budget remaining sub-triangles evenly if needed, stopping subdivision once cap is reached.
-    let mut total_tris = 0usize;
-    let mut stack: Vec<([Vec3; 3], [Vec3; 3], u8)> = Vec::with_capacity(64);
     let mesh = &part.mesh;
+    let max_edge = uniform_edge_length(mesh, detail);
+
+    let mut positions = Vec::with_capacity(mesh.indices.len() * 3);
+    let mut normals = Vec::with_capacity(mesh.indices.len() * 3);
+    let mut severity = Vec::with_capacity(mesh.indices.len() * 3);
+
+    let mut stack: Vec<([Vec3; 3], [Vec3; 3])> = Vec::with_capacity(64);
     let crease_cos = 30.0_f32.to_radians().cos();
 
-    for (t_idx, &[i0, i1, i2]) in mesh.indices.iter().enumerate() {
-        let (Some(&p0), Some(&p1), Some(&p2)) = (
-            mesh.positions.get(i0 as usize),
-            mesh.positions.get(i1 as usize),
-            mesh.positions.get(i2 as usize),
-        ) else {
+    for (t_idx, tri) in mesh.indices.iter().enumerate() {
+        let Some(pts) = corners(mesh, tri) else {
             continue;
         };
-        let pts = [Vec3::from(p0), Vec3::from(p1), Vec3::from(p2)];
         let face_n = (pts[1] - pts[0]).cross(pts[2] - pts[0]).normalize_or_zero();
         if face_n == Vec3::ZERO {
             continue;
@@ -215,48 +229,28 @@ fn build_stress_field(part: &Part, cuts: &[Cuts], strength: &Strength) -> Stress
                 n
             }
         };
-        let nrms = [corner_normal(i0), corner_normal(i1), corner_normal(i2)];
 
-        stack.clear();
-        stack.push((pts, nrms, 0));
-        while let Some((p, n, depth)) = stack.pop() {
-            let e01 = p[0].distance_squared(p[1]);
-            let e12 = p[1].distance_squared(p[2]);
-            let e20 = p[2].distance_squared(p[0]);
-            let longest = e01.max(e12).max(e20);
-            let remaining_budget =
-                MAX_STRESS_FIELD_TRIS.saturating_sub(total_tris + stack.len() + 1);
-            let source_remaining = mesh.indices.len().saturating_sub(t_idx + 1);
-            if depth < MAX_SUBDIV_DEPTH
-                && longest > max_edge_sq
-                && remaining_budget > source_remaining
-            {
-                let (a, b, c) = if e01 >= e12 && e01 >= e20 {
-                    (0, 1, 2)
-                } else if e12 >= e20 {
-                    (1, 2, 0)
-                } else {
-                    (2, 0, 1)
-                };
+        stack.push((pts, tri.map(corner_normal)));
+        while let Some((p, n)) = stack.pop() {
+            if let Some([a, b, c]) = edge_to_halve(&p, max_edge) {
                 let mid_p = 0.5 * (p[a] + p[b]);
                 let mid_n = (n[a] + n[b]).normalize_or_zero();
                 let mid_n = if mid_n == Vec3::ZERO { face_n } else { mid_n };
-                stack.push(([p[a], mid_p, p[c]], [n[a], mid_n, n[c]], depth + 1));
-                stack.push(([mid_p, p[b], p[c]], [mid_n, n[b], n[c]], depth + 1));
-            } else {
-                total_tris += 1;
-                for k in 0..3 {
-                    positions.push(p[k].to_array());
-                    normals.push(n[k].to_array());
-                    severity.push(eval_vertex_severity(
-                        pose,
-                        t_idx,
-                        p[k],
-                        world_outward,
-                        cuts,
-                        strength,
-                    ));
-                }
+                stack.push(([p[a], mid_p, p[c]], [n[a], mid_n, n[c]]));
+                stack.push(([mid_p, p[b], p[c]], [mid_n, n[b], n[c]]));
+                continue;
+            }
+            for k in 0..3 {
+                positions.push(p[k].to_array());
+                normals.push(n[k].to_array());
+                severity.push(eval_vertex_severity(
+                    pose,
+                    t_idx,
+                    p[k],
+                    world_outward,
+                    cuts,
+                    strength,
+                ));
             }
         }
     }
@@ -266,6 +260,82 @@ fn build_stress_field(part: &Part, cuts: &[Cuts], strength: &Strength) -> Stress
         normals,
         severity,
     }
+}
+
+/// Corners of a triangle; `None` when one is missing or not finite.
+fn corners(mesh: &MeshData, tri: &[u32; 3]) -> Option<[Vec3; 3]> {
+    let corner = |i: u32| {
+        let point = mesh.positions.get(i as usize).copied().map(Vec3::from);
+        point.filter(|p| p.is_finite())
+    };
+    Some([corner(tri[0])?, corner(tri[1])?, corner(tri[2])?])
+}
+
+/// The ends of the longest edge of a triangle, followed by the opposite corner, when that edge is
+/// longer than `max_edge`.
+fn edge_to_halve(p: &[Vec3; 3], max_edge: f32) -> Option<[usize; 3]> {
+    let e01 = p[0].distance_squared(p[1]);
+    let e12 = p[1].distance_squared(p[2]);
+    let e20 = p[2].distance_squared(p[0]);
+    if e01.max(e12).max(e20) <= max_edge * max_edge {
+        None
+    } else if e01 >= e12 && e01 >= e20 {
+        Some([0, 1, 2])
+    } else if e12 >= e20 {
+        Some([1, 2, 0])
+    } else {
+        Some([2, 0, 1])
+    }
+}
+
+/// The shortest limit on the edges of the display mesh, but no less than `detail.min_edge`, that
+/// keeps it within its triangle budget.
+fn uniform_edge_length(mesh: &MeshData, detail: &Detail) -> f32 {
+    /// Triangles that a detailed mesh may gain at any resolution, for its large faces.
+    const HEADROOM_TRIS: usize = 16_000;
+    const SEARCH_STEPS: usize = 14;
+
+    let budget = detail.max_tris.max(mesh.indices.len() + HEADROOM_TRIS);
+    if fits_budget(mesh, detail.min_edge, budget) {
+        return detail.min_edge;
+    }
+    let edges = mesh.indices.iter().filter_map(|tri| {
+        let [a, b, c] = corners(mesh, tri)?;
+        Some(a.distance(b).max(b.distance(c)).max(c.distance(a)))
+    });
+    // Undivided, the mesh fits.
+    let (mut short, mut long) = (detail.min_edge, edges.fold(detail.min_edge, f32::max));
+    for _ in 0..SEARCH_STEPS {
+        let middle = (short * long).sqrt();
+        if fits_budget(mesh, middle, budget) {
+            long = middle;
+        } else {
+            short = middle;
+        }
+    }
+    long
+}
+
+/// Whether a mesh divided down to edges of at most `max_edge` has no more than `budget` triangles.
+fn fits_budget(mesh: &MeshData, max_edge: f32, budget: usize) -> bool {
+    let mut count = 0;
+    let mut stack: Vec<[Vec3; 3]> = Vec::with_capacity(64);
+    for pts in mesh.indices.iter().filter_map(|tri| corners(mesh, tri)) {
+        stack.push(pts);
+        while let Some(p) = stack.pop() {
+            if let Some([a, b, c]) = edge_to_halve(&p, max_edge) {
+                let middle = 0.5 * (p[a] + p[b]);
+                stack.push([p[a], middle, p[c]]);
+                stack.push([middle, p[b], p[c]]);
+            } else {
+                count += 1;
+            }
+            if count + stack.len() > budget {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn eval_vertex_severity(

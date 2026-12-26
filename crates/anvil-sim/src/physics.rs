@@ -33,6 +33,7 @@ use rapier3d::prelude::{
     NarrowPhase, PairFilterContext, PhysicsHooks, PhysicsWorld, RigidBodyBuilder, RigidBodyHandle,
     SharedShape, SolverFlags, SpringCoefficients,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
@@ -145,17 +146,11 @@ pub fn run_live_stepper_with_motors(
     override_test: Option<SimTestDef>,
     motors_enabled: bool,
 ) -> Result<LiveSim> {
-    let test = select_test(assembly, test_name, override_test)?;
-    if motors_enabled {
-        return LiveSim::new(assembly, test);
+    let mut test = select_test(assembly, test_name, override_test)?;
+    if !motors_enabled {
+        test.motors = Some(false);
     }
-    let mut freehand = assembly.clone();
-    for joint in &mut freehand.joints {
-        if joint.motor_velocity.is_some_and(|v| v != 0.0) {
-            joint.motor_velocity = None;
-        }
-    }
-    LiveSim::new(&freehand, test)
+    LiveSim::new(assembly, test)
 }
 
 fn select_test(
@@ -178,6 +173,37 @@ fn select_test(
             }),
         None => Ok(assembly.tests.first().cloned().unwrap_or_default()),
     }
+}
+
+/// The assembly as the test sees it: with its `fixed_parts` pinned and, when it switches the motors
+/// off, without drives. A motor that holds its joint at zero velocity acts as a brake or a detent
+/// rather than a drive and stays.
+fn with_test_overrides<'a>(
+    assembly: &'a Assembly,
+    test: &SimTestDef,
+) -> Result<Cow<'a, Assembly>> {
+    let mut assembly = Cow::Borrowed(assembly);
+    for name in &test.fixed_parts {
+        let Some(index) = assembly.parts.iter().position(|p| p.name == *name) else {
+            let known: Vec<&str> = assembly.parts.iter().map(|p| p.name.as_str()).collect();
+            bail!(
+                "fixed_parts of test '{}' names unknown part '{name}' (parts: {known:?})",
+                test.name
+            );
+        };
+        if !assembly.parts[index].fixed {
+            assembly.to_mut().parts[index].fixed = true;
+        }
+    }
+    let is_drive = |joint: &JointDef| joint.motor_velocity.is_some_and(|v| v != 0.0);
+    if test.motors == Some(false) && assembly.joints.iter().any(is_drive) {
+        for joint in &mut assembly.to_mut().joints {
+            if is_drive(joint) {
+                joint.motor_velocity = None;
+            }
+        }
+    }
+    Ok(assembly)
 }
 
 /// Clearance instants spread over the test with a golden-ratio offset inside each interval, so
@@ -221,6 +247,8 @@ struct Plan {
     /// Whether the mechanism works through contact alone, so that the parts of it must not give way
     /// under the forces they pass on.
     stiff_contacts: bool,
+    /// Whether any joint lets parts move relative to each other.
+    articulated: bool,
 }
 
 impl Plan {
@@ -243,6 +271,7 @@ impl Plan {
         if let Some(expected) = test.expect.iter().find(|e| !names.contains(&e.part)) {
             bail!("expectation refers to unknown part '{}'", expected.part);
         }
+        let assembly = &*with_test_overrides(assembly, &test)?;
 
         let topology = Topology::new(assembly)?;
         let parts: Vec<PartPlan> = assembly
@@ -290,6 +319,7 @@ impl Plan {
             train,
             ground_z,
             stiff_contacts: !coupled && articulated,
+            articulated,
         })
     }
 
@@ -814,7 +844,7 @@ fn build_world(plan: &Plan) -> World {
         } else {
             Vector::ZERO
         },
-        integration_parameters: integration_parameters(plan.stiff_contacts),
+        integration_parameters: integration_parameters(plan.stiff_contacts, plan.articulated),
         narrow_phase: NarrowPhase::with_query_dispatcher(MillimeterContacts::new(
             plan.parts.iter().filter_map(|part| part.shape.as_ref()),
         )),
@@ -893,7 +923,7 @@ const CONTACT_DAMPING_RATIO: f32 = 10.0;
 /// Solver settings for objects a few centimeters in size. The ground is always somewhat compliant:
 /// Rapier solves few points of a round foot at a time, and on a stiff ground the foot would wobble
 /// from one to the next and tip too early.
-fn integration_parameters(stiff_contacts: bool) -> IntegrationParameters {
+fn integration_parameters(stiff_contacts: bool, articulated: bool) -> IntegrationParameters {
     /// Typical feature size in meters; scales the solver's distance tolerances.
     const LENGTH_UNIT: f32 = 0.05;
     let compliant = SpringCoefficients::new(120.0, CONTACT_DAMPING_RATIO);
@@ -901,8 +931,14 @@ fn integration_parameters(stiff_contacts: bool) -> IntegrationParameters {
         length_unit: LENGTH_UNIT,
         normalized_max_linear_velocity: 400.0 / LENGTH_UNIT,
         // Friction under a sliding part needs these to stay balanced: with fewer, small errors turn
-        // the part sideways until it trips over its own edge.
-        num_solver_iterations: if stiff_contacts { 32 } else { 16 },
+        // the part sideways until it trips over its own edge. More of them can make a motor or a
+        // stop on the joint of a small part unstable, so that a mechanism only gets more when it
+        // works through contact alone.
+        num_solver_iterations: match (stiff_contacts, articulated) {
+            (true, _) => 32,
+            (false, true) => 16,
+            (false, false) => 24,
+        },
         num_internal_pgs_iterations: 2,
         contact_softness: compliant,
         static_contact_softness: compliant,

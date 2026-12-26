@@ -350,3 +350,35 @@ fn summary_describes_what_the_scene_contains() {
     let still = run_simulation(&assembly(vec![fixed], vec![]), None, None).unwrap();
     assert!(!still.summary.contains("free-standing"));
 }
+
+#[test]
+fn tilt_beyond_its_limit_fails_the_test() {
+    let run = |limit: f32| {
+        let mut hinge = joint("hinge", JointKind::Revolute, "ground", "lid");
+        hinge.axis = [1.0, 0.0, 0.0];
+        hinge.motor_velocity = Some(0.5);
+        let scene = assembly(vec![part("lid", box_mesh([-5.0; 3], [5.0; 3]))], vec![hinge]);
+        let test = SimTestDef {
+            expect: vec![MotionExpectation {
+                max_tilt_deg: Some(limit),
+                ..expecting("lid")
+            }],
+            ..mechanism_test()
+        };
+        run_simulation(&scene, None, Some(test)).unwrap()
+    };
+    // One radian in two seconds.
+    let within = run(58.0);
+    assert!(within.passed, "{}", within.summary);
+
+    let beyond = run(15.0);
+    assert!(!beyond.passed);
+    let [failure] = &beyond.expectation_failures[..] else {
+        panic!("{:?}", beyond.expectation_failures);
+    };
+    assert!(
+        failure.contains("'lid' tilted 57.") && failure.contains("at most 15.00°"),
+        "{failure}"
+    );
+    assert!(beyond.summary.contains(failure), "{}", beyond.summary);
+}
