@@ -1,6 +1,8 @@
 //! Arguments of the MCP tools. The field docs become the descriptions in the tools' JSON schemas.
 
-use anvil_core::{ExportFormat, ExportLayout, ParamOverrides, SimTestDef, SupportMode};
+use anvil_core::{
+    ExportFormat, ExportLayout, ParamOverrides, SimTestDef, StressResolution, SupportMode,
+};
 use anvil_render::SectionPlane;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -166,6 +168,9 @@ pub struct ExportModelRequest {
     pub layout: Option<ExportLayout>,
     /// Gap in mm between parts when `layout` is `print` (default 6). Must be finite and at least 0.
     pub part_spacing_mm: Option<f32>,
+    /// Automatically rotate printable parts onto their flattest low-overhang face when `layout`
+    /// is `print` (default true).
+    pub auto_orient: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
@@ -181,10 +186,12 @@ pub struct AnalyzeStressRequest {
     /// Fixed support region: `auto` (default, joint anchor or bed contact), `bed_contact`,
     /// `min_x`, `max_x`, `min_y`, `max_y`, `min_z`, or `max_z`.
     pub support: Option<SupportMode>,
-    /// Optional parts to render translucent in the live GUI Stress view so internal stress regions
-    /// stay visible.
+    /// Solver and display mesh resolution: `fast`, `standard` (default), or `fine`.
+    pub resolution: Option<StressResolution>,
+    /// Optional parts to render translucent in the stress heatmap PNG and live GUI Stress view so
+    /// internal stress regions stay visible.
     pub ghost_parts: Option<Vec<String>>,
-    /// Optional parts to hide in the live GUI Stress view.
+    /// Optional parts to hide in the stress heatmap PNG and live GUI Stress view.
     pub hide_parts: Option<Vec<String>>,
     /// Attach a 2-view FEA stress heatmap PNG (default true).
     pub render_heatmap: Option<bool>,

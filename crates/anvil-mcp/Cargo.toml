@@ -10,6 +10,7 @@ anvil-cad.workspace = true
 anvil-sim.workspace = true
 anvil-render.workspace = true
 anyhow.workspace = true
+glam.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true

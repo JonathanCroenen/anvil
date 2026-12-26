@@ -8,6 +8,15 @@ const EMPTY_CELL_COLOR: [u8; 3] = [230, 234, 240];
 const LABEL_BACKGROUND: [u8; 3] = [30, 41, 59];
 const LABEL_COLOR: [u8; 3] = [248, 250, 252];
 
+pub const STRESS_LEGEND_HEIGHT: u32 = 28;
+const STRESS_LEGEND_STOPS: [[u8; 3]; 5] = [
+    [46, 82, 158],
+    [31, 173, 199],
+    [166, 217, 56],
+    [245, 133, 26],
+    [235, 31, 31],
+];
+
 const GLYPH_WIDTH: u32 = 5;
 const GLYPH_HEIGHT: u32 = 7;
 
@@ -29,6 +38,7 @@ fn glyph(c: char) -> [u8; GLYPH_HEIGHT as usize] {
         '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
         ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
         '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '%' => [0x19, 0x1A, 0x02, 0x04, 0x08, 0x0B, 0x13],
         't' => [0x08, 0x08, 0x1C, 0x08, 0x08, 0x09, 0x06],
         's' => [0x00, 0x00, 0x0E, 0x10, 0x0E, 0x01, 0x1E],
         'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
@@ -198,6 +208,88 @@ pub fn stitch(frames: &[Frame], grid: Grid, sheet_size: [u32; 2]) -> Result<Vec<
     encode(&sheet)
 }
 
+/// Appends a horizontal 5-stop stress colorbar legend strip of height `strip_height` beneath a
+/// rendered RGB8 PNG.
+pub fn append_stress_colorbar(png: &[u8], strip_height: u32) -> Result<Vec<u8>> {
+    ensure!(strip_height > 0, "stress legend height must be positive");
+    let views = decode(png)?;
+    let width = views.size[0];
+    let top_height = views.size[1];
+    let mut out = Image::filled([width, top_height + strip_height], LABEL_BACKGROUND);
+    out.paste(&views, [0, 0]);
+    out.fill_rect([0, top_height], [width, 1], SEPARATOR_COLOR);
+
+    let inner_top = top_height + 1;
+    let inner_h = strip_height.saturating_sub(1);
+    let scale = if width >= 260 && inner_h >= GLYPH_HEIGHT * 2 + 4 {
+        2
+    } else {
+        1
+    };
+    let left_label = "0%";
+    let right_label = "100% YIELD";
+    let left_w = text_width(left_label, scale);
+    let right_w = text_width(right_label, scale);
+    let pad_x = 4 * scale + 4;
+    let gap = 4 * scale + 2;
+    let text_h = GLYPH_HEIGHT * scale;
+    let text_y = inner_top + inner_h.saturating_sub(text_h) / 2;
+
+    let reserved = pad_x * 2 + left_w + right_w + gap * 2;
+    let (bar_x, bar_w) = if width > reserved + 16 {
+        out.draw_text(left_label, [pad_x, text_y], scale, LABEL_COLOR);
+        out.draw_text(
+            right_label,
+            [width - pad_x - right_w, text_y],
+            scale,
+            LABEL_COLOR,
+        );
+        (pad_x + left_w + gap, width - reserved)
+    } else {
+        let margin = 4.min(width / 4);
+        (margin, width.saturating_sub(margin * 2))
+    };
+
+    if bar_w >= 4 && inner_h >= 6 {
+        let bar_h = (inner_h * 5 / 10).clamp(4, 14);
+        let bar_y = inner_top + inner_h.saturating_sub(bar_h) / 2;
+        out.fill_rect(
+            [bar_x.saturating_sub(1), bar_y.saturating_sub(1)],
+            [bar_w + 2, bar_h + 2],
+            SEPARATOR_COLOR,
+        );
+        let denom = (bar_w - 1).max(1) as f32;
+        for dx in 0..bar_w {
+            let color = sample_stress_color(dx as f32 / denom);
+            out.fill_rect([bar_x + dx, bar_y], [1, bar_h], color);
+        }
+    }
+
+    encode(&out)
+}
+
+fn sample_stress_color(t: f32) -> [u8; 3] {
+    let scaled = t.clamp(0.0, 1.0) * (STRESS_LEGEND_STOPS.len() - 1) as f32;
+    let idx = (scaled.floor() as usize).min(STRESS_LEGEND_STOPS.len() - 2);
+    let frac = scaled - idx as f32;
+    let a = STRESS_LEGEND_STOPS[idx];
+    let b = STRESS_LEGEND_STOPS[idx + 1];
+    [
+        (f32::from(a[0]) + (f32::from(b[0]) - f32::from(a[0])) * frac).round() as u8,
+        (f32::from(a[1]) + (f32::from(b[1]) - f32::from(a[1])) * frac).round() as u8,
+        (f32::from(a[2]) + (f32::from(b[2]) - f32::from(a[2])) * frac).round() as u8,
+    ]
+}
+
+fn text_width(text: &str, scale: u32) -> u32 {
+    let count = text.chars().count() as u32;
+    if count == 0 {
+        0
+    } else {
+        count * (GLYPH_WIDTH + 1) * scale - scale
+    }
+}
+
 impl Image {
     fn filled(size: [u32; 2], color: [u8; 3]) -> Self {
         Self {
@@ -232,27 +324,31 @@ impl Image {
         }
     }
 
+    fn draw_text(&mut self, text: &str, [left, top]: [u32; 2], scale: u32, color: [u8; 3]) {
+        let advance = (GLYPH_WIDTH + 1) * scale;
+        for (i, c) in text.chars().enumerate() {
+            let x0 = left + i as u32 * advance;
+            for (y, bits) in (0..).zip(glyph(c)) {
+                for x in (0..GLYPH_WIDTH).filter(|x| bits >> (GLYPH_WIDTH - 1 - x) & 1 == 1) {
+                    let corner = [x0 + x * scale, top + y * scale];
+                    self.fill_rect(corner, [scale; 2], color);
+                }
+            }
+        }
+    }
+
     fn draw_label(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
         let scale = (self.size[1] / 180).clamp(1, 6);
-        let advance = (GLYPH_WIDTH + 1) * scale;
         let margin = 3 * scale;
         let plate = [
-            text.chars().count() as u32 * advance - scale + 2 * margin,
+            text_width(text, scale) + 2 * margin,
             GLYPH_HEIGHT * scale + 2 * margin,
         ];
         self.fill_rect([margin; 2], plate, LABEL_BACKGROUND);
-        for (i, c) in text.chars().enumerate() {
-            let left = 2 * margin + i as u32 * advance;
-            for (y, bits) in (0..).zip(glyph(c)) {
-                for x in (0..GLYPH_WIDTH).filter(|x| bits >> (GLYPH_WIDTH - 1 - x) & 1 == 1) {
-                    let corner = [left + x * scale, 2 * margin + y * scale];
-                    self.fill_rect(corner, [scale; 2], LABEL_COLOR);
-                }
-            }
-        }
+        self.draw_text(text, [2 * margin; 2], scale, LABEL_COLOR);
     }
 }
 
@@ -372,6 +468,37 @@ mod tests {
 
     #[test]
     fn time_labels_have_glyphs() {
-        assert!("t=0123456789.s".chars().all(|c| glyph(c) != [0; 7]));
+        assert!("t=0123456789.s%YIELD".chars().all(|c| glyph(c) != [0; 7]));
+    }
+
+    #[test]
+    fn stress_colorbar_appends_strip_with_five_stop_gradient() {
+        let base = encode(&Image::filled([640, 292], [200, 200, 200])).unwrap();
+        let combined = decode(&append_stress_colorbar(&base, STRESS_LEGEND_HEIGHT).unwrap()).unwrap();
+        assert_eq!(combined.size, [640, 320]);
+        assert_eq!(combined.at(10, 10), [200, 200, 200]);
+        assert_eq!(combined.at(10, 292), SEPARATOR_COLOR);
+
+        // Mid-row of the legend strip spans blue -> cyan -> green -> orange -> red left to right.
+        let bar_y = 292 + STRESS_LEGEND_HEIGHT / 2;
+        let bar_pixels: Vec<[u8; 3]> = (0..640).map(|x| combined.at(x, bar_y)).collect();
+        let blue_x = bar_pixels
+            .iter()
+            .position(|&p| p == STRESS_LEGEND_STOPS[0])
+            .expect("blue stop");
+        let green_x = bar_pixels
+            .iter()
+            .position(|&p| p[1] > 205 && p[0] > 140 && p[2] < 80)
+            .expect("green stop");
+        let red_x = bar_pixels
+            .iter()
+            .position(|&p| p == STRESS_LEGEND_STOPS[4])
+            .expect("red stop");
+        assert!(blue_x < green_x && green_x < red_x);
+
+        // Narrow widths degrade cleanly without panicking.
+        let tiny = encode(&Image::filled([64, 36], [10, 20, 30])).unwrap();
+        let tiny_out = decode(&append_stress_colorbar(&tiny, STRESS_LEGEND_HEIGHT).unwrap()).unwrap();
+        assert_eq!(tiny_out.size, [64, 64]);
     }
 }

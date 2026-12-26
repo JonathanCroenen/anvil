@@ -4,7 +4,7 @@ mod common;
 
 use anvil_core::{
     ContactMode, ExportFormat, ExportLayout, MotionExpectation, PrintabilityReport, PushDef,
-    SimTestDef,
+    SimTestDef, StressResolution,
 };
 use anvil_mcp::requests::*;
 use anvil_mcp::{AnvilMcpServer, McpConfig, serve_stdio};
@@ -764,10 +764,12 @@ assembly("stacked")
                 include_payloads: None,
                 layout: Some(ExportLayout::Print),
                 part_spacing_mm: Some(6.0),
+                auto_orient: None,
             }))
             .await,
     );
     assert_eq!(stl_res["layout"], "print");
+    assert_eq!(stl_res["auto_orient"], true);
     assert_eq!(stl_res["part_count"], 2);
     let stl_bytes = std::fs::read(&stl_path).unwrap();
     let [[min_x, max_x], [min_y, max_y], [min_z, max_z]] = stl_extents(&stl_bytes);
@@ -792,10 +794,12 @@ assembly("stacked")
                 include_payloads: None,
                 layout: Some(ExportLayout::Assembled),
                 part_spacing_mm: None,
+                auto_orient: None,
             }))
             .await,
     );
     assert_eq!(assembled_3mf_res["layout"], "assembled");
+    assert!(assembled_3mf_res.get("auto_orient").is_none());
 
     let threemf_path = output_path("stacked_print.3mf");
     let threemf_res = json(
@@ -806,10 +810,12 @@ assembly("stacked")
                 include_payloads: None,
                 layout: Some(ExportLayout::Print),
                 part_spacing_mm: None,
+                auto_orient: None,
             }))
             .await,
     );
     assert_eq!(threemf_res["layout"], "print");
+    assert_eq!(threemf_res["auto_orient"], true);
     assert_eq!(threemf_res["part_count"], 2);
     let print_3mf_bytes = std::fs::read(&threemf_path).unwrap();
     assert!(print_3mf_bytes.starts_with(b"PK"));
@@ -828,6 +834,7 @@ assembly("stacked")
                     include_payloads: None,
                     layout: Some(ExportLayout::Print),
                     part_spacing_mm: Some(bad_spacing),
+                    auto_orient: None,
                 }))
                 .await,
         );
@@ -1120,4 +1127,288 @@ assembly("spinner")
             .await,
     );
     assert!(err.contains("Markdown"), "{err}");
+}
+
+#[tokio::test]
+async fn export_model_print_layout_auto_orients_tilted_plate_flat_onto_z0() {
+    let script = r#"
+const tilted = box(40, 20, 4, { centered: true }).rotate(35, 0, 0).translate(0, 0, 25);
+const prop = box(10, 10, 6, { centered: true }).translate(0, 0, 40);
+assembly("tilted_plate")
+  .part("plate", tilted)
+  .payload("prop", prop, { mass_g: 20 });
+"#;
+    let server = loaded(script).await;
+
+    // Default print layout auto-orients the 4 mm thick tilted plate flat onto Z = 0..4.
+    let auto_path = output_path("tilted_auto.stl");
+    let auto_res = json(
+        server
+            .export_model(Parameters(ExportModelRequest {
+                path: auto_path.to_str().unwrap().into(),
+                format: Some(ExportFormat::Stl),
+                layout: Some(ExportLayout::Print),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(auto_res["layout"], "print");
+    assert_eq!(auto_res["auto_orient"], true);
+    let [_, _, [min_z, max_z]] = stl_extents(&std::fs::read(&auto_path).unwrap());
+    assert!(min_z.abs() < 1e-2, "expected min_z = 0, got {min_z}");
+    assert!(
+        (max_z - 4.0).abs() < 0.2,
+        "expected tilted plate auto-oriented flat to height 4 mm, got {max_z}"
+    );
+
+    // Explicit auto_orient: false drops the tilted plate without rotating it flat.
+    let raw_path = output_path("tilted_no_orient.stl");
+    let raw_res = json(
+        server
+            .export_model(Parameters(ExportModelRequest {
+                path: raw_path.to_str().unwrap().into(),
+                format: Some(ExportFormat::Stl),
+                layout: Some(ExportLayout::Print),
+                auto_orient: Some(false),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(raw_res["auto_orient"], false);
+    let [_, _, [raw_min_z, raw_max_z]] = stl_extents(&std::fs::read(&raw_path).unwrap());
+    assert!(raw_min_z.abs() < 1e-2, "expected min_z = 0, got {raw_min_z}");
+    assert!(
+        raw_max_z > 12.0,
+        "expected unoriented tilted plate to stay tall (> 12 mm), got {raw_max_z}"
+    );
+
+    // Including payloads keeps the printable plate rotated flat and packs the payload alongside.
+    let payload_path = output_path("tilted_with_payload.stl");
+    let payload_res = json(
+        server
+            .export_model(Parameters(ExportModelRequest {
+                path: payload_path.to_str().unwrap().into(),
+                format: Some(ExportFormat::Stl),
+                include_payloads: Some(true),
+                layout: Some(ExportLayout::Print),
+                part_spacing_mm: Some(6.0),
+                auto_orient: Some(true),
+            }))
+            .await,
+    );
+    assert_eq!(payload_res["part_count"], 2);
+    assert_eq!(payload_res["auto_orient"], true);
+    let [[min_x, max_x], [min_y, max_y], [p_min_z, p_max_z]] =
+        stl_extents(&std::fs::read(&payload_path).unwrap());
+    assert!(p_min_z.abs() < 1e-2, "expected min_z = 0, got {p_min_z}");
+    assert!(
+        (p_max_z - 6.0).abs() < 0.2,
+        "expected flat plate (4 mm) + payload (6 mm) max_z = 6 mm, got {p_max_z}"
+    );
+    assert!(
+        (max_x - min_x) >= 40.0 + 10.0 + 5.5 || (max_y - min_y) >= 20.0 + 10.0 + 5.5,
+        "expected plate and payload packed side-by-side"
+    );
+}
+
+#[tokio::test]
+async fn analyze_stress_supports_resolution_ghost_hide_opacity_and_colorbar() {
+    let script = r##"
+assembly("shrouded_bracket")
+  .part("bracket", box(10, 40, 10).translate(-5, 0, 0), { color: "#808080" })
+  .part("cover", box(50, 50, 30).translate(-25, -5, -1), { color: "#ff00ff" })
+  .part("side_block", box(12, 12, 12).translate(30, 0, 0), { color: "#00ff00" });
+"##;
+    let server = loaded(script).await;
+
+    let (fast_report, fast_images) = unpack(
+        server
+            .analyze_stress(Parameters(AnalyzeStressRequest {
+                part: "bracket".into(),
+                force_n: [0.0, 0.0, -15.0],
+                support: Some(anvil_core::SupportMode::MinY),
+                resolution: Some(StressResolution::Fast),
+                width: Some(640),
+                height: Some(320),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(fast_report["part"], "bracket");
+    assert!(fast_report["max_stress_mpa"].as_f64().unwrap() > 0.1);
+    assert_eq!(fast_images[0].size, [640, 320]);
+
+    // Bottom 28 px legend strip contains blue, green and red stops of the 5-stop colorbar.
+    let strip = fast_images[0].crop([0, 320 - 28], [640, 28]);
+    let blue_px = strip
+        .iter()
+        .filter(|[r, g, b]| *b > 140 && *r < 70 && *g < 110)
+        .count();
+    let green_px = strip
+        .iter()
+        .filter(|[r, g, b]| *g > 200 && *r > 130 && *b < 80)
+        .count();
+    let red_px = strip
+        .iter()
+        .filter(|[r, g, b]| *r > 210 && *g < 60 && *b < 60)
+        .count();
+    assert!(
+        blue_px > 20 && green_px > 20 && red_px > 20,
+        "expected 5-stop colorbar stops in bottom strip, got blue={blue_px}, green={green_px}, red={red_px}"
+    );
+
+    let (fine_report, ghost_images) = unpack(
+        server
+            .analyze_stress(Parameters(AnalyzeStressRequest {
+                part: "bracket".into(),
+                force_n: [0.0, 0.0, -15.0],
+                support: Some(anvil_core::SupportMode::MinY),
+                resolution: Some(StressResolution::Fine),
+                ghost_parts: Some(vec!["cover".into()]),
+                width: Some(640),
+                height: Some(320),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(fine_report["part"], "bracket");
+    assert!(fine_report["max_stress_mpa"].as_f64().unwrap() > 0.1);
+
+    let (_, hide_images) = unpack(
+        server
+            .analyze_stress(Parameters(AnalyzeStressRequest {
+                part: "bracket".into(),
+                force_n: [0.0, 0.0, -15.0],
+                support: Some(anvil_core::SupportMode::MinY),
+                resolution: Some(StressResolution::Fast),
+                hide_parts: Some(vec!["cover".into()]),
+                width: Some(640),
+                height: Some(320),
+                ..Default::default()
+            }))
+            .await,
+    );
+
+    // Hiding the magenta cover removes magenta pixels compared to ghosting it, and auto-ghosting
+    // ghosts side_block unlike explicit ghost_parts: ["cover"] which leaves side_block solid.
+    let magenta = |png: &Png| {
+        png.crop([0, 0], [640, 292])
+            .into_iter()
+            .filter(|[r, g, b]| *r as i32 > *g as i32 + 20 && *b as i32 > *g as i32 + 20)
+            .count()
+    };
+    assert!(
+        magenta(&ghost_images[0]) > magenta(&hide_images[0]) + 100,
+        "expected ghosted cover ({}) to tint more pixels than hidden cover ({})",
+        magenta(&ghost_images[0]),
+        magenta(&hide_images[0])
+    );
+    assert_ne!(
+        fast_images[0].pixels, ghost_images[0].pixels,
+        "auto-ghosting and explicit ghost_parts should produce distinct renders"
+    );
+}
+
+#[tokio::test]
+async fn get_build_guide_honors_step_camera_view_and_part_motion() {
+    // Stacked red-top / blue-bottom block so "top" sees red and "bottom" sees blue.
+    let script = r##"
+assembly("view_and_motion")
+  .part("bottom_layer", box(40, 40, 6, { centered: true }).translate(0, 0, 3), { color: "#0000ff" })
+  .part("top_layer", box(40, 40, 6, { centered: true }).translate(0, 0, 9), { color: "#ff0000" })
+  .step("Inspect top", {
+    parts: ["bottom_layer", "top_layer"],
+    instruction: "Look from above.",
+    view: "top",
+  })
+  .step("Inspect bottom", {
+    parts: ["bottom_layer", "top_layer"],
+    instruction: "Look from below.",
+    view: "bottom",
+  })
+  .step("Tilt and offset", {
+    parts: ["top_layer"],
+    instruction: "Shift the top layer aside.",
+    view: { yaw_deg: 45, pitch_deg: 25 },
+    part_motion: {
+      top_layer: { to_offset_mm: [30, 0, 0], to_rot_deg: [0, 25, 0], pivot_mm: [0, 0, 9] },
+      bottom_layer: { opacity: 0.5 },
+    },
+  });
+"##;
+    let server = loaded(script).await;
+    let (guide, images) = unpack(
+        server
+            .get_build_guide(Parameters(GetBuildGuideRequest {
+                render_steps: Some(true),
+                width: Some(640),
+                height: Some(480),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(guide["steps"].as_array().unwrap().len(), 3);
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].size, [640, 480]);
+
+    // 3 steps -> 2x2 grid: cell 0 is top-left ("top" view), cell 1 is top-right ("bottom" view).
+    let step1 = images[0].crop([0, 0], [319, 239]);
+    let step2 = images[0].crop([321, 0], [319, 239]);
+    assert_ne!(step1, step2, "per-step top and bottom views must differ");
+
+    let red_count = |pixels: &[[u8; 3]]| {
+        pixels
+            .iter()
+            .filter(|[r, g, b]| *r as i32 > *b as i32 + 80 && *r as i32 > *g as i32 + 50)
+            .count()
+    };
+    let blue_count = |pixels: &[[u8; 3]]| {
+        pixels
+            .iter()
+            .filter(|[r, g, b]| *b as i32 > *r as i32 + 80 && *b as i32 > *g as i32 + 50)
+            .count()
+    };
+    assert!(
+        red_count(&step1) > blue_count(&step1) + 500,
+        "step 1 (top view) should be dominated by red top_layer (red={}, blue={})",
+        red_count(&step1),
+        blue_count(&step1)
+    );
+    assert!(
+        blue_count(&step2) > red_count(&step2) + 500,
+        "step 2 (bottom view) should be dominated by blue bottom_layer (red={}, blue={})",
+        red_count(&step2),
+        blue_count(&step2)
+    );
+
+    // Verify part_motion visibly moves a part compared to the same step without part_motion.
+    let base_motion_script = r##"
+assembly("motion_check")
+  .part("p", box(20, 20, 10, { centered: true }).translate(0, 0, 5), { color: "#ff0000" })
+  .step("Still", { parts: ["p"], instruction: "Still.", view: "top" })
+  .step("Moved", {
+    parts: ["p"],
+    instruction: "Moved.",
+    view: "top",
+    part_motion: { p: { to_offset_mm: [25, 0, 0], to_rot_deg: [0, 0, 45] } },
+  });
+"##;
+    set_script(&server, base_motion_script).await;
+    let (_, motion_images) = unpack(
+        server
+            .get_build_guide(Parameters(GetBuildGuideRequest {
+                render_steps: Some(true),
+                width: Some(640),
+                height: Some(240),
+                ..Default::default()
+            }))
+            .await,
+    );
+    // Compare interior regions excluding the top-left "STEP 1"/"STEP 2" label plate.
+    let still_body = motion_images[0].crop([0, 40], [319, 200]);
+    let moved_body = motion_images[0].crop([321, 40], [319, 200]);
+    assert_ne!(
+        still_body, moved_body,
+        "part_motion offset/rotation must visibly change the rendered step cell"
+    );
 }

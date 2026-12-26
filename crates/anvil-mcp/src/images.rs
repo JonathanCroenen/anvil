@@ -4,14 +4,15 @@ use crate::requests::{
     AnalyzeStressRequest, CustomCamera, GetBuildGuideRequest, RenderViewsRequest,
     RunSimulationRequest,
 };
-use crate::sheet::{Frame, Grid, stitch};
+use crate::sheet::{Frame, Grid, STRESS_LEGEND_HEIGHT, append_stress_colorbar, stitch};
 use anvil_core::ipc::BridgeViewSync;
 use anvil_core::{
-    Aabb3, Assembly, AssemblyStep, DEFAULT_PRINT_SPACING_MM, SimKeyframe, StepCameraView,
-    StressField,
+    Aabb3, Assembly, AssemblyStep, DEFAULT_PRINT_SPACING_MM, Part, Pose, SimKeyframe,
+    StepCameraView, StepPartMotion, StressField,
 };
 use anvil_render::{OffscreenRenderer, OrbitCamera, RenderOptions, ViewPreset, visible_bounds};
 use anyhow::{Context, Result, bail, ensure};
+use glam::{EulerRot, Quat, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -290,6 +291,7 @@ impl StressHeatmapPlan {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
         renderer: &OffscreenRenderer,
@@ -297,15 +299,40 @@ impl StressHeatmapPlan {
         part_name: &str,
         severity_per_triangle: Vec<f32>,
         stress_field: Option<StressField>,
+        ghost_parts: &[String],
+        hide_parts: &[String],
     ) -> Result<RenderedImage> {
-        let show_payloads = assembly
-            .part_by_name(part_name)
-            .is_some_and(|part| part.is_payload);
+        let is_payload = |name: &str| {
+            assembly
+                .part_by_name(name)
+                .is_some_and(|part| part.is_payload)
+        };
+        let show_payloads =
+            is_payload(part_name) || ghost_parts.iter().any(|name| is_payload(name));
+        let auto_ghost = ghost_parts.is_empty() && hide_parts.is_empty();
+        let mut opacities = BTreeMap::new();
+        for part in &assembly.parts {
+            let alpha = if part.name == part_name {
+                1.0
+            } else if hide_parts.iter().any(|name| name == &part.name) {
+                0.0
+            } else if ghost_parts.iter().any(|name| name == &part.name) {
+                0.16
+            } else if auto_ghost {
+                0.18
+            } else {
+                1.0
+            };
+            opacities.insert(part.name.clone(), alpha);
+        }
+        let legend_height = STRESS_LEGEND_HEIGHT.min(self.size[1].saturating_sub(32));
+        let views_height = self.size[1] - legend_height;
         let options = RenderOptions {
             width: self.size[0],
-            height: self.size[1],
+            height: views_height,
             orthographic: self.orthographic,
             show_payloads,
+            part_opacity_overrides: Some(opacities),
             stress_heatmap: Some(BTreeMap::from([(
                 part_name.to_string(),
                 severity_per_triangle,
@@ -320,7 +347,8 @@ impl StressHeatmapPlan {
             (self.primary, primary_label.as_str()),
             (self.secondary, secondary_label.as_str()),
         ];
-        let png = renderer.render_labeled_contact_sheet(assembly, &views, &options)?;
+        let views_png = renderer.render_labeled_contact_sheet(assembly, &views, &options)?;
+        let png = append_stress_colorbar(&views_png, legend_height)?;
         let saved_to = write_png(self.save_to.as_deref(), &png)?;
         Ok(RenderedImage {
             views: vec![self.primary.name(), self.secondary.name()],
@@ -382,7 +410,14 @@ impl BuildStepsPlan {
             show_payloads: false,
             ..RenderOptions::default()
         };
-        let bounds = visible_bounds(assembly, &base_opts);
+        let bounds = {
+            let printable = visible_bounds(assembly, &base_opts);
+            if printable.is_valid() {
+                printable
+            } else {
+                assembly.bounds()
+            }
+        };
         let camera_view = if bounds.is_valid() {
             fixed_view(&OrbitCamera::from_preset_ortho(
                 &self.view,
@@ -396,32 +431,51 @@ impl BuildStepsPlan {
 
         let mut frames = Vec::with_capacity(chosen_indices.len());
         for (cell_idx, &step_idx) in chosen_indices.iter().enumerate() {
+            let step = &steps[step_idx];
             let mut installed = BTreeSet::new();
             for prev in &steps[..step_idx] {
                 installed.extend(prev.parts.iter().map(String::as_str));
             }
-            let active: BTreeSet<&str> = steps[step_idx].parts.iter().map(String::as_str).collect();
+            let active: BTreeSet<&str> = step.parts.iter().map(String::as_str).collect();
             let mut opacities = BTreeMap::new();
+            let mut poses = BTreeMap::new();
+            let has_motion = !step.part_motion.is_empty();
             for part in &assembly.parts {
-                let alpha = if active.contains(part.name.as_str()) {
+                let mut alpha = if active.contains(part.name.as_str()) {
                     1.0
                 } else if installed.contains(part.name.as_str()) {
                     0.30
                 } else {
                     0.0
                 };
+                if let Some(motion) = step.part_motion.get(&part.name) {
+                    if let Some(op) = motion.opacity.filter(|v| v.is_finite()) {
+                        alpha = op.clamp(0.0, 1.0);
+                    }
+                    poses.insert(part.name.clone(), step_motion_end_pose(part, motion));
+                } else if has_motion {
+                    poses.insert(part.name.clone(), part.initial_pose);
+                }
                 opacities.insert(part.name.clone(), alpha);
             }
-            let highlight_part = (steps[step_idx].parts.len() == 1)
-                .then(|| steps[step_idx].parts[0].clone())
+            let highlight_part = (step.parts.len() == 1)
+                .then(|| step.parts[0].clone())
                 .filter(|name| assembly.part_by_name(name).is_some());
             let (_, [width, height]) = grid.cell_rect(sheet_size, cell_idx as u32)?;
+            let step_view = resolve_step_camera_view(
+                step.view.as_ref(),
+                camera_view,
+                &bounds,
+                width as f32 / height as f32,
+                self.orthographic,
+            );
             let options = RenderOptions {
-                view: camera_view,
+                view: step_view,
                 width,
                 height,
                 orthographic: self.orthographic,
                 show_payloads: true,
+                pose_overrides: has_motion.then_some(poses),
                 part_opacity_overrides: Some(opacities),
                 highlight_part,
                 ..RenderOptions::default()
@@ -439,6 +493,82 @@ impl BuildStepsPlan {
             steps_shown: chosen_indices.into_iter().map(|i| i + 1).collect(),
             saved_to,
         })
+    }
+}
+
+fn resolve_step_camera_view(
+    step_view: Option<&StepCameraView>,
+    fallback: ViewPreset,
+    bounds: &Aabb3,
+    aspect: f32,
+    orthographic: bool,
+) -> ViewPreset {
+    let Some(view) = step_view else {
+        return fallback;
+    };
+    match view {
+        StepCameraView::Preset { name } => match name.parse::<ViewPreset>() {
+            Ok(preset) => {
+                if bounds.is_valid() {
+                    fixed_view(&OrbitCamera::from_preset_ortho(
+                        &preset,
+                        bounds,
+                        aspect,
+                        orthographic,
+                    ))
+                } else {
+                    preset
+                }
+            }
+            Err(_) => fallback,
+        },
+        StepCameraView::Angles { yaw_deg, pitch_deg } => {
+            if !yaw_deg.is_finite() || !pitch_deg.is_finite() {
+                return fallback;
+            }
+            let mut camera = OrbitCamera {
+                yaw: yaw_deg.to_radians(),
+                pitch: pitch_deg.to_radians(),
+                orthographic,
+                ..OrbitCamera::default()
+            };
+            if bounds.is_valid() {
+                camera.fit_bounds_to_aspect(bounds, aspect);
+            }
+            fixed_view(&camera)
+        }
+        StepCameraView::LookAt { eye, target } => {
+            let camera = OrbitCamera::from_eye_target(Vec3::from(*eye), Vec3::from(*target));
+            fixed_view(&camera)
+        }
+    }
+}
+
+fn step_motion_end_pose(part: &Part, motion: &StepPartMotion) -> Pose {
+    let to_off = Vec3::from(motion.to_offset_mm.unwrap_or([0.0; 3]));
+    let rot_deg = motion.to_rot_deg.unwrap_or([0.0; 3]);
+    let delta_q = Quat::from_euler(
+        EulerRot::XYZEx,
+        rot_deg[0].to_radians(),
+        rot_deg[1].to_radians(),
+        rot_deg[2].to_radians(),
+    )
+    .normalize();
+    let base_pos = Vec3::from(part.initial_pose.position);
+    let base_q = {
+        let q = Quat::from_array(part.initial_pose.rotation);
+        if q.is_finite() && q.length() > 1e-6 {
+            q.normalize()
+        } else {
+            Quat::IDENTITY
+        }
+    };
+    let pivot = Vec3::from(motion.pivot_mm.unwrap_or(part.stats.bounds_mm.center()));
+    let rotated_pos = pivot + delta_q * (base_pos - pivot) + to_off;
+    let final_q = (delta_q * base_q).normalize();
+    Pose {
+        position: rotated_pos.to_array(),
+        rotation: final_q.to_array(),
     }
 }
 

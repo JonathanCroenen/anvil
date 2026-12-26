@@ -720,10 +720,19 @@ impl AnvilMcpServer {
         let (path, format) = export_path(&request.path, request.format)?;
         let include_payloads = request.include_payloads.unwrap_or(false);
         let layout = request.layout.unwrap_or_default();
+        let auto_orient = request.auto_orient.unwrap_or(layout == ExportLayout::Print);
         let spacing_mm = part_spacing(request.part_spacing_mm)?;
         let assembly = self.assembly().await?;
         let fields = blocking(move || {
-            export(&assembly, path, format, include_payloads, layout, spacing_mm)
+            export(
+                &assembly,
+                path,
+                format,
+                include_payloads,
+                layout,
+                auto_orient,
+                spacing_mm,
+            )
         })
         .await?;
         Ok(success(fields, []))
@@ -757,9 +766,13 @@ impl AnvilMcpServer {
             force_n: request.force_n,
             point_mm: request.point_mm,
             support: request.support.unwrap_or(SupportMode::Auto),
-            resolution: Default::default(),
+            resolution: request.resolution.unwrap_or_default(),
         };
         let bridge_load = load.clone();
+        let ghost_parts = request.ghost_parts.unwrap_or_default();
+        let hide_parts = request.hide_parts.unwrap_or_default();
+        let render_ghost = ghost_parts.clone();
+        let render_hide = hide_parts.clone();
         let (assembly, design_hash) = {
             let state = self.state.read().await;
             let design = state
@@ -781,6 +794,8 @@ impl AnvilMcpServer {
                     &analysis.report.part,
                     analysis.severity_per_triangle.clone(),
                     analysis.stress_field.clone(),
+                    &render_ghost,
+                    &render_hide,
                 )
             });
             Ok((analysis, heatmap))
@@ -791,8 +806,6 @@ impl AnvilMcpServer {
             return Err(anyhow!("the stress report is not a JSON object").into());
         };
         let label = format_stress_label(&bridge_load);
-        let ghost_parts = request.ghost_parts.unwrap_or_default();
-        let hide_parts = request.hide_parts.unwrap_or_default();
         let command = BridgeCommand::SetStressResult {
             label: Some(label),
             load: bridge_load,
@@ -1109,6 +1122,7 @@ fn export(
     format: ExportFormat,
     include_payloads: bool,
     layout: ExportLayout,
+    auto_orient: bool,
     spacing_mm: f32,
 ) -> Result<Map<String, Value>> {
     let parts: Vec<_> = assembly
@@ -1120,15 +1134,47 @@ fn export(
         !parts.is_empty(),
         "there is nothing to export: all parts are payloads, which include_payloads would add"
     );
+    let oriented = if layout == ExportLayout::Print && auto_orient {
+        let poses = anvil_sim::compute_optimal_print_layout_for_bed(
+            assembly,
+            45.0,
+            spacing_mm,
+            Some([220.0, 220.0]),
+        );
+        let mut copy = assembly.clone();
+        if include_payloads {
+            for part in &mut copy.parts {
+                if !part.is_payload
+                    && let Some(&pose) = poses.get(&part.name)
+                {
+                    part.initial_pose.rotation = pose.rotation;
+                }
+            }
+            Some((copy, ExportLayout::Print))
+        } else {
+            for part in &mut copy.parts {
+                if let Some(&pose) = poses.get(&part.name) {
+                    part.initial_pose = pose;
+                }
+            }
+            Some((copy, ExportLayout::Assembled))
+        }
+    } else {
+        None
+    };
+    let (target_assembly, export_layout) = match &oriented {
+        Some((copy, layout)) => (copy, *layout),
+        None => (assembly, layout),
+    };
     let bytes = anvil_core::export_assembly_with_layout(
-        assembly,
+        target_assembly,
         &path,
         format,
         include_payloads,
-        layout,
+        export_layout,
         spacing_mm,
     )?;
-    Ok(Map::from_iter([
+    let mut fields = Map::from_iter([
         ("path".to_string(), path.display().to_string().into()),
         ("format".to_string(), json!(format)),
         ("layout".to_string(), json!(layout)),
@@ -1138,7 +1184,11 @@ fn export(
             "all_watertight".to_string(),
             parts.iter().all(|p| p.stats.watertight).into(),
         ),
-    ]))
+    ]);
+    if layout == ExportLayout::Print {
+        fields.insert("auto_orient".to_string(), json!(auto_orient));
+    }
+    Ok(fields)
 }
 
 fn export_path(raw: &str, format: Option<ExportFormat>) -> Result<(PathBuf, ExportFormat)> {
