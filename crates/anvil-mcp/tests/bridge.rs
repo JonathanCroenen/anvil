@@ -105,12 +105,14 @@ impl Gui {
             }
             (BridgeCommand::UpdateParams { params, .. }, _) => self.state.params.extend(params),
             (BridgeCommand::SetSimResult { .. }, _)
-            | (BridgeCommand::SetStressResult { .. }, _) => {}
+            | (BridgeCommand::SetStressResult { .. }, _)
+            | (BridgeCommand::SetView(_), _) => {}
             (BridgeCommand::ClearAnnotations, _) => self.state.annotations.clear(),
         }
         BridgeResponse::Ok {
             message: None,
             state,
+            annotations: self.state.annotations.clone(),
         }
     }
 }
@@ -443,4 +445,48 @@ async fn read_only_tools_do_not_block_behind_slow_bridge_mutation() {
     let updated = slow_task.await.unwrap();
     assert_eq!(updated["bridge_synced"], true);
     http.unblock();
+}
+
+#[tokio::test]
+async fn render_views_syncs_hide_opacity_and_surfaces_gui_annotations() {
+    let gui = MockGui::start();
+    let mcp = server(Some(gui.port));
+    set_script(&mcp, PLATE, &[]).await;
+    gui.edit(|g| {
+        g.state.annotations = vec![anvil_core::Annotation {
+            id: 7,
+            part: Some("plate".into()),
+            point_mm: [10.0, 10.0, 4.0],
+            normal: [0.0, 0.0, 1.0],
+            text: "round this corner".into(),
+        }];
+    });
+
+    let (rendered, images) = common::unpack(
+        mcp.render_views(Parameters(RenderViewsRequest {
+            views: Some(vec!["front".into()]),
+            orthographic: Some(true),
+            part_opacity: Some(std::collections::BTreeMap::from([("plate".into(), 0.35)])),
+            ..Default::default()
+        }))
+        .await,
+    );
+    assert_eq!(images.len(), 1);
+    assert_eq!(rendered["bridge_synced"], true);
+    let notes = rendered["user_annotations"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["text"], "round this corner");
+
+    let commands = gui.take_changes();
+    let last = commands.last().unwrap();
+    match last {
+        BridgeCommand::SetView(view) => {
+            assert_eq!(view.orthographic, Some(true));
+            assert_eq!(
+                view.part_opacity.as_ref().unwrap().get("plate").copied(),
+                Some(0.35)
+            );
+        }
+        other => panic!("expected SetView, got {other:?}"),
+    }
 }

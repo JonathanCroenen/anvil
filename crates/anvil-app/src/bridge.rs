@@ -1,7 +1,7 @@
 //! Localhost HTTP/JSON bridge server shared with `anvil mcp`.
 
 use crate::http::{HttpServer, Limits, Request, Response};
-use anvil_core::ipc::BridgeStateSnapshot;
+use anvil_core::ipc::{BridgeStateSnapshot, BridgeViewSync};
 use anvil_core::{
     Annotation, Assembly, BridgeCommand, BridgeResponse, LoadCase, ParamOverrides, SimResult,
     StressAnalysis, design_fingerprint, script_fingerprint,
@@ -36,6 +36,8 @@ pub struct BridgeSharedState {
     pub stress_results: Vec<AgentStressEntry>,
     /// Label of the most recently pushed/updated agent stress entry.
     pub latest_stress_label: Option<String>,
+    /// Most recent viewport/inspection sync requested by an MCP tool.
+    pub pending_view: Option<BridgeViewSync>,
     /// Incremented whenever script, params, or assembly change.
     pub assembly_rev: u64,
     /// Incremented whenever annotations change.
@@ -44,6 +46,8 @@ pub struct BridgeSharedState {
     pub sim_rev: u64,
     /// Incremented whenever `stress_results` changes (pushed or cleared).
     pub stress_rev: u64,
+    /// Incremented whenever `pending_view` changes.
+    pub view_rev: u64,
     /// Last command applied via MCP, shown as a subtle badge in the toolbar.
     pub last_mcp_event: Option<String>,
     pub last_mcp_update: Option<Instant>,
@@ -60,10 +64,12 @@ impl BridgeSharedState {
             sim_result: None,
             stress_results: Vec::new(),
             latest_stress_label: None,
+            pending_view: None,
             assembly_rev: 0,
             annotations_rev: 0,
             sim_rev: 0,
             stress_rev: 0,
+            view_rev: 0,
             last_mcp_event: None,
             last_mcp_update: None,
             egui_ctx: None,
@@ -262,13 +268,15 @@ pub fn handle_command(
         ),
         BridgeCommand::GetState => {
             let state = lock_state(shared);
+            let annotations = state.annotations.clone();
             return BridgeResponse::Ok {
                 message: None,
                 state: Some(BridgeStateSnapshot {
                     script: state.script.clone(),
                     params: state.params.clone(),
-                    annotations: state.annotations.clone(),
+                    annotations: annotations.clone(),
                 }),
+                annotations,
             };
         }
         BridgeCommand::SetSimResult {
@@ -289,6 +297,7 @@ pub fn handle_command(
             hide_parts,
             expected_design_hash.as_deref(),
         ),
+        BridgeCommand::SetView(view) => set_view(shared, view),
         BridgeCommand::ClearAnnotations => {
             let mut state = lock_state(shared);
             state.edit_annotations(Vec::clear);
@@ -297,10 +306,14 @@ pub fn handle_command(
         }
     };
     match outcome {
-        Ok(message) => BridgeResponse::Ok {
-            message: Some(message.into()),
-            state: None,
-        },
+        Ok(message) => {
+            let annotations = lock_state(shared).annotations.clone();
+            BridgeResponse::Ok {
+                message: Some(message.into()),
+                state: None,
+                annotations,
+            }
+        }
         Err(err) => BridgeResponse::Error {
             message: format!("{err:#}"),
         },
@@ -459,6 +472,32 @@ fn set_stress_result(
     Ok("stress result loaded")
 }
 
+fn set_view(shared: &Mutex<BridgeSharedState>, view: BridgeViewSync) -> Result<&'static str> {
+    let mut state = lock_state(shared);
+    if view
+        .expected_design_hash
+        .as_deref()
+        .is_some_and(|hash| hash != design_fingerprint(&state.script, &state.params))
+    {
+        return Err(anyhow!(
+            "the GUI shows another design than the one this view belongs to"
+        ));
+    }
+    if let Some(opacities) = &view.part_opacity {
+        for (name, &alpha) in opacities {
+            if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+                return Err(anyhow!(
+                    "part_opacity for '{name}' must be a finite number from 0 to 1"
+                ));
+            }
+        }
+    }
+    state.pending_view = Some(view);
+    state.view_rev = state.view_rev.wrapping_add(1);
+    state.record_mcp_event("SetView");
+    Ok("view synced")
+}
+
 pub fn lock_state(
     shared: &Mutex<BridgeSharedState>,
 ) -> std::sync::MutexGuard<'_, BridgeSharedState> {
@@ -530,7 +569,7 @@ mod tests {
         let (status, resp) = post_command(port, &BridgeCommand::Ping);
         assert_eq!(status, 200);
         match resp {
-            BridgeResponse::Ok { message, state } => {
+            BridgeResponse::Ok { message, state, .. } => {
                 assert_eq!(message.as_deref(), Some("pong"));
                 assert!(state.is_none());
             }

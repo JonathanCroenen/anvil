@@ -39,12 +39,13 @@ impl AnvilApp {
         self.sync_build_preview();
     }
 
-    fn apply_step_camera_view(&mut self, view: &StepCameraView) {
+    pub(crate) fn apply_step_camera_view(&mut self, view: &StepCameraView) {
         match view {
             StepCameraView::Preset { name } => {
                 if let Ok(preset) = ViewPreset::from_str(name) {
                     let (yaw, pitch) = preset_yaw_pitch(preset);
                     self.snap_camera_to(yaw, pitch, name);
+                    self.fit_camera();
                 }
             }
             StepCameraView::Angles { yaw_deg, pitch_deg } => {

@@ -4,6 +4,7 @@ use anvil_core::{ExportFormat, ExportLayout, ParamOverrides, SimTestDef, Support
 use anvil_render::SectionPlane;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -90,6 +91,11 @@ pub struct RenderViewsRequest {
     pub overhang_angle_deg: Option<f32>,
     /// Name of a part to emphasize.
     pub highlight_part: Option<String>,
+    /// Names of parts to hide completely (neither drawn nor framed).
+    pub hidden_parts: Option<Vec<String>>,
+    /// Per-part opacity overrides from 0.0 (invisible) to 1.0 (solid), e.g. `{"case_body": 0.25}`
+    /// to inspect internal hinges, pockets or clearances through an outer shell.
+    pub part_opacity: Option<BTreeMap<String, f32>>,
     /// Also write the PNG to this path. With several images, the view name is added to the file
     /// name.
     pub save_to_path: Option<String>,

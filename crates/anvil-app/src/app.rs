@@ -12,6 +12,7 @@ use crate::placement::Placement;
 use crate::section_gizmo::{SectionDrag, draw_section_gizmo};
 use crate::theme::apply_studio_theme;
 use crate::viewcube::{CameraTransition, ViewCubeAction, draw_viewcube, preset_yaw_pitch};
+use anvil_core::ipc::BridgeViewSync;
 use anvil_core::{
     Annotation, Assembly, ContactMode, DEFAULT_PRINT_SPACING_MM, ExportFormat, ExportLayout,
     ParamOverrides, Pose, PrintabilityReport, SimResult, SimTestDef, SupportMode,
@@ -197,10 +198,13 @@ pub struct AnvilApp {
     pub(crate) shared: Arc<Mutex<BridgeSharedState>>,
     _bridge_server: Option<BridgeServer>,
     pub(crate) bridge_status: BridgeStatus,
+    /// When true (default), the GUI viewport automatically follows MCP mode/camera/view updates.
+    pub(crate) follow_mcp: bool,
     pub(crate) seen_assembly_rev: u64,
     pub(crate) seen_annotations_rev: u64,
     pub(crate) seen_sim_rev: u64,
     pub(crate) seen_stress_rev: u64,
+    pub(crate) seen_view_rev: u64,
     pub(crate) last_mcp_event: Option<String>,
     pub(crate) last_mcp_update: Option<Instant>,
 
@@ -419,10 +423,12 @@ impl AnvilApp {
             shared: bundle.shared,
             _bridge_server: bundle.bridge_server,
             bridge_status: bundle.bridge_status,
+            follow_mcp: true,
             seen_assembly_rev: 0,
             seen_annotations_rev: 0,
             seen_sim_rev: 0,
             seen_stress_rev: 0,
+            seen_view_rev: 0,
             last_mcp_event: None,
             last_mcp_update: None,
 
@@ -1200,6 +1206,7 @@ impl AnvilApp {
         let mut new_annotations: Option<Vec<Annotation>> = None;
         let mut new_sim: Option<Option<SimResult>> = None;
         let mut new_stress: Option<(Vec<AgentStressEntry>, Option<String>)> = None;
+        let mut new_view: Option<BridgeViewSync> = None;
 
         {
             let st = lock_state(&self.shared);
@@ -1226,6 +1233,10 @@ impl AnvilApp {
                 self.seen_stress_rev = st.stress_rev;
                 new_stress = Some((st.stress_results.clone(), st.latest_stress_label.clone()));
             }
+            if st.view_rev != self.seen_view_rev {
+                self.seen_view_rev = st.view_rev;
+                new_view = st.pending_view.clone();
+            }
         }
 
         if let Some((script, params, assembly)) = new_design {
@@ -1248,7 +1259,7 @@ impl AnvilApp {
         }
         if let Some(sim_result) = new_sim {
             let has_result = sim_result.is_some();
-            if has_result {
+            if has_result && self.follow_mcp {
                 self.set_mode(WorkspaceMode::Physics);
             }
             self.load_sim_result(sim_result);
@@ -1256,7 +1267,7 @@ impl AnvilApp {
         if let Some((stress_results, latest_label)) = new_stress {
             let had_new = !stress_results.is_empty();
             self.agent_stress_results = stress_results;
-            if had_new {
+            if had_new && self.follow_mcp {
                 let target_idx = latest_label
                     .as_deref()
                     .and_then(|lbl| self.agent_stress_results.iter().position(|e| e.label == lbl))
@@ -1264,6 +1275,108 @@ impl AnvilApp {
                 self.set_mode(WorkspaceMode::Stress);
                 self.select_curated_stress(target_idx);
             }
+        }
+        if let Some(view) = new_view
+            && self.follow_mcp
+        {
+            self.apply_bridge_view(view);
+        }
+    }
+
+    fn apply_bridge_view(&mut self, view: BridgeViewSync) {
+        if let Some(mode_name) = view.mode.as_deref() {
+            let target = match mode_name {
+                "cad" => Some(WorkspaceMode::Cad),
+                "print" => Some(WorkspaceMode::Print),
+                "physics" => Some(WorkspaceMode::Physics),
+                "stress" => Some(WorkspaceMode::Stress),
+                "assembly" => Some(WorkspaceMode::Assembly),
+                _ => None,
+            };
+            if let Some(mode) = target {
+                self.set_mode(mode);
+            }
+        }
+        if let Some(ortho) = view.orthographic {
+            self.camera.orthographic = ortho;
+        }
+        if let Some(explode) = view.explode_factor {
+            self.render_options.explode_factor = explode;
+            if self.mode == WorkspaceMode::Cad {
+                self.cad_explode_factor = explode;
+            }
+        }
+        if let Some(grid) = view.show_grid {
+            self.render_options.show_grid = grid;
+            if self.mode == WorkspaceMode::Cad {
+                self.cad_show_grid = grid;
+            }
+        }
+        if let Some(payloads) = view.show_payloads {
+            self.render_options.show_payloads = payloads;
+            if self.mode == WorkspaceMode::Cad {
+                self.cad_show_payloads = payloads;
+            }
+        }
+        if let Some(oh) = view.overhang_heatmap {
+            self.render_options.overhang_heatmap = oh;
+            if self.mode == WorkspaceMode::Print {
+                self.print_show_heatmap = oh;
+            }
+        }
+        if let Some(angle) = view.overhang_angle_deg {
+            self.render_options.overhang_angle_deg = angle;
+            if self.mode == WorkspaceMode::Print
+                && (self.print_overhang_deg - angle).abs() > 1e-3
+            {
+                self.print_overhang_deg = angle;
+                self.refresh_print_plate();
+            }
+        }
+        if let Some(enabled) = view.section_enabled {
+            self.section_enabled = enabled;
+            if let Some(axis_name) = view.section_axis.as_deref() {
+                self.section_axis = match axis_name {
+                    "x" | "X" => SectionAxis::X,
+                    "y" | "Y" => SectionAxis::Y,
+                    _ => SectionAxis::Z,
+                };
+            }
+            if let Some(offset) = view.section_offset {
+                self.section_offset = offset;
+            }
+            if let Some(flip) = view.section_flip {
+                self.section_flip = flip;
+            }
+            self.sync_section_plane();
+        }
+        if let Some(hidden) = view.hidden_parts {
+            self.user_hidden_parts = hidden
+                .into_iter()
+                .filter(|n| self.assembly.part_by_name(n).is_some())
+                .collect();
+        }
+        if let Some(opacities) = view.part_opacity {
+            self.user_part_opacity = opacities
+                .into_iter()
+                .filter(|(n, v)| {
+                    self.assembly.part_by_name(n).is_some() && v.is_finite() && *v < 0.995
+                })
+                .map(|(n, v)| (n, v.clamp(0.05, 1.0)))
+                .collect();
+        }
+        if let Some(highlight) = view.highlight_part {
+            self.render_options.highlight_part =
+                highlight.filter(|n| self.assembly.part_by_name(n).is_some());
+        }
+        self.sync_part_visibility();
+        if let Some(step) = view.build_step
+            && self.mode == WorkspaceMode::Assembly
+        {
+            self.select_build_step(step);
+        }
+        if let Some(cam_view) = &view.view {
+            self.apply_step_camera_view(cam_view);
         }
     }
 

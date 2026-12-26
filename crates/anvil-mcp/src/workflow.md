@@ -12,7 +12,8 @@ guides and export them. The server holds one design at a time, and every tool wo
    than falling back to `"auto_vhacd"` when testing tooth contact.
 2. `render_views` shows the design. Look at every new shape before you rely on it. Use
    `orthographic: true` for distortion-free alignment checks, `section_plane` for internal features,
-   `explode_factor` for assemblies and `custom_camera` for close-ups.
+   `hidden_parts` and `part_opacity` (e.g. `{"outer_shell": 0.25}`) to see through surrounding
+   parts, `explode_factor` for assemblies and `custom_camera` for close-ups.
 3. `measure` gives exact gaps, overlaps, sizes and masses. `analyze_printability` checks overhangs,
    wall thickness, bed fit and clearances, and shows the overhangs from below (multi-part assemblies
    are laid out flat so lower parts do not hide upper undersides).
@@ -32,7 +33,7 @@ Declare every dimension worth tuning with `param()`. `update_params` then change
 resending the script.
 
 If the user has the Anvil window open, changes appear there live and results say
-`"bridge_synced": true`. The user can click on the model to leave notes: `get_state` returns them as
-`annotations`, each with a part, a point in mm and a text. Read them when the user refers to
-something in the window, and use `clear_annotations` once they are dealt with. `get_state` with
-`pull_from_gui` adopts edits that the user made in the window.
+`"bridge_synced": true`. When the user has pinned notes on the 3D model, active `user_annotations`
+are automatically attached to tool responses (and returned by `get_state`), each with a part, a
+point in mm and a text. Address them promptly and call `clear_annotations` once they are dealt with.
+`get_state` with `pull_from_gui` adopts edits that the user made in the window.

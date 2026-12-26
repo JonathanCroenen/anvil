@@ -297,3 +297,69 @@ fn part_visibility_and_opacity_work_from_parts_tab_and_viewport_context_menu() {
     gui.click_text("Unhide block");
     assert!(!gui.app.render_options.hidden_parts.contains("block"));
 }
+
+#[test]
+fn follow_toggle_controls_whether_gui_tracks_mcp_views_and_modes() {
+    let mut gui = Gui::new(POLE_JS);
+    assert!(gui.app.follow_mcp);
+
+    // With Follow ON, SetView applies section plane, hide/opacity, ortho, and mode.
+    gui.mcp(BridgeCommand::SetView(anvil_core::ipc::BridgeViewSync {
+        mode: Some("cad".into()),
+        view: Some(anvil_core::StepCameraView::Preset {
+            name: "right".into(),
+        }),
+        orthographic: Some(true),
+        section_enabled: Some(true),
+        section_axis: Some("x".into()),
+        section_offset: Some(12.5),
+        section_flip: Some(false),
+        hidden_parts: Some(vec!["block".into()]),
+        part_opacity: Some(BTreeMap::from([("pole".into(), 0.4)])),
+        ..Default::default()
+    }));
+    gui.frame();
+    assert!(gui.app.camera.orthographic);
+    assert!(gui.app.section_enabled);
+    assert_eq!(gui.app.section_axis, SectionAxis::X);
+    assert!((gui.app.section_offset - 12.5).abs() < 1e-4);
+    assert!(gui.app.render_options.hidden_parts.contains("block"));
+    assert!(
+        (gui.app
+            .render_options
+            .part_opacity_overrides
+            .as_ref()
+            .unwrap()["pole"]
+            - 0.4)
+            .abs()
+            < 1e-4
+    );
+
+    // Clicking "Follow" turns Follow OFF; subsequent SetView & SetStressResult do not hijack the view.
+    gui.click_text("Follow");
+    assert!(!gui.app.follow_mcp);
+    gui.mcp(BridgeCommand::SetView(anvil_core::ipc::BridgeViewSync {
+        mode: Some("print".into()),
+        orthographic: Some(false),
+        ..Default::default()
+    }));
+    gui.frame();
+    assert_eq!(gui.app.mode, WorkspaceMode::Cad);
+    assert!(gui.app.camera.orthographic);
+
+    gui.mcp(BridgeCommand::SetStressResult {
+        label: Some("Paused Follow Stress".into()),
+        load: anvil_core::LoadCase {
+            part: "pole".into(),
+            force_n: [0.0, -10.0, 0.0],
+            point_mm: None,
+            support: SupportMode::Auto,
+        },
+        ghost_parts: vec![],
+        hide_parts: vec![],
+        expected_design_hash: None,
+    });
+    gui.frame();
+    assert_eq!(gui.app.mode, WorkspaceMode::Cad);
+    assert_eq!(gui.app.agent_stress_results.len(), 1);
+}

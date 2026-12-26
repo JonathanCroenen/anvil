@@ -1,5 +1,6 @@
-use crate::types::{Annotation, LoadCase, ParamOverrides, SimResult};
+use crate::types::{Annotation, LoadCase, ParamOverrides, SimResult, StepCameraView};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const DEFAULT_BRIDGE_PORT: u16 = 27842;
 
@@ -37,6 +38,48 @@ pub fn design_fingerprint(script: &str, params: &ParamOverrides) -> String {
         feed(&[0xfd]);
     }
     format!("{hash:016x}")
+}
+
+/// Viewport & inspection state sent by `anvil mcp` so a GUI window with Follow enabled tracks
+/// what the agent is looking at.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BridgeViewSync {
+    /// Target workspace mode: `"cad"`, `"print"`, `"physics"`, `"stress"`, or `"assembly"`.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Camera preset or explicit eye/target to transition the viewport toward.
+    #[serde(default)]
+    pub view: Option<StepCameraView>,
+    #[serde(default)]
+    pub orthographic: Option<bool>,
+    #[serde(default)]
+    pub section_enabled: Option<bool>,
+    #[serde(default)]
+    pub section_axis: Option<String>,
+    #[serde(default)]
+    pub section_offset: Option<f32>,
+    #[serde(default)]
+    pub section_flip: Option<bool>,
+    #[serde(default)]
+    pub explode_factor: Option<f32>,
+    #[serde(default)]
+    pub show_grid: Option<bool>,
+    #[serde(default)]
+    pub show_payloads: Option<bool>,
+    #[serde(default)]
+    pub overhang_heatmap: Option<bool>,
+    #[serde(default)]
+    pub overhang_angle_deg: Option<f32>,
+    #[serde(default)]
+    pub hidden_parts: Option<Vec<String>>,
+    #[serde(default)]
+    pub part_opacity: Option<BTreeMap<String, f32>>,
+    #[serde(default)]
+    pub highlight_part: Option<Option<String>>,
+    #[serde(default)]
+    pub build_step: Option<usize>,
+    #[serde(default)]
+    pub expected_design_hash: Option<String>,
 }
 
 /// Localhost HTTP/JSON bridge commands sent from `anvil mcp` to a running `anvil` GUI window.
@@ -79,6 +122,7 @@ pub enum BridgeCommand {
         #[serde(default)]
         expected_design_hash: Option<String>,
     },
+    SetView(BridgeViewSync),
     ClearAnnotations,
 }
 
@@ -97,6 +141,10 @@ pub enum BridgeResponse {
         message: Option<String>,
         #[serde(default)]
         state: Option<BridgeStateSnapshot>,
+        /// Active user annotations currently pinned in the GUI, returned on every successful
+        /// command so agents never miss user feedback during an active session.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        annotations: Vec<Annotation>,
     },
     Error {
         message: String,

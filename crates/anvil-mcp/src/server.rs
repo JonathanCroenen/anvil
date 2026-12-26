@@ -1,13 +1,14 @@
 //! The MCP server: shared design state and the tools that work on it.
 
 use crate::McpConfig;
-use crate::bridge::{BridgeClient, BridgeError};
+use crate::bridge::{BridgeClient, BridgeError, BridgeReply};
 use crate::images::{
     self, BuildStepsPlan, BuildStepsSheet, KeyframePlan, KeyframeSheet, RenderedImage,
     StressHeatmapPlan, ViewPlan,
 };
 use crate::requests::*;
 use crate::summary;
+use anvil_core::ipc::BridgeViewSync;
 use anvil_core::{
     Annotation, Assembly, BridgeCommand, DEFAULT_PRINT_SPACING_MM, ExportFormat, ExportLayout,
     LoadCase, ParamOverrides, SimResult, SimTestDef, SupportMode,
@@ -171,6 +172,41 @@ impl AnvilMcpServer {
         Ok(design.assembly.clone())
     }
 
+    async fn assembly_and_hash(&self) -> Result<(Arc<Assembly>, String)> {
+        let state = self.state.read().await;
+        let design = state.design.as_ref().context(NO_DESIGN)?;
+        Ok((
+            design.assembly.clone(),
+            anvil_core::design_fingerprint(&design.script, &design.params),
+        ))
+    }
+
+    async fn sync_fields(
+        &self,
+        fields: &mut Map<String, Value>,
+        synced: Result<BridgeReply, BridgeError>,
+    ) {
+        let annotations = match &synced {
+            Ok(reply) => {
+                let mut state = self.state.write().await;
+                state.annotations = reply.annotations.clone();
+                reply.annotations.clone()
+            }
+            Err(_) => Vec::new(),
+        };
+        insert_sync(fields, synced);
+        if !annotations.is_empty() {
+            fields.insert("user_annotations".into(), json!(annotations));
+            fields.insert(
+                "user_annotations_note".into(),
+                json!(format!(
+                    "The user pinned {} annotation(s) on the 3D model in the Anvil GUI. Review them and call clear_annotations once addressed.",
+                    annotations.len()
+                )),
+            );
+        }
+    }
+
     /// Makes `script` the current design here and in the GUI.
     async fn install_script(&self, script: String, params: ParamOverrides) -> ToolResult {
         let _guard = self.mutation_lock.lock().await;
@@ -178,8 +214,13 @@ impl AnvilMcpServer {
         let assembly = design.assembly.clone();
         let command = design.set_script_command();
         self.state.write().await.replace_design(design);
-        let synced = self.bridge.send(command).await;
-        design_result(&assembly, synced, warnings)
+        let synced = self.bridge.send_full(command).await;
+        let mut fields = summary::assembly(&assembly);
+        self.sync_fields(&mut fields, synced).await;
+        if !warnings.is_empty() {
+            fields.insert("warnings".into(), json!(warnings));
+        }
+        Ok(success(fields, []))
     }
 }
 
@@ -331,9 +372,14 @@ impl AnvilMcpServer {
         self.state.write().await.replace_design(design);
         let synced = match gui {
             Err(error) if error.rejection().is_none() => Err(error),
-            _ => self.bridge.send(command).await,
+            _ => self.bridge.send_full(command).await,
         };
-        design_result(&assembly, synced, warnings)
+        let mut fields = summary::assembly(&assembly);
+        self.sync_fields(&mut fields, synced).await;
+        if !warnings.is_empty() {
+            fields.insert("warnings".into(), json!(warnings));
+        }
+        Ok(success(fields, []))
     }
 
     /// Returns the design, the user's annotations and the latest simulation.
@@ -436,8 +482,9 @@ impl AnvilMcpServer {
     #[tool(
         description = "Render the current design. Without arguments, returns one image with \
                        labeled iso, front, right and top views. Supports orthographic projection, \
-                       explicit cameras, section cuts, exploded views, part highlighting and an \
-                       overhang heatmap.",
+                       explicit cameras, section cuts, exploded views, part hiding (`hidden_parts`), \
+                       per-part transparency (`part_opacity`), part highlighting and an overhang \
+                       heatmap. When the Anvil GUI has Follow enabled, the viewport tracks this view.",
         annotations(
             title = "Render views",
             read_only_hint = false,
@@ -451,11 +498,14 @@ impl AnvilMcpServer {
         Parameters(request): Parameters<RenderViewsRequest>,
     ) -> ToolResult {
         let plan = ViewPlan::new(request)?;
-        let assembly = self.assembly().await?;
+        let (assembly, design_hash) = self.assembly_and_hash().await?;
+        let view_sync = plan.bridge_view_sync(Some(design_hash));
         let renderer = self.renderer.clone();
         let images = blocking(move || plan.render(&renderer, &assembly)).await?;
         let described: Vec<Value> = images.iter().map(describe_image).collect();
-        let fields = Map::from_iter([("images".to_string(), json!(described))]);
+        let mut fields = Map::from_iter([("images".to_string(), json!(described))]);
+        let synced = self.bridge.send_full(BridgeCommand::SetView(view_sync)).await;
+        self.sync_fields(&mut fields, synced).await;
         Ok(success(fields, images.into_iter().map(|image| image.png)))
     }
 
@@ -515,7 +565,7 @@ impl AnvilMcpServer {
         let min_clearance = min_clearance(request.min_clearance_mm)?;
         let with_heatmap = request.render_heatmap.unwrap_or(true);
 
-        let assembly = self.assembly().await?;
+        let (assembly, design_hash) = self.assembly_and_hash().await?;
         let renderer = self.renderer.clone();
         let (report, heatmap) = blocking(move || {
             let report = anvil_sim::analyze_printability(
@@ -534,6 +584,17 @@ impl AnvilMcpServer {
         let Value::Object(mut fields) = serde_json::to_value(report)? else {
             return Err(anyhow!("the report is not a JSON object").into());
         };
+        let synced = self
+            .bridge
+            .send_full(BridgeCommand::SetView(BridgeViewSync {
+                mode: Some("print".into()),
+                overhang_heatmap: Some(true),
+                overhang_angle_deg: Some(overhang_angle),
+                expected_design_hash: Some(design_hash),
+                ..BridgeViewSync::default()
+            }))
+            .await;
+        self.sync_fields(&mut fields, synced).await;
         let mut image = None;
         match heatmap {
             Some(Ok(png)) => {
@@ -606,7 +667,8 @@ impl AnvilMcpServer {
                 result: SimResult::clone(&result),
                 expected_design_hash,
             };
-            insert_sync(&mut fields, self.bridge.send(command).await);
+            self.sync_fields(&mut fields, self.bridge.send_full(command).await)
+                .await;
         } else {
             fields.insert("bridge_synced".into(), false.into());
             let warning = "the design was replaced during this simulation";
@@ -737,7 +799,8 @@ impl AnvilMcpServer {
             hide_parts,
             expected_design_hash: Some(design_hash),
         };
-        insert_sync(&mut fields, self.bridge.send(command).await);
+        self.sync_fields(&mut fields, self.bridge.send_full(command).await)
+            .await;
         let mut image = None;
         match heatmap {
             Some(Ok(rendered)) => {
@@ -780,7 +843,7 @@ impl AnvilMcpServer {
             .as_deref()
             .map(images::markdown_path)
             .transpose()?;
-        let assembly = self.assembly().await?;
+        let (assembly, design_hash) = self.assembly_and_hash().await?;
         let renderer = self.renderer.clone();
         let (mut fields, image) = blocking(move || {
             let steps = assembly.effective_build_steps();
@@ -852,6 +915,16 @@ impl AnvilMcpServer {
         if fields.get("name").and_then(Value::as_str) == Some("") {
             fields.insert("name".into(), json!("Anvil Assembly"));
         }
+        let synced = self
+            .bridge
+            .send_full(BridgeCommand::SetView(BridgeViewSync {
+                mode: Some("assembly".into()),
+                build_step: Some(0),
+                expected_design_hash: Some(design_hash),
+                ..BridgeViewSync::default()
+            }))
+            .await;
+        self.sync_fields(&mut fields, synced).await;
         Ok(success(fields, image))
     }
 }
@@ -953,19 +1026,6 @@ fn insert_sync<T>(fields: &mut Map<String, Value>, synced: Result<T, BridgeError
     if let Some(message) = synced.as_ref().err().and_then(BridgeError::rejection) {
         fields.insert("bridge_error".into(), message.into());
     }
-}
-
-fn design_result<T>(
-    assembly: &Assembly,
-    synced: Result<T, BridgeError>,
-    warnings: Vec<String>,
-) -> ToolResult {
-    let mut fields = summary::assembly(assembly);
-    insert_sync(&mut fields, synced);
-    if !warnings.is_empty() {
-        fields.insert("warnings".into(), json!(warnings));
-    }
-    Ok(success(fields, []))
 }
 
 fn ensure_known_params(assembly: &Assembly, requested: &ParamOverrides) -> Result<()> {

@@ -5,7 +5,11 @@ use crate::requests::{
     RunSimulationRequest,
 };
 use crate::sheet::{Frame, Grid, stitch};
-use anvil_core::{Aabb3, Assembly, AssemblyStep, DEFAULT_PRINT_SPACING_MM, SimKeyframe, StressField};
+use anvil_core::ipc::BridgeViewSync;
+use anvil_core::{
+    Aabb3, Assembly, AssemblyStep, DEFAULT_PRINT_SPACING_MM, SimKeyframe, StepCameraView,
+    StressField,
+};
 use anvil_render::{OffscreenRenderer, OrbitCamera, RenderOptions, ViewPreset, visible_bounds};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,6 +61,23 @@ impl ViewPlan {
         let grid = Grid::for_count(if as_sheet { views.len() } else { 1 });
         let [width, height] = image_size(request.width, request.height, grid)?;
         let defaults = RenderOptions::default();
+        let hidden_parts: BTreeSet<String> = request
+            .hidden_parts
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let part_opacity_overrides = match request.part_opacity {
+            Some(map) if !map.is_empty() => {
+                for (name, &alpha) in &map {
+                    ensure!(
+                        alpha.is_finite() && (0.0..=1.0).contains(&alpha),
+                        "part_opacity for '{name}' must be a finite number from 0 to 1, got {alpha}"
+                    );
+                }
+                Some(map)
+            }
+            _ => None,
+        };
         let options = RenderOptions {
             width,
             height,
@@ -68,6 +89,8 @@ impl ViewPlan {
             overhang_heatmap: request.overhang_heatmap.unwrap_or(false),
             overhang_angle_deg: overhang_angle(request.overhang_angle_deg)?,
             highlight_part: request.highlight_part,
+            hidden_parts,
+            part_opacity_overrides,
             ..defaults
         };
         let save_to = request.save_to_path.as_deref().map(png_path).transpose()?;
@@ -77,6 +100,69 @@ impl ViewPlan {
             options,
             save_to,
         })
+    }
+
+    /// Builds a compact [`BridgeViewSync`] so a GUI window with Follow enabled mirrors this view.
+    pub fn bridge_view_sync(&self, expected_design_hash: Option<String>) -> BridgeViewSync {
+        let primary_view = self
+            .views
+            .iter()
+            .find(|v| matches!(v, ViewPreset::Custom { .. }))
+            .or_else(|| self.views.first())
+            .map(|v| match *v {
+                ViewPreset::Custom { eye, target } => StepCameraView::LookAt { eye, target },
+                preset => StepCameraView::Preset {
+                    name: preset.name().to_owned(),
+                },
+            });
+        let (section_enabled, section_axis, section_offset, section_flip) =
+            match self.options.section_plane {
+                Some(plane) => {
+                    let [ax, ay, az] = plane.axis;
+                    let (axis_name, sign) = if ax.abs() >= ay.abs() && ax.abs() >= az.abs() {
+                        ("x", ax.signum())
+                    } else if ay.abs() >= az.abs() {
+                        ("y", ay.signum())
+                    } else {
+                        ("z", az.signum())
+                    };
+                    let flip = sign < 0.0;
+                    let offset = if flip { -plane.offset_mm } else { plane.offset_mm };
+                    (Some(true), Some(axis_name.to_owned()), Some(offset), Some(flip))
+                }
+                None => (Some(false), None, None, None),
+            };
+        BridgeViewSync {
+            mode: Some(
+                if self.options.overhang_heatmap {
+                    "print"
+                } else {
+                    "cad"
+                }
+                .to_owned(),
+            ),
+            view: primary_view,
+            orthographic: Some(self.options.orthographic),
+            section_enabled,
+            section_axis,
+            section_offset,
+            section_flip,
+            explode_factor: Some(self.options.explode_factor),
+            show_grid: Some(self.options.show_grid),
+            show_payloads: Some(self.options.show_payloads),
+            overhang_heatmap: Some(self.options.overhang_heatmap),
+            overhang_angle_deg: Some(self.options.overhang_angle_deg),
+            hidden_parts: Some(self.options.hidden_parts.iter().cloned().collect()),
+            part_opacity: Some(
+                self.options
+                    .part_opacity_overrides
+                    .clone()
+                    .unwrap_or_default(),
+            ),
+            highlight_part: Some(self.options.highlight_part.clone()),
+            build_step: None,
+            expected_design_hash,
+        }
     }
 
     pub fn render(

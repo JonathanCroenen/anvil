@@ -173,7 +173,7 @@ impl AnvilApp {
             // --- Center: Dedicated 5-mode segmented tab bar ---
             let avail_w = ui.available_width();
             let tabs_w = 376.0;
-            let right_w = 185.0;
+            let right_w = 248.0;
             let lead_space = ((avail_w - tabs_w - right_w) * 0.5).max(8.0);
             ui.add_space(lead_space);
 
@@ -232,6 +232,43 @@ impl AnvilApp {
                     .clicked()
                 {
                     self.drawer_open = !self.drawer_open;
+                }
+
+                // MCP Follow toggle (ON by default): smoothly tracks agent's camera, mode, section, & visibility
+                let follow_fill = if self.follow_mcp {
+                    ACCENT_SURFACE
+                } else {
+                    BG_PILL
+                };
+                let follow_stroke = Stroke::new(
+                    1.0,
+                    if self.follow_mcp {
+                        ACCENT
+                    } else {
+                        BORDER_SUBTLE
+                    },
+                );
+                let follow_fg = if self.follow_mcp {
+                    ACCENT_HOVER
+                } else {
+                    TEXT_MUTED
+                };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Follow").size(12.0).color(follow_fg))
+                            .fill(follow_fill)
+                            .stroke(follow_stroke)
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(Vec2::new(0.0, 28.0)),
+                    )
+                    .on_hover_text(if self.follow_mcp {
+                        "Following MCP agent camera, mode, section plane & visibility (click to pause)"
+                    } else {
+                        "MCP Follow paused — click to automatically track the agent's viewport"
+                    })
+                    .clicked()
+                {
+                    self.follow_mcp = !self.follow_mcp;
                 }
 
                 self.draw_bridge_dot(ui);

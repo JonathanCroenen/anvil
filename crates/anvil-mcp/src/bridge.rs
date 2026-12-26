@@ -1,7 +1,7 @@
 //! Client of the localhost HTTP bridge that a running `anvil` GUI window serves.
 
 use anvil_core::ipc::BridgeStateSnapshot;
-use anvil_core::{BridgeCommand, BridgeResponse};
+use anvil_core::{Annotation, BridgeCommand, BridgeResponse};
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
@@ -54,6 +54,13 @@ fn build_agent(connect_timeout: Duration, total_timeout: Duration) -> ureq::Agen
         .into()
 }
 
+/// Successful reply from the GUI bridge, including any user annotations currently pinned.
+#[derive(Debug, Clone, Default)]
+pub struct BridgeReply {
+    pub state: Option<BridgeStateSnapshot>,
+    pub annotations: Vec<Annotation>,
+}
+
 fn command_timeout(command: &BridgeCommand) -> Duration {
     match command {
         BridgeCommand::SetScript { .. }
@@ -62,6 +69,7 @@ fn command_timeout(command: &BridgeCommand) -> Duration {
         BridgeCommand::Ping
         | BridgeCommand::GetState
         | BridgeCommand::SetSimResult { .. }
+        | BridgeCommand::SetView(_)
         | BridgeCommand::ClearAnnotations => FAST_TIMEOUT,
     }
 }
@@ -98,6 +106,11 @@ impl BridgeClient {
         &self,
         command: BridgeCommand,
     ) -> Result<Option<BridgeStateSnapshot>, BridgeError> {
+        self.send_full(command).await.map(|reply| reply.state)
+    }
+
+    /// Runs `command` in the GUI and returns both any snapshot state and active GUI annotations.
+    pub async fn send_full(&self, command: BridgeCommand) -> Result<BridgeReply, BridgeError> {
         let Some(url) = self.url.clone() else {
             return Err(BridgeError::Disabled);
         };
@@ -108,7 +121,19 @@ impl BridgeClient {
             })
             .await;
         let result = match response {
-            Ok(Ok(BridgeResponse::Ok { state, .. })) => Ok(state),
+            Ok(Ok(BridgeResponse::Ok {
+                state, annotations, ..
+            })) => {
+                let annotations = if annotations.is_empty() {
+                    state
+                        .as_ref()
+                        .map(|s| s.annotations.clone())
+                        .unwrap_or_default()
+                } else {
+                    annotations
+                };
+                Ok(BridgeReply { state, annotations })
+            }
             Ok(Ok(BridgeResponse::Error { message })) => Err(BridgeError::Rejected(message)),
             Ok(Err(error)) => Err(BridgeError::Unreachable(error.to_string())),
             Err(error) => Err(BridgeError::Unreachable(error.to_string())),
