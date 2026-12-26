@@ -1,10 +1,14 @@
 //! Exact triangle-mesh queries in millimeters: signed distance between solids, point containment,
 //! shell decomposition and volume integrals.
 
+mod depth;
+
+use self::depth::penetration_depth;
+use crate::convert::dvec;
 use anvil_core::MeshData;
 use glam::{DMat3, DVec3};
 use rapier3d::math::{Pose as RPose, Vector};
-use rapier3d::parry::bounding_volume::{Aabb, BoundingVolume};
+use rapier3d::parry::bounding_volume::Aabb;
 use rapier3d::parry::query::{self, PointQueryWithLocation, Ray, RayCast};
 use rapier3d::parry::shape::{TriMesh, TriMeshFlags, Triangle};
 use std::cell::Cell;
@@ -12,6 +16,9 @@ use std::collections::HashMap;
 
 /// Vertices closer than this (per axis) are treated as one when rebuilding connectivity.
 const WELD_MM: f64 = 1.0e-4;
+/// Triangles lower than this have no usable normal: their corners are collinear up to the precision
+/// of the coordinates.
+const MIN_TRIANGLE_HEIGHT_MM: f64 = 1.0e-5;
 /// Surfaces closer than this are considered touching; also the smallest depth reported as overlap.
 const TOUCH_MM: f32 = 1.0e-4;
 
@@ -25,6 +32,17 @@ pub(crate) struct WeldedMesh {
 impl WeldedMesh {
     /// Welds `mesh`, orienting triangles so that the enclosed volume is positive.
     pub fn new(mesh: &MeshData) -> Self {
+        let mut welded = Self::as_wound(mesh);
+        if welded.is_inside_out() {
+            for tri in &mut welded.indices {
+                tri.swap(1, 2);
+            }
+        }
+        welded
+    }
+
+    /// Welds `mesh`, keeping the orientation of its triangles.
+    pub fn as_wound(mesh: &MeshData) -> Self {
         let mut ids: HashMap<[i64; 3], u32> = HashMap::with_capacity(mesh.positions.len());
         let mut out = Self::default();
         let remap: Vec<Option<u32>> = mesh
@@ -44,19 +62,17 @@ impl WeldedMesh {
         let vertex = |i: u32| remap.get(i as usize).copied().flatten();
         for &[a, b, c] in &mesh.indices {
             if let (Some(a), Some(b), Some(c)) = (vertex(a), vertex(b), vertex(c))
-                && a != b
-                && b != c
-                && c != a
+                && !is_degenerate([a, b, c].map(|v| out.positions[v as usize]))
             {
                 out.indices.push([a, b, c]);
             }
         }
-        if out.volume_moments().volume < 0.0 {
-            for tri in &mut out.indices {
-                tri.swap(1, 2);
-            }
-        }
         out
+    }
+
+    /// Whether the triangles face the enclosed volume.
+    pub fn is_inside_out(&self) -> bool {
+        self.volume_moments().volume < 0.0
     }
 
     pub fn is_empty(&self) -> bool {
@@ -104,17 +120,23 @@ impl WeldedMesh {
     }
 
     pub fn volume_moments(&self) -> VolumeMoments {
-        VolumeMoments::of(self.indices.iter().map(|tri| {
-            tri.map(|v| {
-                let p = self.positions[v as usize];
-                DVec3::new(p.x as f64, p.y as f64, p.z as f64)
-            })
-        }))
+        VolumeMoments::of(
+            self.indices
+                .iter()
+                .map(|tri| tri.map(|v| dvec(self.positions[v as usize]))),
+        )
     }
 
     pub fn bounds(&self) -> Aabb {
         Aabb::from_points(self.positions.iter().copied())
     }
+}
+
+/// Whether a triangle encloses no area.
+fn is_degenerate(corners: [Vector; 3]) -> bool {
+    let [a, b, c] = corners.map(dvec);
+    let longest = (b - a).length().max((c - b).length()).max((a - c).length());
+    (b - a).cross(c - a).length() <= MIN_TRIANGLE_HEIGHT_MM * longest
 }
 
 /// Signed volume, centroid and unit-density inertia tensor (about the centroid) of a closed surface.
@@ -218,36 +240,60 @@ impl Solid {
 
     /// Ray-parity containment test, voted over three directions so that a ray grazing an edge
     /// cannot flip the result on its own.
-    fn contains(&self, point: Vector) -> bool {
+    pub fn contains(&self, point: Vector) -> bool {
+        self.odd_rays(point) >= 2
+    }
+
+    /// Number of rays, out of three, that cross the surface an odd number of times on their way
+    /// from `point`. Zero is reported as soon as two of them do not.
+    fn odd_rays(&self, point: Vector) -> usize {
         const DIRECTIONS: [Vector; 3] = [
             Vector::new(0.531_7, 0.267_3, 0.803_7),
             Vector::new(-0.713_9, 0.601_1, 0.359_3),
             Vector::new(0.198_7, -0.871_3, -0.448_9),
         ];
-        let odd = DIRECTIONS
-            .iter()
-            .filter(|&&dir| {
-                let ray = Ray::new(point, dir);
-                let crossings = self
-                    .mesh
-                    .bvh()
-                    .leaves(|node| node.cast_ray(&ray, f32::MAX) < f32::MAX)
-                    .filter(|&i| {
-                        self.mesh
-                            .triangle(i)
-                            .cast_local_ray(&ray, f32::MAX, true)
-                            .is_some()
-                    })
-                    .count();
-                crossings % 2 == 1
-            })
-            .count();
-        odd >= 2
+        let [first, second, third] = DIRECTIONS.map(|dir| Ray::new(point, dir));
+        let odd = |ray: &Ray| {
+            let crossings = self
+                .mesh
+                .bvh()
+                .leaves(|node| node.cast_ray(ray, f32::MAX) < f32::MAX)
+                .filter(|&i| {
+                    self.mesh
+                        .triangle(i)
+                        .cast_local_ray(ray, f32::MAX, true)
+                        .is_some()
+                })
+                .count();
+            usize::from(crossings % 2 == 1)
+        };
+        match odd(&first) + odd(&second) {
+            0 => 0,
+            votes => votes + odd(&third),
+        }
     }
 
-    fn project(&self, point: Vector) -> (Vector, bool) {
+    /// Closest point of the surface, the triangle it lies on, and the signed distance to it, which
+    /// is positive inside the solid.
+    fn depth_below_surface(&self, point: Vector) -> (Triangle, f32) {
+        let (projection, (triangle, _)) =
+            self.mesh.project_local_point_and_get_location(point, false);
+        let distance = (projection.point - point).length();
+        // The normal at the closest point is misleading next to slivers and T-junctions, and rays
+        // are next to holes. Unanimous rays need no confirmation by the normal.
+        let inside = self.mesh.local_aabb().contains_local_point(point)
+            && match self.odd_rays(point) {
+                3 => true,
+                2 => projection.is_inside,
+                _ => false,
+            };
+        let depth = if inside { distance } else { -distance };
+        (self.mesh.triangle(triangle), depth)
+    }
+
+    fn project(&self, point: Vector) -> Vector {
         let (projection, _) = self.mesh.project_local_point_and_get_location(point, false);
-        (projection.point, projection.is_inside)
+        projection.point
     }
 }
 
@@ -282,7 +328,7 @@ pub(crate) fn signed_distance(a: &Solid, pose_a: &RPose, b: &Solid, pose_b: &RPo
             return gap;
         }
     }
-    let depth = deepest_point_inside(a, b, &a_in_b).max(deepest_point_inside(b, a, &b_in_a));
+    let depth = penetration_depth(a, &a_in_b, b, &b_in_a);
     if depth > TOUCH_MM { -depth } else { 0.0 }
 }
 
@@ -293,9 +339,8 @@ pub(crate) fn surface_distance(a: &Solid, b: &Solid, b_in_a: &RPose) -> f32 {
     let mut on_b = b_in_a.transform_point(b.mesh.local_aabb().center());
     let mut bound = f32::MAX;
     for _ in 0..8 {
-        let (on_a, _) = a.project(on_b);
-        let (local, _) = b.project(a_in_b.transform_point(on_a));
-        on_b = b_in_a.transform_point(local);
+        let on_a = a.project(on_b);
+        on_b = b_in_a.transform_point(b.project(a_in_b.transform_point(on_a)));
         bound = bound.min((on_a - on_b).length());
     }
 
@@ -323,80 +368,11 @@ pub(crate) fn surface_distance(a: &Solid, b: &Solid, b_in_a: &RPose) -> f32 {
     best.get()
 }
 
-/// Depth below `outer`'s surface of the deepest sampled point of `inner`'s surface.
-fn deepest_point_inside(inner: &Solid, outer: &Solid, inner_to_outer: &RPose) -> f32 {
-    /// Sample spacing as a fraction of the overlap region's largest side.
-    const SPACING_DIVISIONS: f32 = 12.0;
-    const MAX_SAMPLES: usize = 20_000;
-
-    let inner_bounds = inner.mesh.local_aabb().transform_by(inner_to_outer);
-    let Some(region) = outer
-        .mesh
-        .local_aabb()
-        .loosened(TOUCH_MM)
-        .intersection(&inner_bounds.loosened(TOUCH_MM))
-    else {
-        return 0.0;
-    };
-    let region_in_inner = region.transform_by(&inner_to_outer.inverse());
-    let spacing = (region.extents().max_element() / SPACING_DIVISIONS).max(0.05);
-
-    let mut deepest = 0.0_f32;
-    let mut samples = 0;
-    let mut polygon = Vec::new();
-    let mut workspace = Vec::new();
-    for i in inner.mesh.bvh().intersect_aabb(&region_in_inner) {
-        let tri = inner.mesh.triangle(i).transformed(inner_to_outer);
-        polygon.clear();
-        polygon.extend_from_slice(tri.vertices());
-        region.clip_polygon_with_workspace(&mut polygon, &mut workspace);
-        for_each_polygon_sample(&polygon, spacing, |point| {
-            samples += 1;
-            let (surface, inside) = outer.project(point);
-            let depth = (surface - point).length();
-            // The parity test only runs for a new maximum, so it stays cheap while guarding
-            // against a misleading pseudo-normal next to sliver triangles.
-            if inside && depth > deepest + 1e-6 && outer.contains(point) {
-                deepest = depth;
-            }
-        });
-        if samples > MAX_SAMPLES {
-            break;
-        }
-    }
-    deepest
-}
-
-/// Visits a grid of points covering a convex polygon, including its corners and centroid.
-fn for_each_polygon_sample(polygon: &[Vector], spacing: f32, mut visit: impl FnMut(Vector)) {
-    if polygon.len() < 3 {
-        return;
-    }
-    let center = polygon.iter().copied().sum::<Vector>() / polygon.len() as f32;
-    visit(center);
-    for i in 0..polygon.len() {
-        let a = polygon[i];
-        let b = polygon[(i + 1) % polygon.len()];
-        let longest = (b - a)
-            .length()
-            .max((a - center).length())
-            .max((b - center).length());
-        let n = (longest / spacing).ceil().clamp(1.0, 24.0) as usize;
-        for ring in 1..=n {
-            // The endpoint shared with the next fan triangle is left to that triangle.
-            for step in 0..ring {
-                let outward = ring as f32 / n as f32;
-                let along = step as f32 / ring as f32;
-                visit(center + (a.lerp(b, along) - center) * outward);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_meshes::{box_mesh, cylinder_mesh, hollow_box_mesh};
+    use crate::test_meshes::{box_mesh, cylinder_mesh, hollow_box_mesh, sphere_mesh};
+    use rapier3d::math::Rotation;
 
     fn solid(mesh: &MeshData) -> Solid {
         Solid::new(mesh).expect("test mesh has triangles")
@@ -455,5 +431,81 @@ mod tests {
             tri.swap(0, 1);
         }
         assert!(WeldedMesh::new(&mesh).volume_moments().volume > 0.99);
+    }
+
+    #[test]
+    fn rod_through_a_thin_wall_overlaps_by_its_radius() {
+        let shell = solid(&hollow_box_mesh(50.0, 49.7));
+        let rod = solid(&box_mesh([-30.0, -1.5, -1.5], [30.0, 1.5, 1.5]));
+        let pose = at(50.0, 7.3, -11.1);
+        for (a, pose_a, b, pose_b) in [
+            (&shell, RPose::IDENTITY, &rod, pose),
+            (&rod, pose, &shell, RPose::IDENTITY),
+        ] {
+            let d = signed_distance(a, &pose_a, b, &pose_b);
+            assert!((d + 1.5).abs() < 0.02, "{d}");
+        }
+    }
+
+    #[test]
+    fn crossing_thin_plates_overlap_by_half_their_thickness() {
+        let plate = solid(&box_mesh([-50.0, -50.0, -0.15], [50.0, 50.0, 0.15]));
+        let upright = RPose::from_parts(
+            Vector::new(11.3, -4.7, 3.1),
+            Rotation::from_rotation_z(0.4) * Rotation::from_rotation_y(1.4),
+        );
+        let d = signed_distance(&plate, &RPose::IDENTITY, &plate, &upright);
+        assert!((-0.17..-0.14).contains(&d), "{d}");
+    }
+
+    #[test]
+    fn detailed_ball_reaches_into_the_walls_of_a_box_around_it() {
+        let ball_mesh = sphere_mesh(20.0, 200);
+        assert!(ball_mesh.indices.len() > 30_000);
+        let ball = solid(&ball_mesh);
+        let shell = solid(&hollow_box_mesh(25.0, 19.8));
+        for tilt in [0.0, 0.3] {
+            let pose = RPose::from_parts(Vector::ZERO, Rotation::from_rotation_y(tilt));
+            let d = signed_distance(&shell, &RPose::IDENTITY, &ball, &pose);
+            assert!((d + 0.2).abs() < 0.02, "tilted by {tilt}: {d}");
+        }
+    }
+
+    #[test]
+    fn detailed_ball_presses_into_one_side_of_its_socket() {
+        // The surfaces run close to each other everywhere, but overlap on one side only.
+        let ball = solid(&sphere_mesh(20.0, 100));
+        let mut socket = sphere_mesh(25.0, 100);
+        let cavity = sphere_mesh(20.5, 100);
+        let first = socket.positions.len() as u32;
+        socket.positions.extend(cavity.positions);
+        let inward = cavity.indices.iter().map(|&[a, b, c]| [b, a, c]);
+        socket.indices.extend(inward.map(|t| t.map(|v| v + first)));
+        let socket = solid(&socket);
+        for offset in [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.6, -0.5, 0.62]] {
+            let expected = 0.5 - Vector::from_array(offset).length();
+            let pose = RPose::from_translation(Vector::from_array(offset));
+            let d = signed_distance(&socket, &RPose::IDENTITY, &ball, &pose);
+            assert!((d - expected).abs() < 0.02, "moved by {offset:?}: {d}");
+        }
+    }
+
+    #[test]
+    fn overlap_is_found_among_triangles_without_area() {
+        // Every edge of the box is split by a vertex that only a collinear triangle uses.
+        let mut mesh = box_mesh([-5.0; 3], [5.0; 3]);
+        let sound = mesh.indices.clone();
+        for &[a, b, _] in &sound {
+            let [p, q] = [a, b].map(|i| Vector::from_array(mesh.positions[i as usize]));
+            mesh.positions.push(p.lerp(q, 0.3).to_array());
+            mesh.indices.push([a, b, mesh.positions.len() as u32 - 1]);
+        }
+        let welded = WeldedMesh::new(&mesh);
+        assert_eq!(welded.indices.len(), sound.len());
+        let (a, b) = (solid(&mesh), solid(&box_mesh([-5.0; 3], [5.0; 3])));
+        for (offset, expected) in [(9.0, -1.0), (10.5, 0.5)] {
+            let d = signed_distance(&a, &RPose::IDENTITY, &b, &at(offset, 0.4, 0.7));
+            assert!((d - expected).abs() < 1e-3, "offset {offset}: {d}");
+        }
     }
 }

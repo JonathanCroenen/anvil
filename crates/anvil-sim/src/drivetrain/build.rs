@@ -1,6 +1,6 @@
 //! Translates joint definitions into the coordinates and relations of a drivetrain.
 
-use super::{Closure, Dof, Member, Motor, limits_si, split_pose};
+use super::{Base, Closure, Dof, Member, Motor, limits_si, split_pose};
 use crate::convert::SCALE;
 use crate::topology::{Link, Topology, Up};
 use anvil_core::{Assembly, JointDef, JointKind};
@@ -106,20 +106,34 @@ impl<'a> Builder<'a> {
             .collect()
     }
 
-    /// The bodies moved by the train.
-    pub fn members(&self) -> Vec<Member> {
-        (0..self.assembly.parts.len())
-            .filter(|&part| self.groups.contains(&self.topology.group_of[part]))
-            .map(|body| Member {
-                body,
-                chain: self
-                    .topology
-                    .path(self.topology.group_of[body])
+    /// The bodies moved by the train, and the movable bases they stand on.
+    pub fn members(&self) -> (Vec<Member>, Vec<Base>) {
+        let parts = || 0..self.assembly.parts.len();
+        let group_of = |part: usize| self.topology.group_of[part];
+        let mut base_of_group: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut bases: Vec<Base> = Vec::new();
+        let members = parts()
+            .filter(|&part| self.groups.contains(&group_of(part)))
+            .map(|body| {
+                let root = self.topology.root(group_of(body));
+                let base = (root != self.topology.world_group).then(|| {
+                    *base_of_group.entry(root).or_insert_with(|| {
+                        let welded = parts().filter(|&part| group_of(part) == root);
+                        bases.push(Base {
+                            parts: welded.collect(),
+                        });
+                        bases.len() - 1
+                    })
+                });
+                let path = self.topology.path(group_of(body));
+                let chain = path
                     .iter()
                     .flat_map(|up| self.dofs_of_link[&up.link].iter().copied())
-                    .collect(),
+                    .collect();
+                Member { body, chain, base }
             })
-            .collect()
+            .collect();
+        (members, bases)
     }
 
     fn add_group(&mut self, group: usize) {
@@ -277,7 +291,7 @@ impl<'a> Builder<'a> {
                     ..m
                 }),
                 limits: limits_si(def)
-                    .filter(|_| Motor::of(def).is_some())
+                    .filter(|_| link.kind != JointKind::Spherical)
                     .map(|[low, high]| {
                         if up.is_child {
                             [low, high]

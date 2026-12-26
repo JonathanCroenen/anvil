@@ -1,16 +1,15 @@
 //! FDM printability analysis: overhangs, bed adhesion, loose shells, wall thickness and bed fit.
 
-use crate::geometry::{Solid, WeldedMesh, surface_distance};
+use crate::geometry::{DisjointSets, Solid, WeldedMesh, surface_distance};
 use crate::measure::clearances_between;
-use anvil_core::{Assembly, JointKind, MeshData, Part, PartPrintReport, PrintabilityReport};
+use anvil_core::{
+    Assembly, BED_CONTACT_TOLERANCE_MM, JointKind, MeshData, OVERHANG_ANGLE_TOLERANCE_DEG, Part,
+    PartPrintReport, PrintabilityReport,
+};
 use rapier3d::math::{Pose as RPose, Vector};
 use rapier3d::parry::query::{Ray, RayCast};
 use rapier3d::parry::shape::Triangle;
 
-/// Height above the lowest point within which a face rests on the build plate.
-const BED_TOLERANCE_MM: f32 = 0.15;
-/// Angle below which a face counts as exactly at the overhang threshold.
-const ANGLE_TOLERANCE_DEG: f32 = 0.25;
 const SEVERE_OVERHANG_DEG: f32 = 60.0;
 /// Overhanging area too small to be worth a warning.
 const NEGLIGIBLE_OVERHANG_MM2: f64 = 1.0;
@@ -22,6 +21,8 @@ const FUSED_MM: f32 = 0.02;
 const MAX_SLENDERNESS: f32 = 5.0;
 /// Approximate number of rays used to estimate wall thickness.
 const WALL_SAMPLES: f32 = 3000.0;
+/// Triangles up to which each one gets its own ray, whatever its size.
+const MAX_WALL_TRIANGLES: usize = 12_000;
 const WALL_TOLERANCE_MM: f32 = 0.01;
 
 /// Checks every printable part of the assembly in its world orientation.
@@ -60,12 +61,7 @@ pub fn analyze_printability(
             "the parts fit the bed one by one, but not in their assembled layout".to_string(),
         );
     }
-    let welded = |a: &str, b: &str| {
-        assembly.joints.iter().any(|j| {
-            j.kind == JointKind::Fixed
-                && ((j.parent == a && j.child == b) || (j.parent == b && j.child == a))
-        })
-    };
+    let mut welded = welded_pairs(assembly);
     for pair in &clearances {
         if pair.status == "ok" || welded(&pair.part_a, &pair.part_b) {
             continue;
@@ -93,17 +89,38 @@ pub fn analyze_printability(
     }
 }
 
+/// Tells whether two parts are held together by `Fixed` joints, directly or through other parts.
+fn welded_pairs(assembly: &Assembly) -> impl FnMut(&str, &str) -> bool {
+    let index = |name: &str| assembly.parts.iter().position(|p| p.name == name);
+    let mut groups = DisjointSets::new(assembly.parts.len());
+    for joint in assembly
+        .joints
+        .iter()
+        .filter(|j| j.kind == JointKind::Fixed)
+    {
+        if let (Some(parent), Some(child)) = (index(&joint.parent), index(&joint.child)) {
+            groups.union(parent, child);
+        }
+    }
+    move |a, b| match (index(a), index(b)) {
+        (Some(a), Some(b)) => groups.find(a) == groups.find(b),
+        _ => false,
+    }
+}
+
 /// Overhang severity of every triangle, in mesh order, for heatmaps: 0 when the face prints
 /// without support, rising to 1 for a horizontal ceiling.
 ///
 /// `mesh` must be in print orientation (Z-up) with its lowest point at `min_z`; faces resting on
 /// the bed are safe. `threshold_deg` is the steepest printable overhang, measured from vertical.
+/// A closed mesh may be wound either way.
 pub fn compute_overhang_severity_per_triangle(
     mesh: &MeshData,
     min_z: f32,
     threshold_deg: f32,
 ) -> Vec<f32> {
     let range = (90.0 - threshold_deg).max(1.0);
+    let inside_out = WeldedMesh::as_wound(mesh).is_inside_out();
     mesh.indices
         .iter()
         .map(|tri| {
@@ -115,8 +132,13 @@ pub fn compute_overhang_severity_per_triangle(
             else {
                 return 0.0;
             };
-            let angle = overhang_angle(&Triangle::new(a, b, c), min_z);
-            if angle > threshold_deg + ANGLE_TOLERANCE_DEG {
+            let outward = if inside_out {
+                Triangle::new(a, c, b)
+            } else {
+                Triangle::new(a, b, c)
+            };
+            let angle = overhang_angle(&outward, min_z);
+            if angle > threshold_deg + OVERHANG_ANGLE_TOLERANCE_DEG {
                 ((angle - threshold_deg) / range).clamp(0.0, 1.0)
             } else {
                 0.0
@@ -139,7 +161,7 @@ fn overhang_angle(tri: &Triangle, min_z: f32) -> f32 {
 fn rests_on_bed(tri: &Triangle, min_z: f32) -> bool {
     tri.vertices()
         .iter()
-        .all(|v| v.z <= min_z + BED_TOLERANCE_MM)
+        .all(|v| v.z <= min_z + BED_CONTACT_TOLERANCE_MM)
 }
 
 /// Whether a part fits the bed, turned by 90° about Z if needed.
@@ -280,9 +302,9 @@ impl FaceAreas {
             let area = f64::from(tri.area());
             areas.total += area;
             let angle = overhang_angle(&tri, min_z);
-            if angle > threshold_deg + ANGLE_TOLERANCE_DEG {
+            if angle > threshold_deg + OVERHANG_ANGLE_TOLERANCE_DEG {
                 areas.overhang += area;
-                if angle > SEVERE_OVERHANG_DEG + ANGLE_TOLERANCE_DEG {
+                if angle > SEVERE_OVERHANG_DEG + OVERHANG_ANGLE_TOLERANCE_DEG {
                     areas.severe += area;
                 }
             }
@@ -335,7 +357,8 @@ fn floating_shells(mesh: &WeldedMesh, min_z: f32) -> Vec<f32> {
         .collect()
 }
 
-/// Thinnest wall found by casting rays from the surface straight into the material.
+/// Thinnest wall found by casting rays from the surface straight into the material. `None` when no
+/// two faces enclose one.
 fn min_wall_thickness(mesh: &WeldedMesh) -> Option<f32> {
     /// Distance by which a ray starts below the surface, to skip the face it leaves from.
     const INSET_MM: f32 = 1.0e-3;
@@ -347,11 +370,23 @@ fn min_wall_thickness(mesh: &WeldedMesh) -> Option<f32> {
     let count = mesh.indices.len();
     let total: f32 = (0..count).map(|i| mesh.triangle(i).area()).sum();
     let area_per_sample = (total / WALL_SAMPLES).max(1e-6);
-    let stride = (count as f32 / (4.0 * WALL_SAMPLES)).ceil().max(1.0) as usize;
+    // Detailed meshes get one ray per this much area, shared by consecutive small triangles.
+    // Larger ones always have their own.
+    let area_per_triangle = if count > MAX_WALL_TRIANGLES {
+        total / MAX_WALL_TRIANGLES as f32
+    } else {
+        0.0
+    };
 
     let mut thinnest: Option<f32> = None;
-    for i in (0..count).step_by(stride) {
+    let mut unseen_area = 0.0;
+    for (i, corners) in mesh.indices.iter().enumerate() {
         let tri = mesh.triangle(i);
+        unseen_area += tri.area();
+        if unseen_area < area_per_triangle {
+            continue;
+        }
+        unseen_area = 0.0;
         let Some(normal) = tri.normal() else {
             continue;
         };
@@ -367,14 +402,22 @@ fn min_wall_thickness(mesh: &WeldedMesh) -> Option<f32> {
             else {
                 continue;
             };
+            let wall = hit.time_of_impact + INSET_MM;
+            if thinnest.is_some_and(|t| wall >= t) {
+                continue;
+            }
+            // The sides of an edge or tip come arbitrarily close where they meet.
+            let is_adjacent = mesh.indices[hit.subshape as usize]
+                .iter()
+                .any(|v| corners.contains(v));
             let faces_back = solid
                 .mesh
                 .triangle(hit.subshape)
                 .normal()
                 .is_some_and(|n| n.dot(normal) < MAX_FACING);
-            if faces_back {
-                let wall = hit.time_of_impact + INSET_MM;
-                thinnest = Some(thinnest.map_or(wall, |t| t.min(wall)));
+            let middle = ray.point_at(0.5 * hit.time_of_impact);
+            if !is_adjacent && faces_back && solid.contains(middle) {
+                thinnest = Some(wall);
             }
         }
     }
@@ -401,7 +444,7 @@ fn subdivision_centers(tri: &Triangle, n: usize) -> impl Iterator<Item = Vector>
 mod tests {
     use super::*;
     use crate::test_meshes::{
-        assembly, box_mesh, grid_solid, hollow_box_mesh, joint, part, part_at,
+        assembly, box_mesh, grid_solid, hollow_box_mesh, joint, part, part_at, sphere_mesh,
     };
 
     const BED: [f32; 3] = [220.0, 220.0, 250.0];
@@ -421,14 +464,10 @@ mod tests {
 
     /// 20 mm cube on the bed plus a 10 mm cube starting at `gap` above its top face.
     fn stacked_cubes(gap: f32) -> MeshData {
-        let mut mesh = box_mesh([0.0; 3], [20.0; 3]);
-        let upper = box_mesh([5.0, 5.0, 20.0 + gap], [15.0, 15.0, 30.0 + gap]);
-        let offset = mesh.positions.len() as u32;
-        mesh.positions.extend(upper.positions);
-        mesh.indices
-            .extend(upper.indices.iter().map(|t| t.map(|i| i + offset)));
-        mesh.recompute_normals();
-        mesh
+        merged([
+            box_mesh([0.0; 3], [20.0; 3]),
+            box_mesh([5.0, 5.0, 20.0 + gap], [15.0, 15.0, 30.0 + gap]),
+        ])
     }
 
     /// 10 mm post with a 20 mm long ledge sticking out at mid height.
@@ -559,5 +598,93 @@ mod tests {
         scene.joints = vec![joint("glue", JointKind::Fixed, "a", "b")];
         let report = analyze_printability(&scene, 0.4, 45.0, BED, 0.2);
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
+    /// Meshes side by side in one part.
+    fn merged(meshes: impl IntoIterator<Item = MeshData>) -> MeshData {
+        let mut merged = MeshData::default();
+        for mesh in meshes {
+            let offset = merged.positions.len() as u32;
+            merged.positions.extend(mesh.positions);
+            let shifted = mesh.indices.iter().map(|t| t.map(|i| i + offset));
+            merged.indices.extend(shifted);
+        }
+        merged.recompute_normals();
+        merged
+    }
+
+    #[test]
+    fn sharp_edge_is_not_a_thin_wall() {
+        // A 40 mm long, 20 mm high ramp that ends in a knife edge.
+        let ramp = MeshData::new(
+            vec![
+                [0.0, 0.0, 0.0],
+                [0.0, 30.0, 0.0],
+                [40.0, 0.0, 0.0],
+                [40.0, 30.0, 0.0],
+                [40.0, 0.0, 20.0],
+                [40.0, 30.0, 20.0],
+            ],
+            vec![
+                [0, 1, 3],
+                [0, 3, 2],
+                [0, 4, 5],
+                [0, 5, 1],
+                [2, 3, 5],
+                [2, 5, 4],
+                [0, 2, 4],
+                [1, 5, 3],
+            ],
+        );
+        let report = single(ramp);
+        assert!(report.watertight);
+        assert!(!has_warning(&report, "walls"), "{report:?}");
+    }
+
+    #[test]
+    fn overlapping_shells_do_not_form_a_wall_where_they_overlap() {
+        // The upper cube is sunk 0.1 mm into the lower one.
+        let report = single(stacked_cubes(-0.1));
+        let wall = report.min_wall_estimate_mm.unwrap();
+        assert!((wall - 10.0).abs() < 0.01, "{report:?}");
+    }
+
+    #[test]
+    fn large_thin_plate_is_found_next_to_a_detailed_shape() {
+        let ball = sphere_mesh(10.0, 280);
+        let plate = box_mesh([20.0, 0.0, -10.0], [40.0, 20.0, -9.7]);
+        let report = single(merged([ball, plate]));
+        let wall = report.min_wall_estimate_mm.unwrap();
+        assert!((wall - 0.3).abs() < 0.01, "{report:?}");
+    }
+
+    #[test]
+    fn parts_welded_through_others_may_touch() {
+        let cube = |name: &str, x: f32| part_at(name, box_mesh([0.0; 3], [10.0; 3]), [x, 0.0, 0.0]);
+        let mut bridge = part_at("bridge", box_mesh([0.0; 3], [5.0; 3]), [0.0, 40.0, 0.0]);
+        bridge.is_payload = true;
+        let glue = |child: &str| joint(child, JointKind::Fixed, "bridge", child);
+        let parts = vec![cube("a", 0.0), bridge, cube("b", 10.1)];
+        let warnings = |joints| {
+            let scene = assembly(parts.clone(), joints);
+            analyze_printability(&scene, 0.4, 45.0, BED, 0.2).warnings
+        };
+        assert!(warnings(vec![glue("a")]).iter().any(|w| w.contains("fuse")));
+        assert_eq!(warnings(vec![glue("a"), glue("b")]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn heatmap_agrees_with_the_report_for_inverted_meshes() {
+        let mesh = ledge();
+        let mut inverted = mesh.clone();
+        for tri in &mut inverted.indices {
+            tri.swap(1, 2);
+        }
+        let severity = compute_overhang_severity_per_triangle(&inverted, 0.0, 45.0);
+        assert_eq!(
+            severity,
+            compute_overhang_severity_per_triangle(&mesh, 0.0, 45.0)
+        );
+        assert!((single(inverted).overhang_area_mm2 - 200.0).abs() < 0.1);
     }
 }

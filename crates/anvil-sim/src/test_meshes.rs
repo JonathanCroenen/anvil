@@ -116,6 +116,31 @@ pub(crate) fn cylinder_mesh(radius: f32, z0: f32, z1: f32, segments: usize) -> M
     prism(&outline, z0, z1)
 }
 
+/// Ball around the origin made of `segments` meridians and half as many rings.
+pub(crate) fn sphere_mesh(radius: f32, segments: usize) -> MeshData {
+    let rings = segments / 2;
+    let mut positions = vec![[0.0, 0.0, -radius], [0.0, 0.0, radius]];
+    for ring in 1..rings {
+        let (r, z) = (ring as f32 / rings as f32 * std::f32::consts::PI).sin_cos();
+        positions.extend((0..segments).map(|i| {
+            let (y, x) = (i as f32 / segments as f32 * std::f32::consts::TAU).sin_cos();
+            [radius * r * x, radius * r * y, -radius * z]
+        }));
+    }
+    let vertex = |ring: usize, i: usize| (2 + (ring - 1) * segments + i % segments) as u32;
+    let mut indices = Vec::new();
+    for i in 0..segments {
+        indices.push([0, vertex(1, i + 1), vertex(1, i)]);
+        indices.push([1, vertex(rings - 1, i), vertex(rings - 1, i + 1)]);
+        for ring in 1..rings - 1 {
+            let (a, b) = (vertex(ring, i), vertex(ring, i + 1));
+            let (c, d) = (vertex(ring + 1, i + 1), vertex(ring + 1, i));
+            indices.extend([[a, b, c], [a, c, d]]);
+        }
+    }
+    MeshData::new(positions, indices)
+}
+
 pub(crate) fn part(name: &str, mesh: MeshData) -> Part {
     part_at(name, mesh, [0.0; 3])
 }

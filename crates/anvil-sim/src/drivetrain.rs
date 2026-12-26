@@ -7,6 +7,12 @@
 //! (Rapier's own joint motors converge poorly there), and every impulse has its reaction. Angles
 //! are measured relative to the body that carries the axis, so planetary stages work as well.
 //!
+//! A mechanism on a base that can move, such as a crane on a loose foot, sees less inertia than one
+//! bolted to the world, because the base recoils. The mass matrix accounts for that, so the relative
+//! rates come out as intended however light the base is.
+//!
+//! A joint that reaches one of its limits holds back everything coupled to it, down to the motor.
+//!
 //! Contact forces only become known while Rapier solves a step. Those of the previous step are
 //! taken into account up front, and Rapier's joint motors hold the planned rates against the rest,
 //! with whatever strength the train's motors have left.
@@ -15,7 +21,7 @@ mod build;
 mod rows;
 
 use self::build::Builder;
-use self::rows::{Row, Solution, jacobian, regularized_inverse, solve_rows};
+use self::rows::{Row, Side, Solution, Stop, jacobian, regularized_inverse, solve};
 use crate::colliders::BodyMass;
 use crate::convert::{SCALE, dvec, from_dvec};
 use crate::topology::Topology;
@@ -121,6 +127,14 @@ struct Dof {
 struct Member {
     body: usize,
     chain: Vec<usize>,
+    /// Index of the base that carries the chain; `None` when that is part of the world.
+    base: Option<usize>,
+}
+
+/// A rigid group that carries members of the train and is free to move itself.
+#[derive(Clone)]
+struct Base {
+    parts: Vec<usize>,
 }
 
 /// A joint that closes a loop, such as the last hinge of a four-bar linkage. It has no coordinate
@@ -139,6 +153,7 @@ struct Closure {
 pub(crate) struct Drivetrain {
     dofs: Vec<Dof>,
     members: Vec<Member>,
+    bases: Vec<Base>,
     couplings: Vec<Vec<(usize, f64)>>,
     closures: Vec<Closure>,
     masses: Vec<BodyMass>,
@@ -169,7 +184,19 @@ struct Screw {
     anchor: DVec3,
 }
 
+/// Motions of a body, as an index and the linear and angular velocity at its center of mass.
+type Twists = Vec<(usize, (DVec3, DVec3))>;
+
 impl Screw {
+    /// The six independent motions of a free body: along and about the axes through `origin`.
+    fn freedoms(origin: DVec3) -> [Self; 6] {
+        std::array::from_fn(|i| Self {
+            angular: i >= 3,
+            axis: DVec3::AXES[i % 3],
+            anchor: origin,
+        })
+    }
+
     /// Linear and angular velocity given to a body with the center of mass at `com` by a unit rate.
     fn twist(&self, com: DVec3) -> (DVec3, DVec3) {
         if self.angular {
@@ -184,8 +211,42 @@ impl Screw {
 struct Snapshot {
     states: Vec<Option<BodyState>>,
     screws: Vec<Screw>,
+    /// The mechanism on every base.
+    wholes: Vec<Whole>,
     mass_inverse: DMatrix<f64>,
     rates: DVector<f64>,
+}
+
+/// A base together with everything it carries, seen as one floating body. Forces between its parts
+/// leave the momentum of the whole as it is, which determines how the base moves.
+struct Whole {
+    /// Point that the momentum and the motion of the base refer to.
+    origin: DVec3,
+    /// Inverse of the inertia against motions of the base that keep every coordinate fixed. Such
+    /// motions and momenta have a linear part in their first three rows and an angular one below.
+    inertia_inverse: DMatrix<f64>,
+    /// Momentum per unit rate of every coordinate while the base stands still.
+    carried: DMatrix<f64>,
+    momentum: DVector<f64>,
+}
+
+impl Whole {
+    /// Velocity and spin that a base motion gives to a body with the center of mass at `com`.
+    fn at(&self, com: DVec3, motion: &DVector<f64>) -> (DVec3, DVec3) {
+        let linear = DVec3::new(motion[0], motion[1], motion[2]);
+        let spin = DVec3::new(motion[3], motion[4], motion[5]);
+        (linear + spin.cross(com - self.origin), spin)
+    }
+
+    /// Motion of the base when the coordinates move at `rates`.
+    fn base_motion(&self, rates: &DVector<f64>) -> DVector<f64> {
+        &self.inertia_inverse * (&self.momentum - &self.carried * rates)
+    }
+
+    /// Change of the motion of the base when the rates change by the given amounts.
+    fn recoil(&self, change: &DVector<f64>) -> DVector<f64> {
+        -(&self.inertia_inverse * (&self.carried * change))
+    }
 }
 
 impl Drivetrain {
@@ -215,8 +276,10 @@ impl Drivetrain {
             return Ok(None);
         }
         couplings.retain(|row| !row.is_empty());
+        let (members, bases) = builder.members();
         Ok(Some(Self {
-            members: builder.members(),
+            members,
+            bases,
             closures: builder.closures(),
             holds: motor_holds(&builder.dofs, &couplings),
             dofs: builder.dofs,
@@ -266,6 +329,13 @@ impl Drivetrain {
             }
         }
         let free = &snapshot.rates + &snapshot.mass_inverse * push;
+        // Rates at which a coordinate gets to its limits during this step, and no farther.
+        let reachable = |value: f64, [low, high]: [f64; 2]| {
+            [
+                ((low - value) / dt).min(0.0),
+                ((high - value) / dt).max(0.0),
+            ]
+        };
 
         let mut rows = self.coupling_rows();
         rows.extend(self.closure_rows(&snapshot));
@@ -274,10 +344,9 @@ impl Drivetrain {
         for (d, dof) in self.dofs.iter().enumerate() {
             if let Some(motor) = dof.motor {
                 let mut target = motor.velocity;
-                if let Some([low, high]) = dof.limits {
-                    target = target
-                        .min(((high - dof.value) / dt).max(0.0))
-                        .max(((low - dof.value) / dt).min(0.0));
+                if let Some(limits) = dof.limits {
+                    let [low, high] = reachable(dof.value, limits);
+                    target = target.min(high).max(low);
                 }
                 rows.push(Row {
                     coefficients: vec![(d, 1.0)],
@@ -286,8 +355,24 @@ impl Drivetrain {
                 });
             }
         }
-        let Solution { change, impulses } = solve_rows(&snapshot.mass_inverse, &free, &rows);
+        let stops = self.stops(reachable);
+        let mut solution = solve(&snapshot.mass_inverse, &free, &rows, &stops);
+        if !stops.is_empty() {
+            // A motor whose load rests against a stop only needs the force that keeps it there. The
+            // rest is left to hold it against loads that are not known yet.
+            for row in &mut rows[first_motor..] {
+                let (motorized, _) = row.coefficients[0];
+                row.rhs = free[motorized] + solution.change[motorized];
+            }
+            solution = solve(&snapshot.mass_inverse, &free, &rows, &stops);
+        }
+        let Solution { change, impulses } = solution;
         let planned = free + change;
+        let base_motions: Vec<DVector<f64>> = snapshot
+            .wholes
+            .iter()
+            .map(|whole| whole.base_motion(&planned))
+            .collect();
         // The joints supply whatever the external forces lack to give every body its planned motion.
         let joint_impulses = self
             .members
@@ -296,9 +381,10 @@ impl Drivetrain {
             .map(|(member, external)| {
                 let state = snapshot.state(member.body);
                 let (mut linear, mut angular) = self.carried_velocity(&snapshot, member, &planned);
-                if let Some(base) = self.base(member).map(|base| snapshot.state(base)) {
-                    linear += base.linear + base.angular.cross(state.com - base.com);
-                    angular += base.angular;
+                if let Some(base) = member.base {
+                    let (v, w) = snapshot.wholes[base].at(state.com, &base_motions[base]);
+                    linear += v;
+                    angular += w;
                 }
                 let needed = self.momentum(
                     &snapshot,
@@ -348,8 +434,12 @@ impl Drivetrain {
         }
     }
 
-    /// Removes the coupling error left by the step, in velocity and in phase.
+    /// Removes the coupling error left by the step, in velocity and in phase, without moving any
+    /// joint past its limits.
     pub fn correct(&mut self, bodies: &mut RigidBodySet, handles: &[RigidBodyHandle]) {
+        /// Distance from a limit (rad, m) that is rounding rather than free travel.
+        const AT_LIMIT: f64 = 1.0e-6;
+
         self.measure(bodies, handles);
         if self.couplings.is_empty() {
             return;
@@ -358,18 +448,43 @@ impl Drivetrain {
         let mut rows = self.coupling_rows();
         let first_closure = rows.len();
         rows.extend(self.closure_rows(&snapshot));
-        let change = solve_rows(&snapshot.mass_inverse, &snapshot.rates, &rows).change;
-        let impulses = self.members.iter().map(|member| {
-            let (linear, angular) = self.carried_velocity(&snapshot, member, &change);
-            self.momentum(&snapshot, member, linear, angular)
+        // A coordinate at a limit may only move away from it.
+        let stops = self.stops(|value, [low, high]| {
+            [
+                if value <= low + AT_LIMIT {
+                    0.0
+                } else {
+                    f64::NEG_INFINITY
+                },
+                if value >= high - AT_LIMIT {
+                    0.0
+                } else {
+                    f64::INFINITY
+                },
+            ]
         });
-        for (index, impulse) in self.with_reactions(&snapshot, impulses) {
-            let mass = &self.masses[index];
-            let state = snapshot.state(index);
-            let spin = world_tensor(&mass.inertia, state.rotation).inverse() * impulse.angular;
-            let body = &mut bodies[handles[index]];
-            body.set_linvel(from_dvec(state.linear + impulse.linear / mass.mass), true);
-            body.set_angvel(from_dvec(state.angular + spin), true);
+        let change = solve(&snapshot.mass_inverse, &snapshot.rates, &rows, &stops).change;
+        let mut accelerate = |body: usize, linear: DVec3, angular: DVec3| {
+            let state = snapshot.state(body);
+            let body = &mut bodies[handles[body]];
+            body.set_linvel(from_dvec(state.linear + linear), true);
+            body.set_angvel(from_dvec(state.angular + angular), true);
+        };
+        for member in &self.members {
+            let com = snapshot.state(member.body).com;
+            let (linear, angular) = self.carried_velocity(&snapshot, member, &change);
+            let (v, w) = member.base.map_or_else(Default::default, |base| {
+                let whole = &snapshot.wholes[base];
+                whole.at(com, &whole.recoil(&change))
+            });
+            accelerate(member.body, linear + v, angular + w);
+        }
+        for (base, whole) in self.bases.iter().zip(&snapshot.wholes) {
+            let recoil = whole.recoil(&change);
+            for &part in &base.parts {
+                let (linear, angular) = whole.at(snapshot.state(part).com, &recoil);
+                accelerate(part, linear, angular);
+            }
         }
 
         let values = DVector::from_iterator(self.dofs.len(), self.dofs.iter().map(|d| d.value));
@@ -377,7 +492,9 @@ impl Drivetrain {
         for row in &mut rows[first_closure..] {
             row.rhs = row.coefficients.iter().map(|&(d, c)| c * values[d]).sum();
         }
-        let shift = solve_rows(&snapshot.mass_inverse, &values, &rows).change;
+        // A coordinate that is already past a limit is left for the joint to pull back.
+        let stops = self.stops(|value, [low, high]| [low.min(value), high.max(value)]);
+        let shift = solve(&snapshot.mass_inverse, &values, &rows, &stops).change;
         for (dof, delta) in self.dofs.iter_mut().zip(shift.iter()) {
             dof.value += delta;
         }
@@ -385,7 +502,9 @@ impl Drivetrain {
             let state = snapshot.state(member.body);
             let (mut position, mut rotation) = (state.position, state.rotation);
             let mut moved = false;
-            for &d in &member.chain {
+            // The screws describe the axes before any shift. Starting at the leaf turns every
+            // joint about its axis before the joints below it carry both along.
+            for &d in member.chain.iter().rev() {
                 let screw = snapshot.screws[d];
                 if shift[d].abs() < 1e-9 {
                     continue;
@@ -403,6 +522,23 @@ impl Drivetrain {
                 bodies[handles[member.body]].set_position(rapier_pose(position, rotation), true);
             }
         }
+    }
+
+    /// Stops of every limited coordinate. `bounds` turns its value and limits into the lowest and
+    /// highest value allowed for the quantity being solved.
+    fn stops(&self, bounds: impl Fn(f64, [f64; 2]) -> [f64; 2]) -> Vec<Stop> {
+        self.dofs
+            .iter()
+            .enumerate()
+            .filter_map(|(d, dof)| Some((d, bounds(dof.value, dof.limits?))))
+            .flat_map(|(coordinate, [low, high])| {
+                [(Side::Low, low), (Side::High, high)].map(|(side, bound)| Stop {
+                    coordinate,
+                    side,
+                    bound,
+                })
+            })
+            .collect()
     }
 
     fn coupling_rows(&self) -> Vec<Row> {
@@ -473,7 +609,8 @@ impl Drivetrain {
             .members
             .iter()
             .map(|m| m.body)
-            .chain(self.dofs.iter().filter_map(|d| d.far));
+            .chain(self.dofs.iter().filter_map(|d| d.far))
+            .chain(self.bases.iter().flat_map(|b| b.parts.iter().copied()));
         for body in involved {
             states[body]
                 .get_or_insert_with(|| body_state(bodies, handles[body], self.masses[body].com));
@@ -516,32 +653,83 @@ impl Drivetrain {
             }),
         );
 
-        let mut mass = DMatrix::zeros(count, count);
-        for member in &self.members {
-            let body = state(member.body);
-            let props = &self.masses[member.body];
-            let inertia = world_tensor(&props.inertia, body.rotation);
-            let twists: Vec<_> = member
-                .chain
-                .iter()
-                .map(|&d| (d, screws[d].twist(body.com)))
-                .collect();
-            for &(i, (vi, wi)) in &twists {
-                for &(j, (vj, wj)) in &twists {
-                    mass[(i, j)] += props.mass * vi.dot(vj) + wi.dot(inertia * wj);
+        // Adds the inertia of a body between every motion of `rows` and every motion of `columns`.
+        let add_inertia =
+            |matrix: &mut DMatrix<f64>, body: usize, rows: &Twists, columns: &Twists| {
+                let props = &self.masses[body];
+                let inertia = world_tensor(&props.inertia, state(body).rotation);
+                for &(i, (vi, wi)) in rows {
+                    for &(j, (vj, wj)) in columns {
+                        matrix[(i, j)] += props.mass * vi.dot(vj) + wi.dot(inertia * wj);
+                    }
                 }
-            }
+            };
+        let carried: Vec<Twists> = self
+            .members
+            .iter()
+            .map(|member| {
+                let com = state(member.body).com;
+                let chain = member.chain.iter();
+                chain.map(|&d| (d, screws[d].twist(com))).collect()
+            })
+            .collect();
+        let mut mass = DMatrix::zeros(count, count);
+        for (member, twists) in self.members.iter().zip(&carried) {
+            add_inertia(&mut mass, member.body, twists, twists);
+        }
+        let wholes: Vec<Whole> = self
+            .bases
+            .iter()
+            .enumerate()
+            .map(|(index, base)| {
+                let origin = state(base.parts[0]).com;
+                let freedoms = Screw::freedoms(origin);
+                let mut inertia = DMatrix::zeros(6, 6);
+                let mut coupling = DMatrix::zeros(6, count);
+                let mut momentum = DMatrix::zeros(6, 1);
+                let still = Vec::new();
+                let standing = base.parts.iter().map(|&part| (part, &still));
+                let moving = self.members.iter().zip(&carried);
+                let moving = moving.filter(|(member, _)| member.base == Some(index));
+                for (body, twists) in standing.chain(moving.map(|(m, twists)| (m.body, twists))) {
+                    let BodyState {
+                        com,
+                        linear,
+                        angular,
+                        ..
+                    } = *state(body);
+                    let motions: Twists = freedoms
+                        .iter()
+                        .map(|screw| screw.twist(com))
+                        .enumerate()
+                        .collect();
+                    add_inertia(&mut inertia, body, &motions, &motions);
+                    add_inertia(&mut coupling, body, &motions, twists);
+                    let motion = vec![(0, (linear, angular))];
+                    add_inertia(&mut momentum, body, &motions, &motion);
+                }
+                Whole {
+                    origin,
+                    inertia_inverse: regularized_inverse(&inertia),
+                    carried: coupling,
+                    momentum: momentum.column(0).into_owned(),
+                }
+            })
+            .collect();
+        for whole in &wholes {
+            mass -= whole.carried.transpose() * &whole.inertia_inverse * &whole.carried;
         }
         Snapshot {
             states,
             screws,
+            wholes,
             mass_inverse: regularized_inverse(&mass),
             rates,
         }
     }
 
     /// Body that carries the whole chain of a member; `None` for the world.
-    fn base(&self, member: &Member) -> Option<usize> {
+    fn carrier(&self, member: &Member) -> Option<usize> {
         member.chain.first().and_then(|&d| self.dofs[d].far)
     }
 
@@ -579,7 +767,8 @@ impl Drivetrain {
         }
     }
 
-    /// Adds up the impulse of every member and the opposite one on the base it stands on.
+    /// Adds up the impulse of every member and the opposite one on the base it stands on, if that
+    /// can move.
     fn with_reactions(
         &self,
         snapshot: &Snapshot,
@@ -590,7 +779,7 @@ impl Drivetrain {
             let total = totals.entry(member.body).or_default();
             total.linear += impulse.linear;
             total.angular += impulse.angular;
-            if let Some(base) = self.base(member) {
+            if let Some(base) = self.carrier(member).filter(|_| member.base.is_some()) {
                 let arm = snapshot.state(member.body).com - snapshot.state(base).com;
                 let reaction = totals.entry(base).or_default();
                 reaction.linear -= impulse.linear;

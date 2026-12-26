@@ -71,13 +71,11 @@ pub fn run_simulation(
     let clearance_steps = clearance_steps(steps);
 
     let mut keyframes = Vec::with_capacity(keyframe_steps.len());
-    let mut diverged = false;
     for step in 0..=steps {
         if step > 0 {
             sim.advance(dt);
         }
-        if !sim.is_finite() {
-            diverged = true;
+        if sim.has_diverged() {
             break;
         }
         if keyframe_steps.contains(&step) {
@@ -93,6 +91,7 @@ pub fn run_simulation(
         }
     }
 
+    let diverged = sim.has_diverged();
     let part_summaries = sim.motion_summaries();
     let tip_sweep = run_tip_sweep(&plan)?;
     let monitor = monitor.unwrap_or_default();
@@ -337,7 +336,7 @@ fn lowest_point_mm(assembly: &Assembly) -> f32 {
         .unwrap_or(0.0)
 }
 
-/// Pairs whose contact is already represented by a joint or coupling.
+/// Pairs that do not push on each other: a joint, coupling or weld already relates them.
 fn ignored_contacts(
     parts: &[PartPlan],
     topology: &Topology,
@@ -345,11 +344,11 @@ fn ignored_contacts(
 ) -> HashSet<(usize, usize)> {
     let ordered = |a: usize, b: usize| (a.min(b), a.max(b));
     let mut ignored = HashSet::new();
-    if mode != ContactMode::FullContact {
-        for link in topology.links.iter().filter(|l| l.is_coupling()) {
-            if let Some(parent) = link.parent {
-                ignored.insert(ordered(parent, link.child));
-            }
+    for link in &topology.links {
+        // Teeth may push on each other, while the two sides of a mechanical joint never do.
+        let excludes_contact = !link.is_coupling() || mode != ContactMode::FullContact;
+        if let Some(parent) = link.parent.filter(|_| excludes_contact) {
+            ignored.insert(ordered(parent, link.child));
         }
     }
     for a in 0..parts.len() {
@@ -440,6 +439,11 @@ pub struct LiveSim {
     /// Contact load expected to persist into the next step.
     lasting_loads: Vec<Load>,
     trackers: Vec<MotionTracker>,
+    /// Pose of every part in meters after the last step that kept all of them finite.
+    poses: Vec<RPose>,
+    /// Whether any part was poked since the start or the last reset.
+    poked: bool,
+    diverged: bool,
     time_s: f64,
 }
 
@@ -463,6 +467,9 @@ impl LiveSim {
             loads: vec![Load::default(); plan.parts.len()],
             lasting_loads: vec![Load::default(); plan.parts.len()],
             trackers: Vec::new(),
+            poses: Vec::new(),
+            poked: false,
+            diverged: false,
             pokes: Vec::new(),
             time_s: 0.0,
             plan,
@@ -482,12 +489,15 @@ impl LiveSim {
         self.loads.fill(Load::default());
         self.lasting_loads.fill(Load::default());
         self.pokes.clear();
+        self.poked = false;
+        self.diverged = false;
         self.time_s = 0.0;
         self.start_tracking();
     }
 
     /// Advances the simulation by `dt_s` seconds (at most 0.25 s per call). Pokes applied since
-    /// the previous call act during this one.
+    /// the previous call act during this one. A simulation that [has diverged](Self::has_diverged)
+    /// stands still.
     pub fn step(&mut self, dt_s: f32) {
         if dt_s.is_finite() && dt_s > 0.0 {
             self.advance(f64::from(dt_s.min(MAX_LIVE_STEP_S)));
@@ -508,7 +518,8 @@ impl LiveSim {
         let Some(body) = self.plan.part_index(part_name) else {
             return false;
         };
-        if self.plan.parts[body].fixed || !point.is_finite() || !force.is_finite() {
+        let movable = !self.plan.parts[body].fixed && !self.diverged;
+        if !movable || !point.is_finite() || !force.is_finite() {
             return false;
         }
         let pose = self.world.bodies[self.bodies[body]].position();
@@ -519,6 +530,7 @@ impl LiveSim {
             start_s: f64::NEG_INFINITY,
             end_s: f64::INFINITY,
         });
+        self.poked = true;
         true
     }
 
@@ -555,22 +567,22 @@ impl LiveSim {
             .collect()
     }
 
-    fn part_poses(&self) -> Vec<Pose> {
-        self.bodies
-            .iter()
-            .map(|&b| pose_from_meters(self.world.bodies[b].position()))
-            .collect()
+    /// Whether the motion became unstable. Every part then stays at its last finite pose until the
+    /// next [`LiveSim::reset`].
+    pub fn has_diverged(&self) -> bool {
+        self.diverged
     }
 
-    fn is_finite(&self) -> bool {
-        self.bodies
-            .iter()
-            .all(|&b| self.world.bodies[b].position().is_finite())
+    fn part_poses(&self) -> Vec<Pose> {
+        self.poses.iter().map(pose_from_meters).collect()
     }
 
     fn advance(&mut self, dt: f64) {
         let substeps = (dt / MAX_SUBSTEP_S - 1e-3).ceil().max(1.0);
         for _ in 0..substeps as usize {
+            if self.diverged {
+                break;
+            }
             self.substep(dt / substeps);
         }
     }
@@ -616,6 +628,10 @@ impl LiveSim {
             self.loads = loads;
             train.correct(&mut self.world.bodies, &self.bodies);
         }
+        if !self.is_sound() {
+            self.diverged = true;
+            return;
+        }
         self.time_s += dt;
         self.track();
     }
@@ -630,11 +646,24 @@ impl LiveSim {
         self.track();
     }
 
+    /// Whether every body came out of the last step with a finite pose and velocity.
+    fn is_sound(&self) -> bool {
+        let finite = self.bodies.iter().all(|&b| {
+            let body = &self.world.bodies[b];
+            body.position().is_finite() && body.linvel().is_finite() && body.angvel().is_finite()
+        });
+        // Rapier disables a body that got a non-finite state and puts it back at its last valid
+        // pose, so that only its report tells that something went wrong.
+        finite && self.world.quarantine().is_empty()
+    }
+
     fn track(&mut self) {
+        let bodies = self.bodies.iter().map(|&b| &self.world.bodies[b]);
+        self.poses = bodies.map(|body| *body.position()).collect();
         let floor = self.plan.ground_z;
-        let pushed = self.pushes.iter().any(|p| p.start_s <= self.time_s);
-        for (tracker, &body) in self.trackers.iter_mut().zip(&self.bodies) {
-            tracker.update(self.world.bodies[body].position(), floor, pushed);
+        let pushed = self.poked || self.pushes.iter().any(|p| p.start_s <= self.time_s);
+        for (tracker, pose) in self.trackers.iter_mut().zip(&self.poses) {
+            tracker.update(pose, floor, pushed);
         }
     }
 }
@@ -788,7 +817,9 @@ fn rapier_joint(plan: &Plan, link: &Link, driven_by_train: bool) -> Option<Gener
         if let Some([low, high]) = limits_si(def) {
             let full_turn = axis == JointAxis::AngX && high.max(-low) >= std::f64::consts::PI;
             if full_turn {
-                tracing::warn!(joint = %def.name, "limits beyond ±180° are not enforced");
+                if !driven_by_train {
+                    tracing::warn!(joint = %def.name, "limits beyond ±180° are not enforced");
+                }
             } else {
                 joint = joint.limits(axis, [low as f32, high as f32]);
             }
@@ -831,7 +862,7 @@ fn run_tip_sweep(plan: &Arc<Plan>) -> Result<Vec<TipSweepEntry>> {
             let mut sim = LiveSim::with_pushes(plan.clone(), &pushes)?;
             for _ in 0..steps {
                 sim.advance(dt);
-                if !sim.is_finite() {
+                if sim.has_diverged() {
                     break;
                 }
             }
@@ -844,7 +875,8 @@ fn run_tip_sweep(plan: &Arc<Plan>) -> Result<Vec<TipSweepEntry>> {
                 .collect();
             Ok(TipSweepEntry {
                 force_n,
-                tipped: standing.iter().any(|p| p.tipped),
+                // A run that blew up never showed that the parts can take the push.
+                tipped: sim.has_diverged() || standing.iter().any(|p| p.tipped),
                 max_tilt_deg: standing.iter().map(|p| p.max_tilt_deg).fold(0.0, f32::max),
                 max_displacement_mm: standing
                     .iter()

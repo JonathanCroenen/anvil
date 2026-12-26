@@ -24,12 +24,14 @@ use rapier3d::parry::query::{
 use rapier3d::parry::shape::{
     ConvexPolyhedron, Cylinder, HalfSpace, PackedFeatureId, PolygonalFeature, Shape, ShapeType,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// Millimeters a contact point may move in one step and still inherit its solver impulse.
 const MATCH_DISTANCE_MM: f32 = 0.5;
 /// Depth differences below this are noise within a flat contact.
 const FACE_TOLERANCE_MM: f32 = 0.002;
+/// Most points kept in one manifold. The solver stores their indices in a byte, with 255 reserved.
+const MAX_POINTS: usize = 64;
 
 type Manifold = ContactManifold<ContactManifoldData, ContactData>;
 
@@ -261,6 +263,14 @@ impl<'a> Footprint<'a> {
                 ));
             }
         }
+        // Directions fixed to the shape keep selecting the same points while it turns.
+        keep_outline(&mut manifold.points, down, |contact| {
+            if flipped {
+                contact.local_p1
+            } else {
+                contact.local_p2
+            }
+        });
         (manifold.local_n1, manifold.local_n2) = if flipped {
             (down, plane.normal)
         } else {
@@ -339,16 +349,49 @@ fn touch_faces(
         }
     }
     // The nearest points complete edge and corner contacts. In a face contact they are an arbitrary
-    // spot of the overlap, which would only unsettle the solver's choice of points.
+    // spot of the overlap, which would only unsettle the solver's choice of points. Along a normal
+    // other than their own they only count when the faces do not overlap at all.
     let deepest = manifold
         .points
         .iter()
         .map(|p| p.dist)
         .fold(f32::INFINITY, f32::min);
     let nearest_distance = (p2 - p1).dot(n1);
-    if n1 == direction && nearest_distance < deepest - FACE_TOLERANCE_MM {
+    let completes_faces = n1 == direction && nearest_distance < deepest - FACE_TOLERANCE_MM;
+    let is_only_contact = manifold.points.is_empty() && nearest_distance <= prediction;
+    if completes_faces || is_only_contact {
         manifold.points.push(contact(p1, p2, nearest_distance));
     }
+    keep_outline(&mut manifold.points, n1, |contact| contact.local_p1);
+}
+
+/// Reduces a large set of contacts to at most [`MAX_POINTS`]: the deepest one and those farthest
+/// out in evenly spaced directions around `normal`, which preserves the outline of the contact.
+fn keep_outline(
+    points: &mut Vec<TrackedContact<ContactData>>,
+    normal: Vector,
+    position: impl Fn(&TrackedContact<ContactData>) -> Vector,
+) {
+    if points.len() <= MAX_POINTS {
+        return;
+    }
+    let u = normal.any_orthonormal_vector();
+    let v = normal.cross(u);
+    let deepest = (0..points.len()).min_by(|&i, &j| points[i].dist.total_cmp(&points[j].dist));
+    let directions = MAX_POINTS - 1;
+    let outermost = (0..directions).filter_map(|k| {
+        let (sin, cos) = (k as f32 / directions as f32 * std::f32::consts::TAU).sin_cos();
+        let direction = u * cos + v * sin;
+        let reach = |i: usize| position(&points[i]).dot(direction);
+        // Of points above each other, the lower one touches first.
+        (0..points.len()).max_by(|&i, &j| {
+            reach(i)
+                .total_cmp(&reach(j))
+                .then(points[j].dist.total_cmp(&points[i].dist))
+        })
+    });
+    let kept: BTreeSet<usize> = outermost.chain(deepest).collect();
+    *points = kept.into_iter().map(|i| points[i]).collect();
 }
 
 /// Outline of the face of a convex shape that looks most toward `direction`.
@@ -596,5 +639,101 @@ mod tests {
         let points: Vec<Vector> = manifold.points.iter().map(|c| c.local_p1).collect();
         assert_eq!(points.len(), 2, "{points:?}");
         assert!(((points[0] - points[1]).length() - 40.0).abs() < 1e-3);
+    }
+
+    /// Contacts in mm between the ground and a shape standing on it at the given tilt about Y.
+    fn on_ground(part: &Part, tilt: f32) -> Manifold {
+        let shape = PartShape::of(part).unwrap().millimeters;
+        let rotation = Rotation::from_rotation_y(tilt);
+        let footprint = Footprint::of(&*shape).unwrap();
+        let lowest = footprint
+            .points(Vector::NEG_Z)
+            .iter()
+            .map(|&p| (rotation * p).z)
+            .fold(f32::MAX, f32::min);
+        let mut manifold = Manifold::new();
+        footprint.touch_plane(
+            &Pose::from_parts(Vector::new(0.0, 0.0, -lowest), rotation),
+            SharedShape::halfspace(Vector::Z).as_halfspace().unwrap(),
+            0.1,
+            &mut manifold,
+            false,
+        );
+        manifold
+    }
+
+    #[test]
+    fn detailed_round_footprint_fits_the_solver_and_keeps_its_outline() {
+        let post = part("post", cylinder_mesh(20.0, 0.0, 30.0, 600));
+        let manifold = on_ground(&post, 0.0);
+        assert!(
+            manifold.points.len() <= MAX_POINTS,
+            "{}",
+            manifold.points.len()
+        );
+        let points: Vec<Vector> = manifold.points.iter().map(|c| c.local_p1).collect();
+        for k in 0..36 {
+            let (y, x) = (k as f32 * 0.1).sin_cos();
+            let size = extent(&points, Vector::new(x, y, 0.0));
+            assert!((size - 40.0).abs() < 0.1, "{size} at {k}");
+        }
+
+        // Tilted by half the prediction distance over the diameter, all of the rim is a candidate.
+        let manifold = on_ground(&post, 0.05 / 40.0);
+        assert!(manifold.points.len() <= MAX_POINTS);
+        let deepest = manifold
+            .points
+            .iter()
+            .map(|c| c.dist)
+            .fold(f32::MAX, f32::min);
+        assert!(deepest.abs() < 1e-5, "{deepest}");
+    }
+
+    #[test]
+    fn detailed_discs_touch_in_few_points_over_their_outline() {
+        let bottom = part("bottom", cylinder_mesh(20.0, 0.0, 5.0, 400));
+        let top = part("top", cylinder_mesh(15.0, 0.0, 5.0, 360));
+        let manifold = &contacts(&bottom, &top, [2.0, 0.0, 5.0], 0.3)[0];
+        assert!(
+            manifold.points.len() <= MAX_POINTS,
+            "{}",
+            manifold.points.len()
+        );
+        let points: Vec<Vector> = manifold.points.iter().map(|c| c.local_p1).collect();
+        for axis in [Vector::X, Vector::Y] {
+            let size = extent(&points, axis);
+            assert!((size - 30.0).abs() < 0.1, "{size} along {axis:?}");
+        }
+    }
+
+    /// Restricts every contact normal to the Z axis, like a triangle inside a flat floor.
+    struct Upward;
+
+    impl NormalConstraints for Upward {
+        fn project_local_normal_mut(&self, dir: &mut Vector) -> bool {
+            *dir = Vector::Z;
+            true
+        }
+    }
+
+    #[test]
+    fn nearest_point_supports_faces_that_do_not_overlap() {
+        // The box hangs over the edge of the triangle, 0.05 mm beside and 0.02 mm above it.
+        let triangle = SharedShape::triangle(
+            Vector::new(0.0, -10.0, 0.0),
+            Vector::new(0.0, 10.0, 0.0),
+            Vector::new(-20.0, 0.0, 0.0),
+        );
+        let corners = box_mesh([0.0; 3], [5.0; 3]).positions.into_iter();
+        let cube = SharedShape::convex_hull(&corners.map(vector).collect::<Vec<_>>()).unwrap();
+        let pose = Pose::translation(0.05, -2.5, 0.02);
+        let mut manifold = Manifold::new();
+        let constraints: (Option<&dyn NormalConstraints>, _) = (Some(&Upward), None);
+        touch_faces(&pose, &*triangle, &*cube, constraints, 0.1, &mut manifold);
+        assert_eq!(manifold.local_n1, Vector::Z);
+        assert_eq!(manifold.points.len(), 1, "{:?}", manifold.points);
+        let contact = &manifold.points[0];
+        assert!((contact.dist - 0.02).abs() < 1e-3, "{contact:?}");
+        assert!(contact.local_p1.x.abs() < 1e-3, "{contact:?}");
     }
 }

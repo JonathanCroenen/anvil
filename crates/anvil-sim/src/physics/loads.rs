@@ -2,6 +2,7 @@
 
 use crate::convert::dvec;
 use crate::drivetrain::Load;
+use rapier3d::geometry::NEW_CONTACT_BIT;
 use rapier3d::prelude::{ColliderHandle, PhysicsWorld};
 
 /// Contact load on each of `count` parts, averaged over the last step of `dt` seconds.
@@ -17,8 +18,10 @@ pub(super) fn contact_loads(
         let parts = [part_of(pair.collider1), part_of(pair.collider2)];
         for manifold in pair.solver_manifolds() {
             let normal = dvec(manifold.data.normal);
-            for contact in &manifold.points {
-                let data = &contact.data;
+            // Points the solver left out of the last step still carry the impulse of an earlier one.
+            for active in &manifold.data.solver_contacts {
+                let index = (active.contact_id[0] & !NEW_CONTACT_BIT) as usize;
+                let data = &manifold.points[index].data;
                 // The friction direction is only stored with the impulse of the last substep.
                 let last_friction = dvec(data.warmstart_tangent_world);
                 let friction =

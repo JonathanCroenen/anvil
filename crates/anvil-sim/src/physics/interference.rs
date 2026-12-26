@@ -4,7 +4,7 @@ use super::Plan;
 use super::motion::angle_between;
 use crate::convert::pose_mm;
 use crate::geometry::{Solid, bounds_gap, signed_distance};
-use anvil_core::{Assembly, ContactMode, InterferenceEvent, Pose};
+use anvil_core::{Assembly, InterferenceEvent, Pose};
 use rapier3d::math::Pose as RPose;
 use std::collections::BTreeMap;
 
@@ -51,9 +51,7 @@ impl ClearanceMonitor {
                 }
                 let is_free = |i: usize| !plan.parts[i].fixed && !topology.jointed[i];
                 let resting = is_free(a) || is_free(b);
-                let pushes_apart = plan.test.contact_mode == ContactMode::FullContact
-                    && !plan.ignored_contacts.contains(&(a, b))
-                    && !topology.adjacent(topology.group_of[a], topology.group_of[b]);
+                let pushes_apart = !plan.ignored_contacts.contains(&(a, b));
                 pairs.push(WatchedPair {
                     a,
                     b,

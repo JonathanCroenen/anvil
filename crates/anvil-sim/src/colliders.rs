@@ -63,14 +63,13 @@ fn build_shape(part: &Part) -> Option<SharedShape> {
             let shape = SharedShape::cylinder(half_height.abs(), radius.abs());
             Some(placed(&mesh, rotation, shape))
         }
-        // A triangle mesh is a hollow surface: exact for immovable parts, while moving parts need
-        // a volumetric decomposition to be pushed out of an overlap.
-        ColliderHint::TriMesh if part.fixed => triangle_shape(&mesh),
+        // A triangle mesh is a hollow surface: exact for immovable parts, down to the smallest bore
+        // or slot, while moving parts need a volumetric shape to be pushed out of an overlap.
         ColliderHint::AutoVhacd | ColliderHint::TriMesh => {
-            if is_nearly_convex(&mesh) {
-                None
-            } else if part.fixed {
+            if part.fixed {
                 triangle_shape(&mesh)
+            } else if is_nearly_convex(&mesh) {
+                None
             } else {
                 decomposed_shape(&mesh)
             }
@@ -289,7 +288,7 @@ impl BodyMass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_meshes::{box_mesh, gear, part, u_channel_mesh};
+    use crate::test_meshes::{box_mesh, gear, grid_solid, part, u_channel_mesh};
 
     fn contains(shape: &SharedShape, mm: [f32; 3]) -> bool {
         shape.contains_local_point(vector(mm))
@@ -366,5 +365,24 @@ mod tests {
         let ixx = props.reconstruct_inertia_matrix().x_axis.x;
         let expected = 0.06 / 12.0 * (0.03_f32.powi(2) + 0.04_f32.powi(2));
         assert!((ixx / expected - 1.0).abs() < 1e-3, "{ixx} vs {expected}");
+    }
+
+    #[test]
+    fn small_bore_stays_open_in_a_fixed_plate() {
+        // The bore takes away 0.2 % of the plate.
+        let bored = grid_solid(
+            &[-50.0, -2.0, 2.0, 50.0],
+            &[-50.0, -2.0, 2.0, 50.0],
+            &[0.0, 5.0],
+            |i, j, _| (i, j) != (1, 1),
+        );
+        let mut plate = part("plate", bored);
+        plate.fixed = true;
+        for hint in [ColliderHint::AutoVhacd, ColliderHint::TriMesh] {
+            plate.collider_hint = hint;
+            let shape = build_shape(&plate).unwrap();
+            assert!(!contains(&shape, [0.0, 0.0, 2.5]));
+            assert!(contains(&shape, [10.0, 0.0, 2.5]));
+        }
     }
 }
