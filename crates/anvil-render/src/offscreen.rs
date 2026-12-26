@@ -2,13 +2,13 @@
 
 use crate::camera::{OrbitCamera, RenderOptions, ViewPreset};
 use crate::frame::{FrameData, FrameInput, visible_bounds};
-use crate::pipeline::{
-    COLOR_FORMAT, CadPipeline, DEPTH_FORMAT, FrameBuffers, MSAA_SAMPLES, RenderTargets, SceneMeshes,
-};
+use crate::pipeline::{CadPipeline, FrameBuffers, RenderTargets, SceneMeshes, supported_samples};
 use crate::wgpu;
 use anvil_core::{Aabb3, Assembly};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use std::sync::{Mutex, PoisonError, mpsc};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 /// Framed when nothing is visible.
 const EMPTY_SCENE: Aabb3 = Aabb3 {
@@ -22,7 +22,7 @@ const EMPTY_CELL_COLOR: [u8; 3] = [230, 234, 240];
 
 /// Renders assemblies to PNG without a window.
 ///
-/// The GPU device is created on first use and kept. A hardware adapter is preferred, with a
+/// The GPU device is created on first use and kept until it fails. A hardware adapter is preferred, with a
 /// software rasterizer (llvmpipe, WARP) as fallback. `WGPU_BACKEND` restricts the backends.
 /// Methods take `&self` and can be called from several threads; renders run one at a time.
 #[derive(Default)]
@@ -36,6 +36,8 @@ pub(crate) struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pipeline: CadPipeline,
+    /// Set from wgpu callbacks when the device is lost or raised an error outside of any scope.
+    failed: Arc<AtomicBool>,
 }
 
 /// Tightly packed RGB8 pixels, top row first.
@@ -95,21 +97,22 @@ impl OffscreenRenderer {
         );
 
         let sheet = self.with_gpu(|gpu| {
-            let mut sheet = Image::filled([opts.width, opts.height], EMPTY_CELL_COLOR);
-            let meshes = SceneMeshes::upload(&gpu.device, assembly)?;
+            // All sizes are checked before anything is allocated or uploaded for them.
+            let size = [opts.width, opts.height];
+            gpu.check_size(size)?;
+            let mut cells = Vec::with_capacity(views.len());
             for (i, view) in views.iter().enumerate() {
                 let (x, width) = cell_span(opts.width, columns, i as u32 % columns);
                 let (y, height) = cell_span(opts.height, rows, i as u32 / columns);
                 gpu.check_size([width, height])?;
-                let cell = gpu.render(
-                    assembly,
-                    &meshes,
-                    opts,
-                    view,
-                    [width, height],
-                    Some(view.name()),
-                )?;
-                sheet.paste(&cell, [x, y]);
+                cells.push((view, [x, y], [width, height]));
+            }
+
+            let mut sheet = Image::filled(size, EMPTY_CELL_COLOR);
+            let meshes = SceneMeshes::upload(&gpu.device, assembly)?;
+            for (view, position, size) in cells {
+                let cell = gpu.render(assembly, &meshes, opts, view, size, Some(view.name()))?;
+                sheet.paste(&cell, position);
             }
             for column in 1..columns {
                 let x = cell_span(opts.width, columns, column).0 - SEPARATOR_PX;
@@ -124,25 +127,36 @@ impl OffscreenRenderer {
         encode_png(&sheet)
     }
 
-    /// Runs `work` with the shared device. A device that raised a GPU error is dropped, so that
-    /// the next call starts fresh.
+    /// Runs `work` with the shared device. A device that raised a GPU error or was lost is
+    /// dropped, so that the next call starts fresh.
     pub(crate) fn with_gpu<T>(&self, work: impl FnOnce(&Gpu) -> Result<T>) -> Result<T> {
         let mut slot = self.gpu.lock().unwrap_or_else(PoisonError::into_inner);
         let gpu = match slot.take() {
-            Some(gpu) => gpu,
-            None => Gpu::new(self.software_only)?,
+            Some(gpu) if gpu.is_usable() => gpu,
+            _ => Gpu::new(self.software_only)?,
         };
-        let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let memory = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let result = work(&gpu);
-        let memory = pollster::block_on(memory.pop());
-        let validation = pollster::block_on(validation.pop());
-        if let Some(error) = memory.or(validation) {
+        let (result, error) = capture_errors(&gpu.device, || work(&gpu));
+        if let Some(error) = error {
             return Err(anyhow!(error).context("GPU error while rendering"));
         }
-        *slot = Some(gpu);
-        result
+        if gpu.is_usable() {
+            *slot = Some(gpu);
+            return result;
+        }
+        result.context("the GPU device failed while rendering")
     }
+}
+
+/// Runs `work` and returns its result with the most telling error that it raised on `device`.
+fn capture_errors<T>(device: &wgpu::Device, work: impl FnOnce() -> T) -> (T, Option<wgpu::Error>) {
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let result = work();
+    let memory = pollster::block_on(memory.pop());
+    let internal = pollster::block_on(internal.pop());
+    let validation = pollster::block_on(validation.pop());
+    (result, memory.or(internal).or(validation))
 }
 
 fn validate(assembly: &Assembly, opts: &RenderOptions) -> Result<()> {
@@ -167,10 +181,33 @@ fn validate(assembly: &Assembly, opts: &RenderOptions) -> Result<()> {
 /// Start and length of cell `index` when `total` pixels are split into `count` cells with
 /// separators in between.
 fn cell_span(total: u32, count: u32, index: u32) -> (u32, u32) {
-    let usable = total - (count - 1) * SEPARATOR_PX;
-    let start = usable * index / count;
-    let end = usable * (index + 1) / count;
+    let usable = u64::from(total - (count - 1) * SEPARATOR_PX);
+    let edge = |index: u32| (usable * u64::from(index) / u64::from(count)) as u32;
+    let (start, end) = (edge(index), edge(index + 1));
     (start + index * SEPARATOR_PX, end - start)
+}
+
+/// Bytes per row and in total of the buffer that an image of `size` pixels is read back through.
+fn readback_layout([width, height]: [u32; 2]) -> (u64, u64) {
+    let row =
+        (u64::from(width) * 4).next_multiple_of(u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
+    (row, row.saturating_mul(u64::from(height)))
+}
+
+fn check_size(size: [u32; 2], limits: &wgpu::Limits) -> Result<()> {
+    let [width, height] = size;
+    let limit = limits.max_texture_dimension_2d;
+    ensure!(
+        (1..=limit).contains(&width) && (1..=limit).contains(&height),
+        "image size {width} x {height} is outside 1..={limit} pixels"
+    );
+    let (_, bytes) = readback_layout(size);
+    ensure!(
+        bytes <= limits.max_buffer_size,
+        "image size {width} x {height} needs {bytes} bytes, but this GPU allows {} per buffer",
+        limits.max_buffer_size
+    );
+    Ok(())
 }
 
 impl Gpu {
@@ -214,16 +251,25 @@ impl Gpu {
             })
             .await
             .with_context(|| format!("adapter {}", info.name))?;
-        let multisampled = [COLOR_FORMAT, DEPTH_FORMAT].into_iter().all(|format| {
-            adapter
-                .get_texture_format_features(format)
-                .flags
-                .sample_count_supported(MSAA_SAMPLES)
+        let failed = Arc::new(AtomicBool::new(false));
+        device.on_uncaptured_error(Arc::new({
+            let failed = failed.clone();
+            move |error| {
+                tracing::error!("uncaptured GPU error: {error}");
+                failed.store(true, Ordering::Release);
+            }
+        }));
+        device.set_device_lost_callback({
+            let failed = failed.clone();
+            move |reason, message| {
+                tracing::warn!(?reason, "GPU device lost: {message}");
+                failed.store(true, Ordering::Release);
+            }
         });
 
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let pipeline = CadPipeline::new(&device, if multisampled { MSAA_SAMPLES } else { 1 });
-        if let Some(error) = scope.pop().await {
+        let samples = supported_samples(&adapter);
+        let (pipeline, error) = capture_errors(&device, || CadPipeline::new(&device, samples));
+        if let Some(error) = error {
             return Err(anyhow!(error).context(format!("pipelines on {}", info.name)));
         }
         Ok(Self {
@@ -231,16 +277,34 @@ impl Gpu {
             device,
             queue,
             pipeline,
+            failed,
         })
     }
 
-    fn check_size(&self, [width, height]: [u32; 2]) -> Result<()> {
-        let limit = self.device.limits().max_texture_dimension_2d;
-        ensure!(
-            (1..=limit).contains(&width) && (1..=limit).contains(&height),
-            "image size {width} x {height} is outside 1..={limit} pixels"
-        );
-        Ok(())
+    /// Whether the device still works, as far as the driver has told.
+    fn is_usable(&self) -> bool {
+        // Some losses are only reported while polling.
+        let polled = self.poll(wgpu::PollType::Poll);
+        polled.is_ok() && !self.failed.load(Ordering::Acquire)
+    }
+
+    /// Polls the device. wgpu panics when the driver reports a failure at this point, which is
+    /// turned into an error.
+    fn poll(&self, poll_type: wgpu::PollType) -> Result<()> {
+        match catch_unwind(AssertUnwindSafe(|| self.device.poll(poll_type))) {
+            Ok(status) => {
+                status.context("waiting for the GPU")?;
+                Ok(())
+            }
+            Err(_) => {
+                self.failed.store(true, Ordering::Release);
+                bail!("the GPU failed while waiting for it")
+            }
+        }
+    }
+
+    fn check_size(&self, size: [u32; 2]) -> Result<()> {
+        check_size(size, &self.device.limits())
     }
 
     fn render(
@@ -288,11 +352,11 @@ impl Gpu {
         texture: &wgpu::Texture,
     ) -> Result<Image> {
         let size = [texture.width(), texture.height()];
-        let row_bytes = size[0] * 4;
-        let padded_row_bytes = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let row_bytes = size[0] as usize * 4;
+        let (padded_row_bytes, bytes) = readback_layout(size);
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("anvil readback"),
-            size: u64::from(padded_row_bytes) * u64::from(size[1]),
+            size: bytes,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -302,7 +366,7 @@ impl Gpu {
                 buffer: &readback,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(padded_row_bytes),
+                    bytes_per_row: Some(padded_row_bytes as u32),
                     rows_per_image: None,
                 },
             },
@@ -315,9 +379,7 @@ impl Gpu {
             // The receiver only disappears when this function already returned an error.
             let _ = sender.send(result);
         });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .context("waiting for the GPU")?;
+        self.poll(wgpu::PollType::wait_indefinitely())?;
         receiver
             .recv()
             .context("GPU readback was dropped")?
@@ -326,9 +388,9 @@ impl Gpu {
         let mapped = readback.get_mapped_range(..)?;
         let mut pixels = Vec::with_capacity(size[0] as usize * size[1] as usize * 3);
         // Rows are copied out whole, since reading mapped memory byte by byte can be very slow.
-        let mut row = vec![0; row_bytes as usize];
+        let mut row = vec![0; row_bytes];
         for padded_row in mapped.chunks_exact(padded_row_bytes as usize) {
-            row.copy_from_slice(&padded_row[..row_bytes as usize]);
+            row.copy_from_slice(&padded_row[..row_bytes]);
             pixels.extend(
                 row.as_chunks::<4>()
                     .0
@@ -392,11 +454,14 @@ mod tests {
     use super::*;
     use crate::camera::SectionPlane;
     use crate::geometry::test_support::*;
+    use anvil_core::Pose;
+    use glam::Vec3;
     use std::sync::LazyLock;
 
     static RENDERER: LazyLock<OffscreenRenderer> = LazyLock::new(OffscreenRenderer::new);
 
     const BLUE: [f32; 4] = [0.15, 0.35, 0.85, 1.0];
+    const RED: [f32; 4] = [0.85, 0.15, 0.15, 1.0];
 
     fn cube() -> Assembly {
         assembly(vec![part("cube", box_mesh([0.0; 3], [20.0; 3]), BLUE)])
@@ -493,6 +558,12 @@ mod tests {
         }
     }
 
+    /// Range of brightness along a line across the center of a [`small`] image.
+    fn hatch_contrast(image: &Image) -> u8 {
+        let greens = (130..190).map(|x| image.at(x, 120)[1]);
+        greens.clone().max().unwrap() - greens.min().unwrap()
+    }
+
     #[test]
     fn section_plane_shows_a_hatched_cut() {
         let mut opts = RenderOptions {
@@ -503,20 +574,214 @@ mod tests {
         opts.section_plane = Some(SectionPlane::new([0.0, 0.0, 1.0], 10.0));
         let cut = decode(&RENDERER.render_png(&cube(), &opts).unwrap());
 
-        let contrast = |image: &Image| {
-            let greens = (130..190).map(|x| image.at(x, 120)[1]);
-            greens.clone().max().unwrap() - greens.min().unwrap()
-        };
-        assert!(
-            contrast(&whole) < 20,
-            "flat top varies by {}",
-            contrast(&whole)
-        );
-        assert!(contrast(&cut) > 60, "hatch varies by {}", contrast(&cut));
+        let (whole, cut) = (hatch_contrast(&whole), hatch_contrast(&cut));
+        assert!(whole < 20, "flat top varies by {whole}");
+        assert!(cut > 60, "hatch varies by {cut}");
 
         opts.section_plane = Some(SectionPlane::new([0.0, 0.0, 1.0], -1.0));
         let removed = decode(&RENDERER.render_png(&cube(), &opts).unwrap());
         assert!(!is_blue(removed.at(161, 120).map(i32::from)));
+    }
+
+    fn cut_at(offset: f32, view: ViewPreset) -> RenderOptions {
+        RenderOptions {
+            view,
+            section_plane: Some(SectionPlane::new([0.0, 0.0, 1.0], offset)),
+            ..small()
+        }
+    }
+
+    #[test]
+    fn cut_surface_covers_everything_behind_the_plane() {
+        // The insert starts just below the plane, above every remaining face of the cube around it.
+        let mut filled = cube();
+        let insert = box_mesh([3.0, 3.0, 2.0], [17.0, 17.0, 9.95]);
+        filled.parts.push(part("insert", insert, RED));
+        for view in [ViewPreset::Top, ViewPreset::Iso] {
+            let opts = cut_at(10.0, view);
+            assert!(
+                RENDERER.render_png(&cube(), &opts).unwrap()
+                    == RENDERER.render_png(&filled, &opts).unwrap(),
+                "the insert shows through the cut in the {} view",
+                view.name()
+            );
+        }
+    }
+
+    #[test]
+    fn grid_does_not_show_through_a_cut() {
+        // Sunk halfway into the build plate.
+        let sunk = Pose::from_pos_euler_deg([0.0, 0.0, -10.0], [0.0; 3]);
+        let mut opts = RenderOptions {
+            pose_overrides: Some([("cube".to_owned(), sunk)].into()),
+            ..cut_at(5.0, ViewPreset::Top)
+        };
+        let plain = decode(&RENDERER.render_png(&cube(), &opts).unwrap());
+        opts.show_grid = true;
+        let grid = decode(&RENDERER.render_png(&cube(), &opts).unwrap());
+        assert_ne!(plain.pixels, grid.pixels);
+        for (x, y) in (60..180).flat_map(|y| (101..221).map(move |x| (x, y))) {
+            assert_eq!(plain.at(x, y), grid.at(x, y), "at {x}, {y}");
+        }
+    }
+
+    #[test]
+    fn part_below_the_plane_is_not_cut() {
+        for view in [ViewPreset::Top, ViewPreset::Iso] {
+            let whole = RenderOptions { view, ..small() };
+            let whole = decode(&RENDERER.render_png(&cube(), &whole).unwrap());
+            let below = decode(&RENDERER.render_png(&cube(), &cut_at(25.0, view)).unwrap());
+            // Two shaders draw these images, so the last bits may differ.
+            let steps = whole.pixels.iter().zip(&below.pixels);
+            let largest = steps.map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(
+                largest <= 2,
+                "a plane above the cube changes the {} view by {largest}",
+                view.name()
+            );
+        }
+        // The plane touches the top face, which stays a face of the cube.
+        let touched = RENDERER.render_png(&cube(), &cut_at(20.0, ViewPreset::Top));
+        assert!(hatch_contrast(&decode(&touched.unwrap())) < 20);
+    }
+
+    #[test]
+    fn overlapping_cuts_do_not_flicker() {
+        let mut overlapping = cube();
+        let last = box_mesh([-5.0, -5.0, 5.0], [15.0; 3]);
+        overlapping.parts.push(part("last", last, RED));
+        let opts = RenderOptions {
+            section_plane: Some(SectionPlane::new([0.3, -0.2, 1.0], 11.0)),
+            ..cut_at(0.0, ViewPreset::Top)
+        };
+        let image = decode(&RENDERER.render_png(&overlapping, &opts).unwrap());
+        // Around the center of the view, which is inside both parts.
+        for (x, y) in (100..140).flat_map(|y| (141..181).map(move |x| (x, y))) {
+            let [r, _, b] = image.at(x, y);
+            assert!(r > b, "the first part shows at {x}, {y}");
+        }
+    }
+
+    #[test]
+    fn cut_through_a_translucent_part_is_hatched() {
+        let mut asm = cube();
+        asm.parts[0].color[3] = 0.4;
+        let contrast = |offset| {
+            let opts = cut_at(offset, ViewPreset::Top);
+            hatch_contrast(&decode(&RENDERER.render_png(&asm, &opts).unwrap()))
+        };
+        assert!(contrast(10.0) > 30, "hatch varies by {}", contrast(10.0));
+        assert!(contrast(25.0) < 20, "flat top varies by {}", contrast(25.0));
+    }
+
+    /// A red block inside a translucent shell that reaches much further in +Y than in -Y, with an
+    /// opaque screen in front of the left half when seen from the front.
+    fn shell_with_contents() -> Assembly {
+        let shell = box_mesh([-20.0, -10.0, 0.0], [20.0, 80.0, 40.0]);
+        let load = box_mesh([-15.0, 0.0, 5.0], [15.0, 10.0, 35.0]);
+        let screen = box_mesh([-20.0, -20.0, 0.0], [0.0, -15.0, 40.0]);
+        assembly(vec![
+            part("shell", shell, [0.7, 0.8, 0.9, 0.3]),
+            part("screen", screen, [0.2, 0.5, 0.2, 1.0]),
+            part("load", load, [0.9, 0.1, 0.1, 0.8]),
+        ])
+    }
+
+    #[test]
+    fn contents_of_a_translucent_shell_are_visible_from_both_sides() {
+        let full = shell_with_contents();
+        let mut empty = shell_with_contents();
+        empty.parts.pop();
+        let section = SectionPlane::new([0.0, 0.0, 1.0], 30.0);
+        for section_plane in [None, Some(section)] {
+            // The center of the shell is behind the block from the front, and before it from the
+            // back.
+            for (eye_y, right) in [(-150.0, 1.0), (180.0, -1.0)] {
+                let opts = RenderOptions {
+                    view: ViewPreset::Custom {
+                        eye: [0.0, eye_y, 20.0],
+                        target: [0.0, 5.0, 20.0],
+                    },
+                    section_plane,
+                    ..small()
+                };
+                let with = decode(&RENDERER.render_png(&full, &opts).unwrap());
+                let without = decode(&RENDERER.render_png(&empty, &opts).unwrap());
+                let redness = |image: &Image, x: f32| {
+                    let [r, _, b] = image.at((161.0 + 15.0 * x) as u32, 120).map(i32::from);
+                    r - b
+                };
+                assert!(
+                    redness(&with, right) > redness(&without, right) + 40,
+                    "the shell hides its contents from y = {eye_y}: {} and {}",
+                    redness(&with, right),
+                    redness(&without, right)
+                );
+                if eye_y < 0.0 {
+                    assert_eq!(
+                        with.at(161 - 15, 120),
+                        without.at(161 - 15, 120),
+                        "the opaque screen hides the contents"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn head_on_views_have_no_invalid_pixels() {
+        // The vertical field of view is fixed, so a tall image has very small pixels. Close to the
+        // view axis, rounding can make the cosine between view and normal exceed 1.
+        let [width, height] = [17, 4097];
+        for step in 0..30 {
+            let tilt = [step as f32 * 7.3, step as f32 * 3.1, step as f32 * 11.7];
+            let mut block = part("block", box_mesh([-10.0; 3], [10.0; 3]), [1.0; 4]);
+            block.initial_pose = Pose::from_pos_euler_deg([0.0; 3], tilt);
+            let normal = block.initial_pose.to_mat4().transform_vector3(Vec3::Z);
+            let opts = RenderOptions {
+                view: ViewPreset::Custom {
+                    eye: (normal * 40.0).to_array(),
+                    target: [0.0; 3],
+                },
+                width,
+                height,
+                ..small()
+            };
+            let image = RENDERER.render_png(&assembly(vec![block]), &opts);
+            let image = decode(&image.unwrap());
+            // NaN is stored as black, while a lit white face is bright.
+            for y in height / 2 - 8..=height / 2 + 8 {
+                for x in 0..width {
+                    let pixel = image.at(x, y);
+                    assert!(pixel.iter().all(|&c| c > 90), "{pixel:?} at {tilt:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overhang_heatmap_accepts_faces_at_the_threshold() {
+        // Block that widens upward, with sides tilted by `angle` from vertical.
+        let hot = |angle: f32| {
+            let mut mesh = box_mesh([-10.0, -10.0, 0.0], [10.0, 10.0, 10.0]);
+            for p in mesh.positions.iter_mut().filter(|p| p[2] > 5.0) {
+                let reach = 10.0 * angle.to_radians().tan();
+                p[0] += p[0].signum() * reach;
+                p[1] += p[1].signum() * reach;
+            }
+            let asm = assembly(vec![part("block", mesh, [0.6, 0.6, 0.6, 1.0])]);
+            let opts = RenderOptions {
+                view: ViewPreset::Front,
+                overhang_heatmap: true,
+                overhang_angle_deg: 45.0,
+                ..small()
+            };
+            decode(&RENDERER.render_png(&asm, &opts).unwrap()).count(is_hot)
+        };
+        let gizmo = hot(30.0);
+        assert_eq!(hot(45.0), gizmo);
+        assert_eq!(hot(45.2), gizmo);
+        assert!(hot(45.4) > gizmo + 1000);
     }
 
     #[test]
@@ -633,6 +898,111 @@ mod tests {
     }
 
     #[test]
+    fn oversized_contact_sheets_are_rejected_up_front() {
+        for (width, height) in [
+            (1_000_000, 1_000_000),
+            (u32::MAX, u32::MAX),
+            (u32::MAX, 64),
+            (64, u32::MAX),
+        ] {
+            let opts = RenderOptions {
+                width,
+                height,
+                ..small()
+            };
+            let error = RENDERER
+                .render_contact_sheet(&cube(), &ViewPreset::CONTACT_SHEET, &opts)
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("image size"), "{error:#}");
+        }
+
+        // The cells of this sheet are small enough, but the sheet is not.
+        let limit = RENDERER
+            .with_gpu(|gpu| Ok(gpu.device.limits().max_texture_dimension_2d))
+            .unwrap();
+        let opts = RenderOptions {
+            width: limit + 1,
+            height: 64,
+            ..small()
+        };
+        let sheet = RENDERER.render_contact_sheet(&cube(), &ViewPreset::CONTACT_SHEET, &opts);
+        assert!(sheet.is_err());
+    }
+
+    #[test]
+    fn image_size_is_limited_by_texture_and_buffer_size() {
+        let limits = wgpu::Limits {
+            max_texture_dimension_2d: 4096,
+            max_buffer_size: 1 << 20,
+            ..wgpu::Limits::default()
+        };
+        // 512 x 512 pixels of 4 bytes fill the buffer exactly.
+        check_size([512, 512], &limits).unwrap();
+        let error = check_size([512, 513], &limits).unwrap_err().to_string();
+        assert!(error.contains("bytes"), "{error}");
+        // Rows are padded to 256 bytes.
+        check_size([1, 4096], &limits).unwrap();
+        check_size([65, 2048], &limits).unwrap();
+        assert!(check_size([65, 2049], &limits).is_err());
+        assert!(check_size([4097, 1], &limits).is_err());
+        assert!(check_size([0, 1], &limits).is_err());
+    }
+
+    /// The device of `renderer`, and a flag that tells it apart from any other.
+    fn current_device(renderer: &OffscreenRenderer) -> (wgpu::Device, Arc<AtomicBool>) {
+        renderer
+            .with_gpu(|gpu| Ok((gpu.device.clone(), gpu.failed.clone())))
+            .unwrap()
+    }
+
+    #[test]
+    fn lost_device_is_replaced_before_the_next_render() {
+        let renderer = OffscreenRenderer::new();
+        let (device, id) = current_device(&renderer);
+        renderer.render_png(&cube(), &small()).unwrap();
+        let kept = current_device(&renderer).1;
+        assert!(Arc::ptr_eq(&id, &kept), "a working device is kept");
+
+        device.destroy();
+        renderer.render_png(&cube(), &small()).unwrap();
+        assert!(!Arc::ptr_eq(&id, &current_device(&renderer).1));
+    }
+
+    #[test]
+    fn losing_the_device_during_a_render_is_an_error() {
+        let renderer = OffscreenRenderer::new();
+        let (asm, opts) = (cube(), small());
+        let size = [opts.width, opts.height];
+        for lose_before_upload in [true, false] {
+            let result = renderer.with_gpu(|gpu| {
+                if lose_before_upload {
+                    gpu.device.destroy();
+                }
+                let meshes = SceneMeshes::upload(&gpu.device, &asm)?;
+                gpu.device.destroy();
+                gpu.render(&asm, &meshes, &opts, &opts.view, size, None)
+            });
+            assert!(result.is_err());
+            renderer.render_png(&asm, &opts).unwrap();
+        }
+    }
+
+    #[test]
+    fn uncaptured_error_does_not_panic_and_replaces_the_device() {
+        let renderer = OffscreenRenderer::new();
+        let (device, id) = current_device(&renderer);
+        // Error scopes only see errors of their own thread, and there is none here.
+        let _ = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("invalid"),
+            size: 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::MAP_WRITE,
+            mapped_at_creation: false,
+        });
+        renderer.render_png(&cube(), &small()).unwrap();
+        assert!(!Arc::ptr_eq(&id, &current_device(&renderer).1));
+    }
+
+    #[test]
     fn software_adapter_draws_the_same_scene() {
         let software = OffscreenRenderer::software();
         if let Err(error) = software.adapter_name() {
@@ -657,7 +1027,7 @@ mod tests {
 
     #[test]
     fn cells_and_separators_fill_the_sheet() {
-        for (total, count) in [(800, 2), (601, 2), (1000, 3), (100, 1)] {
+        for (total, count) in [(800, 2), (601, 2), (1000, 3), (100, 1), (u32::MAX - 2, 7)] {
             let mut next = 0;
             for index in 0..count {
                 let (start, length) = cell_span(total, count, index);

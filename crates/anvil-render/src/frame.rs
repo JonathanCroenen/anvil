@@ -3,7 +3,7 @@
 use crate::camera::{OrbitCamera, RenderOptions};
 use crate::geometry::{EdgeInstance, section_contour, transformed_bounds};
 use crate::overlay::{AXIS_COLORS, LineInstance, push_gizmo, push_label};
-use anvil_core::{Aabb3, Assembly, Part, Pose};
+use anvil_core::{Aabb3, Assembly, OVERHANG_ANGLE_TOLERANCE_DEG, Part, Pose};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use std::collections::BTreeMap;
@@ -28,7 +28,9 @@ pub(crate) struct FrameUniform {
     section: [f32; 4],
     /// Hatch spacing and plane tolerance in mm.
     section_params: [f32; 4],
-    /// Enabled flag and threshold in degrees.
+    /// Center on the section plane, and half extent of a square that contains all cuts.
+    cut: [f32; 4],
+    /// Enabled flag, threshold and tolerance in degrees.
     overhang: [f32; 4],
     /// Z, half extent, center x, center y.
     grid: [f32; 4],
@@ -66,6 +68,8 @@ pub(crate) struct FrameData {
     pub overlay_lines: Vec<LineInstance>,
     pub show_grid: bool,
     pub section: bool,
+    /// Whether the eye is on the removed side of the section plane, from where cuts are visible.
+    pub shows_cut: bool,
 }
 
 /// World bounds of each part in its initial pose.
@@ -75,6 +79,12 @@ pub(crate) fn initial_bounds(assembly: &Assembly) -> Vec<Aabb3> {
         .iter()
         .map(|p| transformed_bounds(&p.mesh, &p.initial_pose.to_mat4()))
         .collect()
+}
+
+/// Distance in mm within which a surface counts as lying in the section plane, for an assembly
+/// with the given [`initial_bounds`].
+pub(crate) fn section_tolerance(initial: &[Aabb3]) -> f32 {
+    (union(initial).diagonal() * 1e-5).max(1e-3)
 }
 
 fn union<'a>(bounds: impl IntoIterator<Item = &'a Aabb3>) -> Aabb3 {
@@ -182,7 +192,7 @@ impl FrameData {
             opts.explode_factor,
         );
         let section = opts.section_plane.and_then(|plane| plane.normalized());
-        let tolerance = (diagonal * 1e-5).max(1e-3);
+        let tolerance = section_tolerance(initial);
 
         let mut contours = Vec::new();
         let mut draws = Vec::new();
@@ -205,17 +215,18 @@ impl FrameData {
                 contour: start..contours.len() as u32,
             });
         }
-        let eye_distance = |draw: &Draw| {
-            let part = &assembly.parts[draw.part];
-            let local_center = part
-                .initial_pose
-                .to_mat4()
-                .inverse()
-                .transform_point3(Vec3::from(initial[draw.part].center()));
-            transforms[draw.part]
-                .transform_point3(local_center)
-                .distance(eye)
-        };
+        let centers: Vec<Vec3> = assembly
+            .parts
+            .iter()
+            .zip(&transforms)
+            .zip(initial)
+            .map(|((part, transform), bounds)| {
+                let to_local = part.initial_pose.to_mat4().inverse();
+                let local_center = to_local.transform_point3(Vec3::from(bounds.center()));
+                transform.transform_point3(local_center)
+            })
+            .collect();
+        let eye_distance = |draw: &Draw| centers[draw.part].distance(eye);
         draws.sort_by(|a, b| {
             a.translucent.cmp(&b.translucent).then_with(|| {
                 if a.translucent {
@@ -226,6 +237,9 @@ impl FrameData {
             })
         });
 
+        let cut = section.map_or([0.0; 4], |(axis, offset)| {
+            cut_square(axis, offset, &centers, initial)
+        });
         let grid = grid_uniform(assembly, initial, opts, &whole, diagonal);
         let mut scene_lines = Vec::new();
         if opts.show_grid {
@@ -251,10 +265,11 @@ impl FrameData {
                 viewport: [width, height, 1.5 * scale, 0.0],
                 section: plane,
                 section_params: [(diagonal / 40.0).max(0.4), tolerance, 0.0, 0.0],
+                cut,
                 overhang: [
                     if opts.overhang_heatmap { 1.0 } else { 0.0 },
                     opts.overhang_angle_deg.clamp(0.0, 89.0),
-                    0.0,
+                    OVERHANG_ANGLE_TOLERANCE_DEG,
                     0.0,
                 ],
                 grid,
@@ -266,8 +281,24 @@ impl FrameData {
             overlay_lines,
             show_grid: opts.show_grid,
             section: section.is_some(),
+            shows_cut: section.is_some_and(|(axis, offset)| eye.dot(axis) > offset),
         }
     }
+}
+
+/// Center and half extent of a square in the section plane that contains the intersection of the
+/// plane with all parts, given their current `centers`.
+fn cut_square(axis: Vec3, offset: f32, centers: &[Vec3], initial: &[Aabb3]) -> [f32; 4] {
+    // A sphere around each part holds it in any orientation.
+    let mut reach = Aabb3::empty();
+    for (&center, bounds) in centers.iter().zip(initial).filter(|(_, b)| b.is_valid()) {
+        let radius = Vec3::splat(0.5 * bounds.diagonal());
+        reach.expand_point((center - radius).to_array());
+        reach.expand_point((center + radius).to_array());
+    }
+    let center = Vec3::from(reach.center());
+    let on_plane = center - axis * (center.dot(axis) - offset);
+    on_plane.extend(0.5 * reach.diagonal()).to_array()
 }
 
 /// The grid height depends on the designed pose only, so it holds still during a simulation.

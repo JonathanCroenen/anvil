@@ -1,6 +1,6 @@
 //! CPU-side conversion of part meshes into render vertices, feature edges and section contours.
 
-use anvil_core::{Aabb3, MeshData, Part};
+use anvil_core::{Aabb3, BED_CONTACT_TOLERANCE_MM, MeshData, Part};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
@@ -11,8 +11,6 @@ const CREASE_ANGLE_DEG: f32 = 35.0;
 const COPLANAR_ANGLE_DEG: f32 = 0.5;
 /// Vertices closer than this grid step are treated as one when looking for neighboring faces.
 const WELD_MM: f64 = 1e-4;
-/// A downward face this close to the lowest point of a part counts as resting on the bed.
-const BED_CONTACT_MM: f32 = 0.05;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -76,8 +74,10 @@ pub(crate) fn transformed_bounds(mesh: &MeshData, transform: &Mat4) -> Aabb3 {
 
 pub(crate) fn build_part_geometry(part: &Part) -> PartGeometry {
     let (faces, welded_count) = collect_faces(&part.mesh);
+    let initial_pose = part.initial_pose.to_mat4();
+    let min_z = transformed_bounds(&part.mesh, &initial_pose).min[2];
     PartGeometry {
-        vertices: build_vertices(&faces, welded_count, &part.initial_pose.to_mat4()),
+        vertices: build_vertices(&faces, welded_count, &initial_pose, min_z),
         edges: build_edges(&faces),
     }
 }
@@ -126,7 +126,12 @@ fn collect_faces(mesh: &MeshData) -> (Vec<Face>, usize) {
     (faces, ids.len())
 }
 
-fn build_vertices(faces: &[Face], welded_count: usize, initial_pose: &Mat4) -> Vec<MeshVertex> {
+fn build_vertices(
+    faces: &[Face],
+    welded_count: usize,
+    initial_pose: &Mat4,
+    part_min_z: f32,
+) -> Vec<MeshVertex> {
     // Corners grouped by welded vertex: `corners[starts[v]..starts[v + 1]]`.
     let mut starts = vec![0_u32; welded_count + 1];
     for face in faces {
@@ -147,16 +152,11 @@ fn build_vertices(faces: &[Face], welded_count: usize, initial_pose: &Mat4) -> V
         }
     }
 
-    let min_z = faces
-        .iter()
-        .flat_map(|f| f.points)
-        .map(|p| initial_pose.transform_point3(p).z)
-        .fold(f32::INFINITY, f32::min);
     let crease_cos = CREASE_ANGLE_DEG.to_radians().cos();
 
     let mut vertices = Vec::with_capacity(faces.len() * 3);
     for face in faces.iter().filter(|f| !f.is_degenerate()) {
-        let overhang_deg = overhang_deg(face, initial_pose, min_z);
+        let overhang_deg = overhang_deg(face, initial_pose, part_min_z);
         for (point, id) in face.points.into_iter().zip(face.welded) {
             let incident = starts[id as usize] as usize..starts[id as usize + 1] as usize;
             let sum: Vec3 = corners[incident]
@@ -175,17 +175,17 @@ fn build_vertices(faces: &[Face], welded_count: usize, initial_pose: &Mat4) -> V
     vertices
 }
 
+/// Follows the rules of the printability analysis in `anvil-sim`: a face prints without support
+/// when it does not point down, or lies within the contact tolerance of the bed at any tilt.
 fn overhang_deg(face: &Face, initial_pose: &Mat4, part_min_z: f32) -> f32 {
     let down = -initial_pose.transform_vector3(face.normal).z;
-    if down <= 1e-3 {
-        return -1.0;
-    }
-    let on_bed = down > 0.99
-        && face
-            .points
+    let on_bed = || {
+        let limit = part_min_z + BED_CONTACT_TOLERANCE_MM;
+        face.points
             .iter()
-            .all(|&p| initial_pose.transform_point3(p).z < part_min_z + BED_CONTACT_MM);
-    if on_bed {
+            .all(|&p| initial_pose.transform_point3(p).z <= limit)
+    };
+    if down <= 0.0 || on_bed() {
         -1.0
     } else {
         down.min(1.0).asin().to_degrees()
@@ -467,6 +467,34 @@ mod tests {
             .map(|v| v.overhang_deg)
             .fold(-1.0, f32::max);
         assert!((steepest - 45.0).abs() < 0.1, "{steepest}");
+    }
+
+    #[test]
+    fn faces_within_the_contact_tolerance_rest_on_the_bed() {
+        // Overhang of a block that hangs `gap` above the lowest point of a foot next to it.
+        let steepest = |gap: f32| {
+            let mut mesh = box_mesh([0.0; 3], [5.0; 3]);
+            let block = box_mesh([10.0, 0.0, gap], [15.0, 5.0, 5.0]);
+            let base = mesh.positions.len() as u32;
+            mesh.positions.extend(&block.positions);
+            mesh.indices
+                .extend(block.indices.iter().map(|tri| tri.map(|i| i + base)));
+            build_part_geometry(&part("feet", mesh, GRAY))
+                .vertices
+                .iter()
+                .map(|v| v.overhang_deg)
+                .fold(-1.0, f32::max)
+        };
+        assert_eq!(steepest(0.9 * BED_CONTACT_TOLERANCE_MM), -1.0);
+        assert!((steepest(1.1 * BED_CONTACT_TOLERANCE_MM) - 90.0).abs() < 0.1);
+
+        // A chamfer that ends within the tolerance counts as contact as well, at any tilt.
+        let mut chamfered = box_mesh([0.0; 3], [5.0; 3]);
+        for p in chamfered.positions.iter_mut().filter(|p| p[0] > 0.0) {
+            p[2] += 0.1;
+        }
+        let geometry = build_part_geometry(&part("tilted", chamfered, GRAY));
+        assert!(geometry.vertices.iter().all(|v| v.overhang_deg < 0.0));
     }
 
     #[test]

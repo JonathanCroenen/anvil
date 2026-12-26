@@ -1,7 +1,7 @@
 //! Ray casting against the assembly for measuring and annotating.
 
 use crate::camera::{RenderOptions, SectionPlane};
-use crate::frame::part_transforms;
+use crate::frame::{initial_bounds, part_transforms, section_tolerance};
 use crate::geometry::triangles;
 use anvil_core::{Aabb3, Assembly, Part, Pose};
 use glam::Vec3;
@@ -47,28 +47,68 @@ pub fn pick_visible_surface(
     ray_dir: Vec3,
 ) -> Option<PickHit> {
     let transforms = part_transforms(assembly, opts.pose_overrides.as_ref(), opts.explode_factor);
+    let cut = opts
+        .section_plane
+        .as_ref()
+        .and_then(SectionPlane::normalized)
+        .map(|(axis, offset)| Cut {
+            axis,
+            offset,
+            tolerance: section_tolerance(&initial_bounds(assembly)),
+        });
     cast(
         assembly,
         &transforms,
         |part| opts.show_payloads || !part.is_payload,
-        opts.section_plane
-            .as_ref()
-            .and_then(SectionPlane::normalized),
+        cut,
         ray_origin,
         ray_dir,
     )
+}
+
+/// A section plane, by the same rules as in `shader.wgsl`.
+struct Cut {
+    axis: Vec3,
+    offset: f32,
+    tolerance: f32,
+}
+
+impl Cut {
+    /// Signed distance from the plane, positive on the removed side.
+    fn height(&self, p: Vec3) -> f32 {
+        p.dot(self.axis) - self.offset
+    }
+
+    /// Whether the plane removes a surface point. A face that lies in the plane belongs to the
+    /// solid behind it, so it stays when the ray meets its front and goes when it meets its back.
+    fn removes(&self, p: Vec3, is_back: bool) -> bool {
+        let limit = if is_back {
+            -self.tolerance
+        } else {
+            self.tolerance
+        };
+        self.height(p) > limit
+    }
+
+    /// Distance along a ray that enters the plane from the removed side.
+    fn entry(&self, origin: Vec3, dir: Vec3) -> Option<f32> {
+        let (height, approach) = (self.height(origin), -dir.dot(self.axis));
+        (height > 0.0 && approach > 0.0).then(|| height / approach)
+    }
 }
 
 fn cast(
     assembly: &Assembly,
     transforms: &[glam::Mat4],
     visible: impl Fn(&Part) -> bool,
-    section: Option<(Vec3, f32)>,
+    cut: Option<Cut>,
     origin: Vec3,
     dir: Vec3,
 ) -> Option<PickHit> {
     let dir = dir.try_normalize()?;
-    let height = |p: Vec3| section.map_or(-1.0, |(axis, offset)| p.dot(axis) - offset);
+    let cut_entry = cut
+        .as_ref()
+        .and_then(|cut| Some((cut.entry(origin, dir)?, cut.axis)));
 
     let mut best: Option<(f32, Vec3, &Part)> = None;
     for (part, transform) in assembly.parts.iter().zip(transforms) {
@@ -83,27 +123,39 @@ fn cast(
         if !hits_bounds(&part.mesh.bounds(), local_origin, local_dir, limit) {
             continue;
         }
+        let mut nearest: Option<(f32, Vec3)> = None;
         for tri in triangles(&part.mesh) {
             let Some(t) = ray_triangle(local_origin, local_dir, &tri) else {
                 continue;
             };
-            if best.is_none_or(|(nearest, ..)| t < nearest) && height(origin + dir * t) <= 0.0 {
-                let normal = (tri[1] - tri[0]).cross(tri[2] - tri[0]);
-                best = Some((t, transform.transform_vector3(normal).normalize(), part));
+            if nearest.is_some_and(|(nearest, _)| t >= nearest) {
+                continue;
             }
+            let normal = (tri[1] - tri[0]).cross(tri[2] - tri[0]);
+            let normal = transform.transform_vector3(normal).normalize();
+            let is_back = normal.dot(dir) > 0.0;
+            if cut
+                .as_ref()
+                .is_none_or(|cut| !cut.removes(origin + dir * t, is_back))
+            {
+                nearest = Some((t, normal));
+            }
+        }
+        // Meeting a part from the inside means that the ray entered it through the cut surface.
+        // This only holds for the nearest surface of a part: every solid has back faces further on.
+        let hit = match (nearest, cut_entry) {
+            (Some((_, normal)), Some(entry)) if normal.dot(dir) > 0.0 => Some(entry),
+            _ => nearest,
+        };
+        // Of overlapping cut surfaces, which are equally far away, the last one is drawn on top.
+        if let Some((t, normal)) = hit
+            && best.is_none_or(|(nearest, ..)| t <= nearest)
+        {
+            best = Some((t, normal, part));
         }
     }
 
-    let (mut distance, mut normal, part) = best?;
-    // Arriving at the inside of a face through the plane means that the cut surface is in front.
-    if let Some((axis, _)) = section
-        && normal.dot(dir) > 0.0
-        && height(origin) > 0.0
-        && dir.dot(axis) < 0.0
-    {
-        distance = height(origin) / -dir.dot(axis);
-        normal = axis;
-    }
+    let (distance, normal, part) = best?;
     Some(PickHit {
         part_name: part.name.clone(),
         point_mm: (origin + dir * distance).to_array(),
@@ -262,5 +314,57 @@ mod tests {
 
         opts.section_plane = Some(SectionPlane::new([0.0, 0.0, 1.0], -1.0));
         assert_eq!(down(&opts), None);
+    }
+
+    /// Picks straight down through a horizontal section plane at `offset`.
+    fn pick_down(asm: &Assembly, offset: f32) -> PickHit {
+        let opts = RenderOptions {
+            section_plane: Some(SectionPlane::new([0.0, 0.0, 1.0], offset)),
+            ..RenderOptions::default()
+        };
+        pick_visible_surface(asm, &opts, Vec3::new(3.0, 4.0, 100.0), -Vec3::Z).unwrap()
+    }
+
+    #[test]
+    fn part_removed_at_its_own_boundary_is_not_picked() {
+        let base = part("base", box_mesh([0.0; 3], [10.0; 3]), [1.0; 4]);
+        let lid = box_mesh([0.0, 0.0, 10.0], [10.0, 10.0, 20.0]);
+        let lid = part("lid", lid, [1.0; 4]);
+        for parts in [vec![base.clone(), lid.clone()], vec![lid, base]] {
+            let hit = pick_down(&assembly(parts), 10.0);
+            assert_eq!(hit.part_name, "base");
+            assert!(near(hit.point_mm, [3.0, 4.0, 10.0]), "{hit:?}");
+            assert!(near(hit.normal, [0.0, 0.0, 1.0]), "{hit:?}");
+        }
+    }
+
+    #[test]
+    fn cut_surface_wins_over_a_part_behind_it() {
+        let housing = part("housing", box_mesh([0.0; 3], [20.0; 3]), [1.0; 4]);
+        // Nearer to the plane than any remaining face of the housing.
+        let insert = part("insert", box_mesh([1.0; 3], [8.0; 3]), [1.0; 4]);
+        for parts in [vec![housing.clone(), insert.clone()], vec![insert, housing]] {
+            let hit = pick_down(&assembly(parts), 10.0);
+            assert_eq!(hit.part_name, "housing");
+            assert!(near(hit.point_mm, [3.0, 4.0, 10.0]), "{hit:?}");
+            assert!(near(hit.normal, [0.0, 0.0, 1.0]), "{hit:?}");
+            assert!((hit.distance - 90.0).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn part_below_the_plane_has_no_cut_surface() {
+        let low = part("low", box_mesh([0.0; 3], [20.0; 3]), [1.0; 4]);
+        let hit = pick_down(&assembly(vec![low]), 30.0);
+        assert!(near(hit.point_mm, [3.0, 4.0, 20.0]), "{hit:?}");
+    }
+
+    #[test]
+    fn last_of_two_overlapping_cuts_is_picked() {
+        let first = part("first", box_mesh([0.0; 3], [20.0; 3]), [1.0; 4]);
+        let last = part("last", box_mesh([1.0; 3], [15.0; 3]), [1.0; 4]);
+        let hit = pick_down(&assembly(vec![first, last]), 10.0);
+        assert_eq!(hit.part_name, "last");
+        assert!(near(hit.point_mm, [3.0, 4.0, 10.0]), "{hit:?}");
     }
 }

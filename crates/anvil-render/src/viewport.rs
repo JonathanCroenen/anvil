@@ -24,7 +24,9 @@
 use crate::camera::{OrbitCamera, RenderOptions};
 use crate::frame::{FrameData, FrameInput};
 use crate::pick::{PickHit, pick_visible_surface};
-use crate::pipeline::{CadPipeline, FrameBuffers, MSAA_SAMPLES, RenderTargets, SceneMeshes};
+use crate::pipeline::{
+    CadPipeline, FrameBuffers, MSAA_SAMPLES, RenderTargets, SceneMeshes, supported_samples,
+};
 use crate::wgpu;
 use anvil_core::Assembly;
 use eframe::egui;
@@ -35,6 +37,10 @@ use glam::Vec3;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// A view that was not shown during this many updates of any view is dropped, with its meshes and
+/// textures. Views in different windows take turns, so the last few updates are not enough to tell.
+const VIEW_LIFETIME_UPDATES: u64 = 256;
+
 /// GPU state of all viewports, kept in [`CallbackResources`].
 pub struct ViewportRenderer {
     pipeline: CadPipeline,
@@ -42,9 +48,13 @@ pub struct ViewportRenderer {
     blit_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     views: HashMap<egui::Id, View>,
+    /// Number of updates of any view so far.
+    updates: u64,
 }
 
 struct View {
+    /// Value of [`ViewportRenderer::updates`] when the view was last shown.
+    last_shown: u64,
     /// Keeps the assembly alive, so a different one can never have the same address.
     assembly: Arc<Assembly>,
     /// `None` when the assembly could not be uploaded.
@@ -69,10 +79,11 @@ impl ViewportRenderer {
 
     /// Like [`Self::install`], for an egui renderer created with `egui_options`.
     pub fn install_with(render_state: &RenderState, egui_options: RendererOptions) {
-        let renderer = Self::new(
+        let renderer = Self::with_samples(
             &render_state.device,
             render_state.target_format,
             egui_options,
+            supported_samples(&render_state.adapter),
         );
         render_state
             .renderer
@@ -81,11 +92,21 @@ impl ViewportRenderer {
             .insert(renderer);
     }
 
-    /// Creates the renderer for an egui pass that draws to `target_format`.
+    /// Creates the renderer for an egui pass that draws to `target_format`, on a device that
+    /// supports [`MSAA_SAMPLES`]. [`Self::install_with`] also works on devices that do not.
     pub fn new(
         device: &wgpu::Device,
         target_format: wgpu::TextureFormat,
         egui_options: RendererOptions,
+    ) -> Self {
+        Self::with_samples(device, target_format, egui_options, MSAA_SAMPLES)
+    }
+
+    fn with_samples(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        egui_options: RendererOptions,
+        sample_count: u32,
     ) -> Self {
         let module = device.create_shader_module(wgpu::include_wgsl!("blit.wgsl"));
         let blit = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -113,11 +134,7 @@ impl ViewportRenderer {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: Some(if target_format.is_srgb() {
-                    "fs_linear"
-                } else {
-                    "fs_gamma"
-                }),
+                entry_point: Some(blit_entry_point(target_format)),
                 compilation_options: Default::default(),
                 targets: &[Some(target_format.into())],
             }),
@@ -125,7 +142,7 @@ impl ViewportRenderer {
             cache: None,
         });
         Self {
-            pipeline: CadPipeline::new(device, MSAA_SAMPLES),
+            pipeline: CadPipeline::new(device, sample_count),
             blit_layout: blit.get_bind_group_layout(0),
             blit,
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
@@ -135,6 +152,7 @@ impl ViewportRenderer {
                 ..Default::default()
             }),
             views: HashMap::new(),
+            updates: 0,
         }
     }
 
@@ -147,6 +165,14 @@ impl ViewportRenderer {
         size: [u32; 2],
         scale: f32,
     ) {
+        self.updates += 1;
+        let now = self.updates;
+        if let Some(view) = self.views.get_mut(&callback.id) {
+            view.last_shown = now;
+        }
+        self.views
+            .retain(|_, view| now - view.last_shown < VIEW_LIFETIME_UPDATES);
+
         let limit = device.limits().max_texture_dimension_2d;
         let size = size.map(|v| v.min(limit));
         if size.contains(&0) {
@@ -166,6 +192,7 @@ impl ViewportRenderer {
             self.views.insert(
                 callback.id,
                 View {
+                    last_shown: now,
                     assembly: callback.assembly.clone(),
                     meshes,
                     target: target.map(|target| ViewTarget {
@@ -234,6 +261,16 @@ impl ViewportRenderer {
             }
             Err(error) => tracing::error!("cannot render viewport: {error:#}"),
         }
+    }
+}
+
+/// Fragment shader of `blit.wgsl` for `target_format`.
+fn blit_entry_point(target_format: wgpu::TextureFormat) -> &'static str {
+    use wgpu::TextureFormat::{Rgba16Float, Rgba32Float};
+    if target_format.is_srgb() || matches!(target_format, Rgba16Float | Rgba32Float) {
+        "fs_linear"
+    } else {
+        "fs_gamma"
     }
 }
 
@@ -323,7 +360,8 @@ impl CallbackTrait for ViewportCallback {
 /// Result of [`show_viewport`].
 pub struct ViewportResponse {
     pub response: egui::Response,
-    /// World-space ray `(origin, unit direction)` under the pointer.
+    /// World-space ray `(origin, unit direction)` under the pointer. `None` without a pointer, and
+    /// for a viewport without any area.
     pub pointer_ray: Option<(Vec3, Vec3)>,
 }
 
@@ -369,12 +407,15 @@ pub fn show_viewport(
         .hover_pos()
         .or_else(|| response.interact_pointer_pos());
     ViewportResponse {
-        pointer_ray: pointer.map(|pos| pointer_ray(camera, rect, pos)),
+        pointer_ray: pointer
+            .filter(|_| rect.width() > 0.0 && rect.height() > 0.0)
+            .map(|pos| pointer_ray(camera, rect, pos)),
         response,
     }
 }
 
-/// World-space ray `(origin, unit direction)` through `pos` in a viewport covering `rect`.
+/// World-space ray `(origin, unit direction)` through `pos` in a viewport covering `rect`, which
+/// must have a positive area.
 pub fn pointer_ray(camera: &OrbitCamera, rect: egui::Rect, pos: egui::Pos2) -> (Vec3, Vec3) {
     let offset = (pos - rect.center()) / (0.5 * rect.size());
     camera.ray_from_ndc(offset.x, -offset.y, rect.aspect_ratio())
@@ -383,6 +424,7 @@ pub fn pointer_ray(camera: &OrbitCamera, rect: egui::Rect, pos: egui::Pos2) -> (
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::camera::SectionPlane;
     use crate::frame::visible_bounds;
     use crate::geometry::test_support::*;
     use crate::offscreen::{Gpu, Image, OffscreenRenderer};
@@ -549,6 +591,122 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn views_that_are_gone_are_dropped() {
+        OffscreenRenderer::new()
+            .with_gpu(|gpu| {
+                let mut renderer = ViewportRenderer::new(
+                    &gpu.device,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    RendererOptions::default(),
+                );
+                let asm = cube(RED);
+                let closed = cube(GREEN);
+                let mut show = |id: &str, assembly: &Arc<Assembly>| {
+                    let callback = ViewportCallback::new(
+                        egui::Id::unique(id),
+                        assembly.clone(),
+                        OrbitCamera::default(),
+                        RenderOptions::default(),
+                    );
+                    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                    renderer.prepare(&gpu.device, &mut encoder, &callback, [32, 32], 1.0);
+                    renderer.views.len()
+                };
+                show("closed", &closed);
+                for _ in 0..VIEW_LIFETIME_UPDATES / 2 - 1 {
+                    show("left", &asm);
+                    assert_eq!(show("right", &asm), 3);
+                }
+                show("left", &asm);
+                assert_eq!(show("right", &asm), 2);
+                assert_eq!(Arc::strong_count(&closed), 1, "its assembly is released");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn renders_without_multisampling_and_to_float_targets() {
+        OffscreenRenderer::new()
+            .with_gpu(|gpu| {
+                for (format, samples) in [
+                    (wgpu::TextureFormat::Rgba8Unorm, 1),
+                    (wgpu::TextureFormat::Rgba16Float, MSAA_SAMPLES),
+                ] {
+                    let mut renderer = ViewportRenderer::with_samples(
+                        &gpu.device,
+                        format,
+                        RendererOptions::default(),
+                        samples,
+                    );
+                    let options = RenderOptions {
+                        section_plane: Some(SectionPlane::new([0.0, 0.0, 1.0], 10.0)),
+                        ..RenderOptions::default()
+                    };
+                    let id = egui::Id::unique("view");
+                    let camera = OrbitCamera::default();
+                    let callback = ViewportCallback::new(id, cube(RED), camera, options);
+                    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                    renderer.prepare(&gpu.device, &mut encoder, &callback, [64, 64], 1.0);
+                    gpu.queue.submit([encoder.finish()]);
+                    let target = renderer.views[&id].target.as_ref();
+                    assert!(target.is_some_and(|t| t.rendered.is_some()));
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn blit_encodes_only_for_gamma_targets() {
+        use wgpu::TextureFormat::*;
+        for format in [Rgba8UnormSrgb, Bgra8UnormSrgb, Rgba16Float, Rgba32Float] {
+            assert_eq!(blit_entry_point(format), "fs_linear", "{format:?}");
+        }
+        for format in [Rgba8Unorm, Bgra8Unorm] {
+            assert_eq!(blit_entry_point(format), "fs_gamma", "{format:?}");
+        }
+    }
+
+    #[test]
+    fn viewport_that_collapses_during_a_drag_has_no_ray() {
+        let ctx = egui::Context::default();
+        let asm = cube(RED);
+        let mut camera = OrbitCamera::default();
+        let mut frame = |events: Vec<egui::Event>, height: f32| {
+            let size = egui::vec2(300.0, 200.0);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            };
+            let mut result = None;
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_max_height(height);
+                let view = show_viewport(ui, &asm, &mut camera, &RenderOptions::default());
+                let pointer = view.response.interact_pointer_pos();
+                result = Some((pointer.is_some(), view.pointer_ray));
+            });
+            output.textures_delta.clear();
+            result.unwrap()
+        };
+        let pos = egui::pos2(150.0, 100.0);
+        frame(vec![egui::Event::PointerMoved(pos)], 200.0);
+        let press = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        };
+        let (pressed, ray) = frame(vec![press], 200.0);
+        assert!(pressed && ray.is_some_and(|(_, dir)| dir.is_finite()));
+        let (pressed, ray) = frame(vec![], 0.0);
+        assert!(pressed, "the drag goes on");
+        assert_eq!(ray, None);
+        assert!(camera.eye_position().is_finite());
     }
 
     #[test]

@@ -151,6 +151,9 @@ impl OrbitCamera {
             return;
         }
         const MARGIN: f32 = 1.14;
+        // The nearest corner stays this share of its depth in front of the eye, which is more than
+        // the 1% of the distance at which `proj_matrix` puts the near plane.
+        const CLEARANCE: f32 = 1.02;
         let (right, up, back) = self.basis();
         let tan_y = (0.5 * self.fov_y_deg.to_radians()).tan();
         let tan_x = tan_y * sane_aspect(aspect);
@@ -162,7 +165,10 @@ impl OrbitCamera {
             let p = half * Vec3::new(sign(0), sign(1), sign(2));
             let needed_x = p.dot(right).abs() * MARGIN / tan_x;
             let needed_y = p.dot(up).abs() * MARGIN / tan_y;
-            distance = distance.max(p.dot(back) + needed_x.max(needed_y));
+            let depth = p.dot(back);
+            distance = distance
+                .max(depth + needed_x.max(needed_y))
+                .max(depth * CLEARANCE);
         }
         self.set_distance(distance.max(1.0));
     }
@@ -281,6 +287,7 @@ impl FromStr for ViewPreset {
 /// Cutting plane. Everything on the side `axis` points to, beyond `offset_mm`, is removed, so
 /// the cut is visible from that side.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SectionPlane {
     /// Plane normal in world space; normalized before use.
     pub axis: [f32; 3],
@@ -428,6 +435,25 @@ mod tests {
     }
 
     #[test]
+    fn slender_parts_stay_clear_of_the_near_plane() {
+        for (size, along) in [
+            ([1.0, 1.0, 400.0], [ViewPreset::Top, ViewPreset::Bottom]),
+            ([1.0, 400.0, 1.0], [ViewPreset::Front, ViewPreset::Back]),
+            ([400.0, 1.0, 1.0], [ViewPreset::Left, ViewPreset::Right]),
+        ] {
+            let rod = bounds([0.0; 3], size);
+            for preset in along {
+                let camera = OrbitCamera::from_preset(&preset, &rod, 1.0);
+                let vp = camera.view_proj(1.0);
+                for corner in corners(&rod) {
+                    let depth = vp.project_point3(corner).z;
+                    assert!((0.0..1.0).contains(&depth), "{preset:?} depth {depth}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rays_agree_with_the_projection() {
         let camera = OrbitCamera {
             target: Vec3::new(3.0, -4.0, 12.0),
@@ -490,6 +516,10 @@ mod tests {
         assert_eq!((opts.width, opts.height), (800, 600));
         assert_eq!(opts.section_plane.unwrap().offset_mm, 2.5);
         assert!(opts.show_grid && opts.show_payloads);
+
+        let misspelled = r#"{"section_plane": {"axis": [0, 1, 0], "offset_mm": 1, "offest": 2}}"#;
+        let error = serde_json::from_str::<RenderOptions>(misspelled).unwrap_err();
+        assert!(error.to_string().contains("offest"), "{error}");
 
         let custom: ViewPreset =
             serde_json::from_str(r#"{"custom": {"eye": [1, 2, 3], "target": [0, 0, 0]}}"#).unwrap();

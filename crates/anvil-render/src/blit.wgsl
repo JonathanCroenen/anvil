@@ -17,7 +17,7 @@ fn vs_main(@builtin(vertex_index) index: u32) -> Varying {
     return out;
 }
 
-// For sRGB targets, which encode on write.
+// For targets that take linear values: sRGB formats, which encode on write, and float formats.
 @fragment
 fn fs_linear(in: Varying) -> @location(0) vec4<f32> {
     return vec4<f32>(textureSample(source, source_sampler, in.uv).rgb, 1.0);

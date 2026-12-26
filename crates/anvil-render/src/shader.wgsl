@@ -14,7 +14,9 @@ struct Frame {
     section: vec4<f32>,
     // Hatch spacing and plane tolerance in mm.
     section_params: vec4<f32>,
-    // Enabled flag and threshold in degrees.
+    // Center on the section plane, and half extent of a square that contains all cuts.
+    cut: vec4<f32>,
+    // Enabled flag, threshold and tolerance in degrees.
     overhang: vec4<f32>,
     // Z, half extent, center x, center y.
     grid: vec4<f32>,
@@ -79,7 +81,7 @@ fn surface(overhang_deg: f32) -> Surface {
         let threshold = frame.overhang.y;
         let gray = vec3<f32>(dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722)));
         albedo = mix(mix(gray, albedo, 0.15), vec3<f32>(0.45), 0.55);
-        if (overhang_deg > threshold) {
+        if (overhang_deg > threshold + frame.overhang.z) {
             let t = clamp((overhang_deg - threshold) / max(90.0 - threshold, 1.0), 0.0, 1.0);
             let yellow = vec3<f32>(1.0, 0.72, 0.02);
             let orange = vec3<f32>(1.0, 0.24, 0.01);
@@ -90,6 +92,16 @@ fn surface(overhang_deg: f32) -> Surface {
         }
     }
     return Surface(albedo, glow);
+}
+
+// Integer powers by multiplication: `pow` is undefined for a negative base, which rounding can
+// produce in `1 - cos` when a surface faces the eye head-on.
+fn pow4(x: f32) -> f32 {
+    return (x * x) * (x * x);
+}
+
+fn pow5(x: f32) -> f32 {
+    return pow4(x) * x;
 }
 
 // Key and fill lights travel with the camera so that every view is readable; the hemisphere
@@ -104,7 +116,7 @@ fn shade(material: Surface, n: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
 
     let n_key = max(dot(n, key), 0.0);
     let n_fill = max(dot(n, fill), 0.0);
-    let n_view = max(dot(n, v), 1e-3);
+    let n_view = clamp(dot(n, v), 1e-3, 1.0);
     let sky = vec3<f32>(0.33, 0.37, 0.43);
     let ground = vec3<f32>(0.21, 0.185, 0.165);
     let ambient = mix(ground, sky, 0.5 + 0.5 * n.z);
@@ -118,10 +130,10 @@ fn shade(material: Surface, n: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     let distribution = a2 / (3.14159 * d_denom * d_denom);
     let k = 0.28;
     let visibility = 0.25 / ((n_key * (1.0 - k) + k) * (n_view * (1.0 - k) + k));
-    let fresnel = 0.04 + 0.96 * pow(1.0 - max(dot(h, v), 0.0), 5.0);
+    let fresnel = 0.04 + 0.96 * pow5(1.0 - clamp(dot(h, v), 0.0, 1.0));
     let specular = 0.9 * distribution * visibility * fresnel * n_key;
 
-    let rim = pow(1.0 - n_view, 4.0) * 0.16 * vec3<f32>(0.80, 0.90, 1.0);
+    let rim = pow4(1.0 - n_view) * 0.16 * vec3<f32>(0.80, 0.90, 1.0);
     let light = mix(diffuse + ambient, vec3<f32>(1.0), material.glow);
     return material.albedo * light + (vec3<f32>(specular) + rim) * (1.0 - material.glow);
 }
@@ -132,41 +144,74 @@ fn fs_solid(in: SolidVarying, @builtin(front_facing) front: bool) -> @location(0
     return vec4<f32>(shade(surface(in.overhang_deg), n, in.world), object.color.a);
 }
 
-// Diagonal hatch in plane coordinates; the slant alternates between neighboring parts.
-fn hatch_coordinate(p: vec3<f32>) -> f32 {
+// Whether the section plane removes a surface point. A face that lies in the plane belongs to the
+// solid behind it, so it stays when it faces the removed side and goes when it faces away.
+fn is_removed(world: vec3<f32>, front: bool) -> bool {
+    let tolerance = frame.section_params.y;
+    return section_height(world) > select(-tolerance, tolerance, front);
+}
+
+@fragment
+fn fs_solid_section(in: SolidVarying, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if (is_removed(in.world, front)) {
+        discard;
+    }
+    let n = normalize(select(-in.normal, in.normal, front));
+    return vec4<f32>(shade(surface(in.overhang_deg), n, in.world), object.color.a);
+}
+
+// Feeds the stencil count of the surfaces that remain behind a pixel. Back faces add one and front
+// faces subtract one, so what is left is positive exactly where the view ray is inside the solid
+// when it crosses the plane.
+@fragment
+fn fs_cut_count(in: SolidVarying, @builtin(front_facing) front: bool) {
+    if (is_removed(in.world, front)) {
+        discard;
+    }
+}
+
+struct CutVarying {
+    @invariant @builtin(position) clip: vec4<f32>,
+    // Plane coordinates in mm.
+    @location(0) plane: vec2<f32>,
+};
+
+// A square in the section plane that is large enough for the cut of every part. All parts use the
+// same one, so that overlapping cuts have exactly the same depth.
+@vertex
+fn vs_cut(@builtin(vertex_index) index: u32) -> CutVarying {
     let axis = frame.section.xyz;
     let helper = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(axis.z) > 0.9);
     let u = normalize(cross(helper, axis));
     let w = cross(axis, u);
-    return dot(p, u * object.params.y + w) * 0.70711 / frame.section_params.x;
+    let corner = line_corner(index);
+    let world = frame.cut.xyz + (u * (corner.along * 2.0 - 1.0) + w * corner.side) * frame.cut.w;
+    var out: CutVarying;
+    out.clip = frame.view_proj * vec4<f32>(world, 1.0);
+    out.plane = vec2<f32>(dot(world, u), dot(world, w));
+    return out;
 }
 
-// A back face that is the first surface behind the plane means that the view ray enters the solid
-// at the plane, so the fragment is drawn as the cut surface, with flat hatched color. Opaque cut
-// surfaces write zero alpha, which keeps lines that lie behind them from being drawn on top.
+// Cut surface in flat color with a diagonal hatch, whose slant alternates between neighboring
+// parts. Opaque cut surfaces write zero alpha, which keeps lines just behind the plane from being
+// lifted through it.
 @fragment
-fn fs_solid_section(in: SolidVarying, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let ray = in.world - frame.eye.xyz;
-    let approach = dot(ray, frame.section.xyz);
-    let eye_height = section_height(frame.eye.xyz);
-    let t = -eye_height / select(approach, -1e-6, abs(approach) < 1e-6);
-    let hatch = hatch_coordinate(frame.eye.xyz + ray * t);
+fn fs_cut(in: CutVarying) -> @location(0) vec4<f32> {
+    let slant = object.params.y;
+    let hatch = (in.plane.x * slant + in.plane.y) * 0.70711 / frame.section_params.x;
     let hatch_width = max(fwidth(hatch), 1e-5);
-
-    let tolerance = frame.section_params.y;
-    if (section_height(in.world) > select(-tolerance, tolerance, front)) {
-        discard;
-    }
+    let from_line = abs(fract(hatch) - 0.5);
+    let line = 1.0 - smoothstep(0.08 - 0.5 * hatch_width, 0.08 + 0.5 * hatch_width, from_line);
+    let base = mix(object.color.rgb, vec3<f32>(1.0), 0.30) * 0.92;
+    let ink = mix(object.color.rgb, srgb(vec3<f32>(0.05, 0.35, 0.70)), object.params.x) * 0.20;
     let alpha = object.color.a;
-    if (!front && eye_height > 0.0) {
-        let base = mix(object.color.rgb, vec3<f32>(1.0), 0.30) * 0.92;
-        let ink = mix(object.color.rgb, srgb(vec3<f32>(0.05, 0.35, 0.70)), object.params.x) * 0.20;
-        let from_line = abs(fract(hatch) - 0.5);
-        let line = 1.0 - smoothstep(0.08 - 0.5 * hatch_width, 0.08 + 0.5 * hatch_width, from_line);
-        return vec4<f32>(mix(base, ink, 0.75 * line), select(0.0, max(alpha, 0.75), alpha < 1.0));
-    }
-    let n = normalize(select(-in.normal, in.normal, front));
-    return vec4<f32>(shade(surface(in.overhang_deg), n, in.world), alpha);
+    return vec4<f32>(mix(base, ink, 0.75 * line), select(0.0, max(alpha, 0.75), alpha < 1.0));
+}
+
+// Resets the depth buffer to empty wherever a part is.
+@fragment
+fn fs_erase_depth(in: SolidVarying) -> @builtin(frag_depth) f32 {
+    return 1.0;
 }
 
 // ---------------------------------------------------------------------------------------------

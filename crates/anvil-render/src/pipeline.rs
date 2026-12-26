@@ -5,15 +5,30 @@ use crate::geometry::{EdgeInstance, MeshVertex, build_part_geometry};
 use crate::overlay::LineInstance;
 use crate::wgpu;
 use anvil_core::{Aabb3, Assembly};
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use bytemuck::Pod;
 use std::num::NonZeroU64;
-use wgpu::util::DeviceExt as _;
 
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
-pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-/// Sample count that WebGPU guarantees for [`COLOR_FORMAT`] and [`DEPTH_FORMAT`].
+/// The stencil finds the pixels that show a cut surface.
+pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
+/// Preferred sample count, see [`supported_samples`].
 pub const MSAA_SAMPLES: u32 = 4;
+/// Stencil value for "outside", in the middle of the range so that the count can go both ways.
+const STENCIL_OUTSIDE: u32 = 128;
+
+/// [`MSAA_SAMPLES`] where `adapter` can render to [`COLOR_FORMAT`] and [`DEPTH_FORMAT`] with that
+/// many samples, and otherwise 1.
+pub fn supported_samples(adapter: &wgpu::Adapter) -> u32 {
+    samples_for(|format| adapter.get_texture_format_features(format).flags)
+}
+
+fn samples_for(features: impl Fn(wgpu::TextureFormat) -> wgpu::TextureFormatFeatureFlags) -> u32 {
+    let multisampled = [COLOR_FORMAT, DEPTH_FORMAT]
+        .into_iter()
+        .all(|format| features(format).sample_count_supported(MSAA_SAMPLES));
+    if multisampled { MSAA_SAMPLES } else { 1 }
+}
 
 const MESH_ATTRIBUTES: [wgpu::VertexAttribute; 3] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32];
@@ -53,13 +68,23 @@ const UNLESS_CUT: wgpu::BlendState = wgpu::BlendState {
 /// plane.
 struct SolidPipelines {
     opaque: wgpu::RenderPipeline,
-    /// Fills depth only, so that a translucent part shows just its nearest surface.
+    /// Fills depth only.
     prepass: wgpu::RenderPipeline,
     translucent: wgpu::RenderPipeline,
     /// Feature lines of opaque parts.
     edges: wgpu::RenderPipeline,
     /// Feature lines of translucent parts, and outlines of cut surfaces.
     blended_edges: wgpu::RenderPipeline,
+}
+
+/// Pipelines that close solids where the section plane opens them.
+struct CutPipelines {
+    /// Counts the remaining surfaces of a part in the stencil.
+    count: wgpu::RenderPipeline,
+    /// Draw the cut surface where the count says so, and reset the stencil for the next part.
+    opaque: wgpu::RenderPipeline,
+    translucent: wgpu::RenderPipeline,
+    depth_only: wgpu::RenderPipeline,
 }
 
 /// Render pipelines shared by the offscreen renderer and the interactive viewport.
@@ -70,13 +95,15 @@ pub struct CadPipeline {
     backdrop: wgpu::RenderPipeline,
     whole: SolidPipelines,
     section: SolidPipelines,
+    cut: CutPipelines,
+    erase_depth: wgpu::RenderPipeline,
     grid: wgpu::RenderPipeline,
     scene_lines: wgpu::RenderPipeline,
     overlay_lines: wgpu::RenderPipeline,
 }
 
 impl CadPipeline {
-    /// `sample_count` is 1 or [`MSAA_SAMPLES`].
+    /// `sample_count` is 1 or [`MSAA_SAMPLES`], see [`supported_samples`].
     pub fn new(device: &wgpu::Device, sample_count: u32) -> Self {
         let module = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
         let uniform_layout = |label, size, has_dynamic_offset| {
@@ -122,7 +149,7 @@ impl CadPipeline {
                     format: DEPTH_FORMAT,
                     depth_write_enabled: Some(spec.depth_write),
                     depth_compare: Some(spec.depth_compare),
-                    stencil: Default::default(),
+                    stencil: spec.stencil.cloned().unwrap_or_default(),
                     bias: Default::default(),
                 }),
                 multisample: wgpu::MultisampleState {
@@ -157,16 +184,21 @@ impl CadPipeline {
             &LINE_ATTRIBUTES,
         ))];
 
+        let solid = PipelineSpec {
+            layout: &frame_and_object,
+            vertex: "vs_solid",
+            fragment: "fs_solid",
+            buffers: &mesh_buffers,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+            depth_write: true,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: None,
+        };
         let solids = |solid_fragment, edge_fragment| {
             let solid = PipelineSpec {
-                layout: &frame_and_object,
-                vertex: "vs_solid",
                 fragment: solid_fragment,
-                buffers: &mesh_buffers,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-                depth_write: true,
-                depth_compare: wgpu::CompareFunction::LessEqual,
+                ..solid
             };
             let edge = PipelineSpec {
                 vertex: "vs_edge",
@@ -194,6 +226,13 @@ impl CadPipeline {
                 blended_edges: build(edge),
             }
         };
+        let cut = PipelineSpec {
+            vertex: "vs_cut",
+            fragment: "fs_cut",
+            buffers: &[],
+            stencil: Some(&CUT_STENCIL),
+            ..solid
+        };
         let blended = PipelineSpec {
             layout: &frame_only,
             vertex: "vs_grid",
@@ -203,6 +242,7 @@ impl CadPipeline {
             write_mask: wgpu::ColorWrites::ALL,
             depth_write: false,
             depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: None,
         };
 
         Self {
@@ -216,6 +256,31 @@ impl CadPipeline {
             }),
             whole: solids("fs_solid", "fs_edge"),
             section: solids("fs_solid_section", "fs_edge_section"),
+            cut: CutPipelines {
+                count: build(PipelineSpec {
+                    fragment: "fs_cut_count",
+                    write_mask: wgpu::ColorWrites::empty(),
+                    depth_write: false,
+                    depth_compare: wgpu::CompareFunction::Always,
+                    stencil: Some(&COUNT_STENCIL),
+                    ..solid
+                }),
+                opaque: build(cut),
+                translucent: build(PipelineSpec {
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    ..cut
+                }),
+                depth_only: build(PipelineSpec {
+                    write_mask: wgpu::ColorWrites::empty(),
+                    ..cut
+                }),
+            },
+            erase_depth: build(PipelineSpec {
+                fragment: "fs_erase_depth",
+                write_mask: wgpu::ColorWrites::empty(),
+                depth_compare: wgpu::CompareFunction::Always,
+                ..solid
+            }),
             grid: build(blended),
             scene_lines: build(PipelineSpec {
                 vertex: "vs_scene_line",
@@ -270,7 +335,10 @@ impl CadPipeline {
                     load: wgpu::LoadOp::Clear(1.0),
                     store: wgpu::StoreOp::Discard,
                 }),
-                stencil_ops: None,
+                stencil_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(STENCIL_OUTSIDE),
+                    store: wgpu::StoreOp::Discard,
+                }),
             }),
             ..Default::default()
         });
@@ -283,14 +351,26 @@ impl CadPipeline {
         let split = data.draws.partition_point(|d| !d.translucent);
         let (opaque, translucent) = data.draws.split_at(split);
 
+        // Draws the surfaces of a part, and its cut surface where the section plane shows one.
+        let draw_solid = |pass: &mut wgpu::RenderPass<'_>, draw: &Draw, surfaces, cut| {
+            buffers.bind_object(pass, draw);
+            pass.set_pipeline(surfaces);
+            draw_mesh(pass, meshes, draw);
+            if data.shows_cut {
+                pass.set_pipeline(&self.cut.count);
+                draw_mesh(pass, meshes, draw);
+                pass.set_pipeline(cut);
+                pass.draw(0..6, 0..1);
+            }
+        };
+
+        pass.set_stencil_reference(STENCIL_OUTSIDE);
         pass.set_bind_group(0, &buffers.frame_group, &[]);
         pass.set_pipeline(&self.backdrop);
         pass.draw(0..3, 0..1);
 
-        pass.set_pipeline(&solids.opaque);
         for draw in opaque {
-            buffers.bind_object(&mut pass, draw);
-            draw_mesh(&mut pass, meshes, draw);
+            draw_solid(&mut pass, draw, &solids.opaque, &self.cut.opaque);
         }
         if data.show_grid {
             pass.set_pipeline(&self.grid);
@@ -308,15 +388,24 @@ impl CadPipeline {
             draw_contour(&mut pass, buffers, draw);
         }
 
-        for draw in translucent {
-            buffers.bind_object(&mut pass, draw);
-            pass.set_pipeline(&solids.prepass);
-            draw_mesh(&mut pass, meshes, draw);
+        for (i, draw) in translucent.iter().enumerate() {
+            // With its depth in place, a translucent part shows just its nearest surface.
+            draw_solid(&mut pass, draw, &solids.prepass, &self.cut.translucent);
             pass.set_pipeline(&solids.translucent);
             draw_mesh(&mut pass, meshes, draw);
             pass.set_pipeline(&solids.blended_edges);
             draw_edges(&mut pass, meshes, draw);
             draw_contour(&mut pass, buffers, draw);
+
+            // Only opaque parts may hide the next translucent part, so the depth buffer goes back
+            // to what they left in it.
+            if i + 1 < translucent.len() {
+                pass.set_pipeline(&self.erase_depth);
+                draw_mesh(&mut pass, meshes, draw);
+                for draw in opaque {
+                    draw_solid(&mut pass, draw, &solids.prepass, &self.cut.depth_only);
+                }
+            }
         }
         draw_lines(&mut pass, &self.overlay_lines, &buffers.overlay_lines);
     }
@@ -332,7 +421,42 @@ struct PipelineSpec<'a> {
     write_mask: wgpu::ColorWrites,
     depth_write: bool,
     depth_compare: wgpu::CompareFunction,
+    stencil: Option<&'a wgpu::StencilState>,
 }
+
+/// Adds one per back face and subtracts one per front face, whether hidden or not.
+const COUNT_STENCIL: wgpu::StencilState = {
+    const fn count(pass_op: wgpu::StencilOperation) -> wgpu::StencilFaceState {
+        wgpu::StencilFaceState {
+            compare: wgpu::CompareFunction::Always,
+            fail_op: wgpu::StencilOperation::Keep,
+            depth_fail_op: wgpu::StencilOperation::Keep,
+            pass_op,
+        }
+    }
+    wgpu::StencilState {
+        front: count(wgpu::StencilOperation::DecrementClamp),
+        back: count(wgpu::StencilOperation::IncrementClamp),
+        read_mask: 0xff,
+        write_mask: 0xff,
+    }
+};
+
+/// Passes where the count is above [`STENCIL_OUTSIDE`], and resets it everywhere.
+const CUT_STENCIL: wgpu::StencilState = {
+    const FACE: wgpu::StencilFaceState = wgpu::StencilFaceState {
+        compare: wgpu::CompareFunction::Less,
+        fail_op: wgpu::StencilOperation::Replace,
+        depth_fail_op: wgpu::StencilOperation::Replace,
+        pass_op: wgpu::StencilOperation::Replace,
+    };
+    wgpu::StencilState {
+        front: FACE,
+        back: FACE,
+        read_mask: 0xff,
+        write_mask: 0xff,
+    }
+};
 
 fn draw_mesh(pass: &mut wgpu::RenderPass<'_>, meshes: &SceneMeshes, draw: &Draw) {
     if let Some(vertices) = &meshes.parts[draw.part].vertices {
@@ -369,6 +493,28 @@ fn draw_lines(
     }
 }
 
+/// Creates a buffer filled with `contents`, whose size must be a multiple of four. Fails when the
+/// GPU is out of memory or lost.
+fn filled_buffer(
+    device: &wgpu::Device,
+    label: &str,
+    contents: &[u8],
+    usage: wgpu::BufferUsages,
+) -> Result<wgpu::Buffer> {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: contents.len() as u64,
+        usage,
+        mapped_at_creation: true,
+    });
+    buffer
+        .get_mapped_range_mut(..)
+        .with_context(|| format!("cannot allocate {label} on the GPU"))?
+        .copy_from_slice(contents);
+    buffer.unmap();
+    Ok(buffer)
+}
+
 struct CountedBuffer {
     buffer: wgpu::Buffer,
     count: u32,
@@ -388,11 +534,7 @@ impl CountedBuffer {
             bytes.len()
         );
         Ok(Some(Self {
-            buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents: bytes,
-                usage: wgpu::BufferUsages::VERTEX,
-            }),
+            buffer: filled_buffer(device, label, bytes, wgpu::BufferUsages::VERTEX)?,
             count: items.len() as u32,
         }))
     }
@@ -451,12 +593,8 @@ impl FrameBuffers {
         }
 
         let uniform_group = |label, layout, contents: &[u8], size: usize| {
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents,
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let buffer = filled_buffer(device, label, contents, wgpu::BufferUsages::UNIFORM)?;
+            anyhow::Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
                 layout,
                 entries: &[wgpu::BindGroupEntry {
@@ -467,7 +605,7 @@ impl FrameBuffers {
                         size: NonZeroU64::new(size as u64),
                     }),
                 }],
-            })
+            }))
         };
         Ok(Self {
             frame_group: uniform_group(
@@ -475,13 +613,13 @@ impl FrameBuffers {
                 &pipeline.frame_layout,
                 bytemuck::bytes_of(&data.frame),
                 size_of::<FrameUniform>(),
-            ),
+            )?,
             object_group: uniform_group(
                 "anvil objects",
                 &pipeline.object_layout,
                 &objects,
                 object_size,
-            ),
+            )?,
             object_stride: stride as u32,
             contours: CountedBuffer::new(device, "section contours", &data.contours)?,
             scene_lines: CountedBuffer::new(device, "origin axes", &data.scene_lines)?,
@@ -542,6 +680,28 @@ impl RenderTargets {
             }),
             depth: texture("anvil depth", DEPTH_FORMAT, samples, none)
                 .create_view(&Default::default()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multisampling_needs_support_for_both_formats() {
+        use wgpu::TextureFormatFeatureFlags as Flags;
+        assert_eq!(samples_for(|_| Flags::MULTISAMPLE_X4), MSAA_SAMPLES);
+        assert_eq!(samples_for(|_| Flags::MULTISAMPLE_X2), 1);
+        for missing in [COLOR_FORMAT, DEPTH_FORMAT] {
+            let flags = |format| {
+                if format == missing {
+                    Flags::empty()
+                } else {
+                    Flags::MULTISAMPLE_X4
+                }
+            };
+            assert_eq!(samples_for(flags), 1, "{missing:?}");
         }
     }
 }
