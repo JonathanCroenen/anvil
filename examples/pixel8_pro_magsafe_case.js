@@ -2,6 +2,16 @@
 // Real Pixel 8 Pro dimensions: 162.6 x 76.5 x 8.8 mm (213 g), camera visor +3.2 mm,
 // MagSafe ring (OD 55 mm, ID 45 mm) centered 80 mm from bottom edge.
 //
+// Mechanical hinge design:
+//   - Drop-in captive pin saddles open from the phone cavity (+Z) so two M1.6x12 stainless dowel
+//     pins slide through the kickstand ears in the open and drop straight down into the case
+//     bearings before snapping in the Pixel 8 Pro (0% overhang, zero external side holes).
+//   - Integrated angled hard-stop walls carved into the solid 4.2 mm case backplate directly above
+//     each hinge ear physically stop the flat backs of both kickstand arms at `viewing_angle_deg`
+//     (upward-facing +Z normal -> 0% overhang when printed flat).
+//   - Support-free 40° beveled inner stop ledge at the foot crossbar stops the kickstand flush at
+//     Z = 0 when folded closed (0%) without pushing into the phone cavity.
+//
 // Coordinates in local (flat print) frame:
 //   X: phone length (-L/2 .. +L/2), USB-C at -X, camera visor at +X
 //   Y: phone width  (0 .. outerW), bottom long edge (standing edge) at Y = 0
@@ -11,8 +21,8 @@ const wall          = param("wall_mm", 2.0, { min: 1.4, max: 3.2, step: 0.2, uni
 const backThick     = param("back_thickness_mm", 4.2, { min: 3.6, max: 5.2, step: 0.2, unit: "mm", description: "Back plate thickness (recesses 3.2 mm camera visor, MagSafe pocket & flush kickstand)" });
 const fitGap        = param("fit_clearance_mm", 0.35, { min: 0.20, max: 0.60, step: 0.05, unit: "mm", description: "Radial fit clearance around Pixel 8 Pro" });
 const hingeGap      = param("hinge_clearance_mm", 0.30, { min: 0.20, max: 0.50, step: 0.05, unit: "mm", description: "FDM clearance between kickstand ears and case hinge knuckles" });
-const viewAngle     = param("viewing_angle_deg", 48, { min: 42, max: 58, step: 1, unit: "deg", description: "Landscape screen viewing angle from desk" });
-const kickstandOpen = param("kickstand_open_pct", 100, { min: 0, max: 100, step: 5, unit: "%", description: "0% = folded completely flush into case back, 100% = deployed desk stand" });
+const viewAngle     = param("viewing_angle_deg", 48, { min: 42, max: 58, step: 1, unit: "deg", description: "Landscape screen viewing angle from desk (sets the physical hinge hard-stop angle)" });
+const kickstandOpen = param("kickstand_open_pct", 100, { min: 0, max: 100, step: 5, unit: "%", description: "0% = folded completely flush into case back, 100% = seated against deployed hard-stop" });
 const printPose     = param("print_pose", 0, { min: 0, max: 1, step: 1, description: "0 = standing desk pose (balance & FEA tests), 1 = flat print-bed orientation" });
 
 // Real Pixel 8 Pro body dimensions
@@ -56,9 +66,19 @@ const armW = 7.0;
 const crossbarH = 7.0;
 const legThick = 3.8;
 const pinDia = 1.6;
-const pinBoreR = pinDia / 2 + 0.10;
+const pinLen = 12.0; // M1.6x12 stainless dowel pins: 2.2 mm bearing engagement in each flanking knuckle
+const pinBoreR = pinDia / 2 + 0.10; // Ø1.8 mm smooth running fit
 const earR = legThick / 2;
 const hingeZ = earR;
+
+// Compute exact desk deployment spread angle upfront so the physical hard-stop wall matches `viewAngle`
+const tiltRad = (viewAngle * Math.PI) / 180;
+const hingeWorldY = hingeY * Math.cos(tiltRad) - hingeZ * Math.sin(tiltRad);
+const hingeWorldZ = hingeY * Math.sin(tiltRad) + hingeZ * Math.cos(tiltRad);
+const sinAlpha = Math.min(0.95, (hingeWorldZ - 0.20) / legLen);
+const alphaDeg = (Math.asin(sinAlpha) * 180) / Math.PI;
+const fullDeployRotDeg = 180.0 - alphaDeg;
+const fullSpreadDeg = fullDeployRotDeg - viewAngle;
 
 // Helper: XY-centered rounded rectangle profile
 const cRoundedRect = (w, h, r, segs) => roundedRect(w, h, r, segs).translate(-w / 2, -h / 2);
@@ -112,25 +132,79 @@ const bottomPortCut = cRoundedRect(wall + 3.0, 54.0, 2.0, 16)
   .extrude(phoneT + lipHeight + 2.0)
   .translate(-outerL / 2 + wall / 2, caseCenterY, backThick + 1.4);
 
-// Clean U-shaped through-channel for the flush kickstand (0-degree vertical walls -> zero overhang)
+// U-shaped through-channel for the flush kickstand, shaped at the top of each arm to form an
+// exact angled mechanical hard-stop wall at `fullSpreadDeg` (plane normal points upward in +Z,
+// so the stop wall prints cleanly with 0% overhang!).
 const slotGap = hingeGap;
-const leftTrackCut = box(armW + 2 * slotGap, legLen + earR + 0.6 + slotGap, backThick + 2.0, { centered: true })
-  .translate(leftArmX, (footY - slotGap + hingeY + earR + 0.6) / 2, backThick / 2);
-const rightTrackCut = box(armW + 2 * slotGap, legLen + earR + 0.6 + slotGap, backThick + 2.0, { centered: true })
-  .translate(rightArmX, (footY - slotGap + hingeY + earR + 0.6) / 2, backThick / 2);
-const crossTrackCut = box(rightArmX - leftArmX + armW + 2 * slotGap, crossbarH + 2 * slotGap, backThick + 2.0, { centered: true })
-  .translate(magCenterX, footY + crossbarH / 2, backThick / 2);
-const kickstandSlot = union(leftTrackCut, rightTrackCut, crossTrackCut);
+const stopClearance = 0.25;
+const stopPlaneDist = earR + stopClearance;
+const slotW = armW + 2 * slotGap;
 
-// M1.6 hinge pin bores drilled through the solid case knuckles flanking each arm
-const pinSpanLeft = 14.0;
-const pinSpanRight = 14.0;
-const leftPinBore = cylinder(pinBoreR, pinSpanLeft, 24)
-  .rotate(0, 90, 0)
-  .translate(leftArmX - pinSpanLeft / 2, hingeY, hingeZ);
-const rightPinBore = cylinder(pinBoreR, pinSpanRight, 24)
-  .rotate(0, 90, 0)
-  .translate(rightArmX - pinSpanRight / 2, hingeY, hingeZ);
+// Build one arm track cutout whose upper wall is the exact angled hard-stop plane at `fullSpreadDeg`.
+const makeArmTrackCut = (armX) => {
+  // Lower leg channel up to `hingeY` (strictly below the angled hard-stop plane)
+  const legTrack = box(slotW, legLen + slotGap, backThick + 2.0, { centered: true })
+    .translate(armX, (footY - slotGap + hingeY) / 2, backThick / 2);
+  // Circular ear clearance bore around the hinge axis
+  const earClear = cylinder(stopPlaneDist, slotW, 32)
+    .rotate(0, 90, 0)
+    .translate(armX - slotW / 2, hingeY, hingeZ);
+  // Swept stop-face pocket: its +Y wall lies strictly on `u*sin(S) - v*cos(S) = stopPlaneDist`,
+  // stopping the flat outer back of the kickstand arm squarely at `fullSpreadDeg` while staying
+  // upward-facing (+Z) for zero-overhang flat printing.
+  const stopPocketBox = box(slotW, 12.0, 12.0, { centered: true })
+    .translate(0, stopPlaneDist - 6.0, 0)
+    .rotate(fullSpreadDeg - 90.0, 0, 0)
+    .translate(armX, hingeY, hingeZ);
+  const upperBand = box(slotW, 12.0, backThick + 2.0, { centered: true })
+    .translate(armX, hingeY + 1.0, backThick / 2);
+  return union(legTrack, earClear, stopPocketBox.intersect(upperBand));
+};
+
+// Crossbar through-slot with a 40° beveled inner closed-stop ledge along the bottom edge (Y = footY)
+// so the kickstand stops flush at Z = 0 when folded closed and cannot push into the phone cavity.
+const crossSlotW = rightArmX - leftArmX + armW + 2 * slotGap;
+const crossTrackLower = box(crossSlotW, crossbarH + 2 * slotGap, backThick + 2.0, { centered: true })
+  .translate(magCenterX, footY + crossbarH / 2, backThick / 2);
+// 40-degree support-free closed-stop wedge added back on the +Z inner edge at Y = footY
+const stopLedgeH = 1.0;
+const stopLedgeDepth = 0.84; // tan(40°) * 1.0 mm -> 40° from vertical, zero overhang
+const closedStopLedge = hull(
+  box(crossSlotW + 1.0, 0.05, 0.05, { centered: true })
+    .translate(magCenterX, footY - slotGap, backThick - stopLedgeH),
+  box(crossSlotW + 1.0, stopLedgeDepth, 0.05, { centered: true })
+    .translate(magCenterX, footY - slotGap + stopLedgeDepth / 2, backThick),
+);
+
+const kickstandSlot = union(
+  makeArmTrackCut(leftArmX),
+  makeArmTrackCut(rightArmX),
+  crossTrackLower.sub(closedStopLedge),
+);
+
+// Top-loading (+Z phone-cavity side) drop-in pin saddles flanking each kickstand arm:
+// Each M1.6x12 dowel pin threads through the kickstand ear in the open and drops straight down
+// from the inside (+Z) into these semi-circular bearings, then is captured by the phone back!
+const pinSlotSpan = pinLen + 0.4; // 12.4 mm span -> 0.2 mm axial clearance each end
+const makeDropInPinSaddle = (armX) => {
+  const seat = cylinder(pinBoreR, pinSlotSpan, 24)
+    .rotate(0, 90, 0)
+    .translate(armX - pinSlotSpan / 2, hingeY, hingeZ);
+  // Open vertical drop-in channel extending straight up into the phone cavity (+Z)
+  const dropChannel = box(pinSlotSpan, 2 * pinBoreR, backThick - hingeZ + 1.0, { centered: true })
+    .translate(armX, hingeY, hingeZ + (backThick - hingeZ + 1.0) / 2);
+  // Gentle 45° lead-in funnel at the cavity floor so pins drop in effortlessly
+  const funnel = hull(
+    box(pinSlotSpan, 2 * pinBoreR, 0.05, { centered: true })
+      .translate(armX, hingeY, backThick - 0.5),
+    box(pinSlotSpan, 2 * pinBoreR + 1.0, 0.05, { centered: true })
+      .translate(armX, hingeY, backThick + 0.1),
+  );
+  return union(seat, dropChannel, funnel);
+};
+
+const leftPinSaddle = makeDropInPinSaddle(leftArmX);
+const rightPinSaddle = makeDropInPinSaddle(rightArmX);
 
 const caseBody = outerShell
   .sub(phoneCavity)
@@ -142,8 +216,8 @@ const caseBody = outerShell
   .sub(volCut)
   .sub(bottomPortCut)
   .sub(kickstandSlot)
-  .sub(leftPinBore)
-  .sub(rightPinBore);
+  .sub(leftPinSaddle)
+  .sub(rightPinSaddle);
 
 // --- 2. Build Flush U-Frame Kickstand (flat on Z = 0, hinge axis at y = hingeY, z = hingeZ) ---
 const armBodyH = legLen;
@@ -161,11 +235,27 @@ const rightEar = cylinder(earR, armW, 28)
   .rotate(0, 90, 0)
   .translate(rightArmX - armW / 2, hingeY, hingeZ);
 
-const kickstandLocal = union(leftArm, rightArm, crossbar, leftEar, rightEar)
-  .sub(leftPinBore)
-  .sub(rightPinBore);
+// Matching 40° relief bevel along the crossbar's inner foot edge to seat against the closed-stop ledge
+const crossbarRelief = hull(
+  box(crossSlotW + 2.0, 0.05, 0.05, { centered: true })
+    .translate(magCenterX, footY - 0.1, legThick - 0.8),
+  box(crossSlotW + 2.0, 1.0, 0.05, { centered: true })
+    .translate(magCenterX, footY + 0.4, legThick + 0.2),
+);
 
-// --- 3. Build Reference Payloads (Pixel 8 Pro 213 g + MagSafe N52 Magnet Ring 8 g) ---
+const leftEarPinBore = cylinder(pinBoreR, armW + 2.0, 24)
+  .rotate(0, 90, 0)
+  .translate(leftArmX - (armW + 2.0) / 2, hingeY, hingeZ);
+const rightEarPinBore = cylinder(pinBoreR, armW + 2.0, 24)
+  .rotate(0, 90, 0)
+  .translate(rightArmX - (armW + 2.0) / 2, hingeY, hingeZ);
+
+const kickstandLocal = union(leftArm, rightArm, crossbar, leftEar, rightEar)
+  .sub(crossbarRelief)
+  .sub(leftEarPinBore)
+  .sub(rightEarPinBore);
+
+// --- 3. Hardware & Reference Payloads (Pixel 8 Pro 213 g, MagSafe Ring 8 g, 2x M1.6x12 Steel Pins) ---
 const phoneBody = cRoundedRect(phoneL, phoneW, phoneR, 40)
   .extrude(phoneT)
   .translate(0, caseCenterY, phoneZ0);
@@ -179,22 +269,16 @@ const magRingLocal = circle(27.5, 64)
   .extrude(0.8)
   .translate(magCenterX, magCenterY, backThick - magPocketDepth + 0.22);
 
-// --- 4. Compute Standing Desk Pose & Foldable Hinge Kinematics ---
-const tiltRad = (viewAngle * Math.PI) / 180;
-const hingeWorldY = hingeY * Math.cos(tiltRad) - hingeZ * Math.sin(tiltRad);
-const hingeWorldZ = hingeY * Math.sin(tiltRad) + hingeZ * Math.cos(tiltRad);
+const pinLocal = (armX) =>
+  cylinder(pinDia / 2, pinLen, 20)
+    .rotate(0, 90, 0)
+    .translate(armX - pinLen / 2, hingeY, hingeZ);
+const hingePinsLocal = union(pinLocal(leftArmX), pinLocal(rightArmX));
 
-// Exact deployed kickstand angle so bottom crossbar rests cleanly at Z = 0
-const sinAlpha = Math.min(0.95, (hingeWorldZ - 0.20) / legLen);
-const alphaDeg = (Math.asin(sinAlpha) * 180) / Math.PI;
-const fullDeployRotDeg = 180.0 - alphaDeg;
-const fullSpreadDeg = fullDeployRotDeg - viewAngle;
-
-// Current kickstand angle from kickstand_open_pct (0% = flush stowed at viewAngle, 100% = deployed)
+// --- 4. Standing Desk Pose & Foldable Hinge Kinematics ---
 const openFrac = kickstandOpen / 100.0;
 const currentKickRotDeg = viewAngle + fullSpreadDeg * openFrac;
-// Revolute joint limits relative to the current initial pose:
-// allows full closing down to flush (0%) and full opening up to the deployed mechanical stop (100%).
+// Revolute joint limits match the physical hard-stop walls (0% flush to 100% deployed stop).
 const closeLimitRad = -((fullSpreadDeg * openFrac) * Math.PI) / 180;
 const openLimitRad = ((fullSpreadDeg * (1.0 - openFrac)) * Math.PI) / 180 + 0.02;
 
@@ -236,6 +320,13 @@ if (printPose >= 0.5) {
       ...kickPose,
       explode_dir: [0, 1, -0.2],
     })
+    .payload("hinge_pins", hingePinsLocal, {
+      material: "steel",
+      mass_g: 0.4,
+      color: "#cbd5e1",
+      ...casePose,
+      explode_dir: [0, 0, 0.8],
+    })
     .payload("magsafe_ring", magRingLocal, {
       material: "steel",
       mass_g: 8,
@@ -266,9 +357,16 @@ if (printPose >= 0.5) {
       anchor: [magCenterX, magCenterY * Math.cos(tiltRad), magCenterY * Math.sin(tiltRad)],
       axis: [0, 0, 1],
     })
-    // Full-range foldable hinge: folds completely flush into the back channel (0%) and opens to
-    // the deployed desk stop (100%). Subtle friction torque (0.06 N*m) holds it open under taps
-    // when Motors are On / during balance sweeps, while letting you fold it freely by hand with Motors Off!
+    .joint({
+      name: "pins_captured",
+      kind: "fixed",
+      parent: "case_body",
+      child: "hinge_pins",
+      anchor: [magCenterX, hingeWorldY, hingeWorldZ],
+      axis: [1, 0, 0],
+    })
+    // Full-range foldable hinge: folds completely flush against the bottom closed-stop bevel (0%)
+    // and opens until both kickstand arms seat squarely against the angled case hard-stops (100%).
     .joint({
       name: "kickstand_hinge",
       kind: "revolute",
@@ -315,6 +413,74 @@ if (printPose >= 0.5) {
       support: "auto",
       description: "6.0 N screen tap transmitted through the case body into the desk edge",
       ghost_parts: ["kickstand"],
+    })
+    .step("Lay printed case shell face-up (cavity open)", {
+      parts: ["case_body"],
+      instruction: "Place the PETG `case_body` flat on its back with the interior phone cavity facing up so the two open-top hinge pin saddles are exposed.",
+      view: { yaw_deg: -35, pitch_deg: 52 },
+      part_motion: {
+        case_body: {
+          from_offset_mm: [0, 0, 26],
+          to_offset_mm: [0, 0, 0],
+          from_rot_deg: [-viewAngle, 0, 0],
+          to_rot_deg: [-viewAngle, 0, 0],
+        },
+      },
+    })
+    .step("Thread M1.6x12 pins through kickstand & drop into saddles", {
+      parts: ["kickstand", "hinge_pins"],
+      hardware: ["2x M1.6x12 Stainless Dowel Pin"],
+      instruction: "Slide one M1.6x12 steel pin through each kickstand ear in the open (2.2 mm protruding on each side), then lower the kickstand + pins straight down from inside the phone cavity into the funnelled pin saddles.",
+      view: { yaw_deg: -40, pitch_deg: 44 },
+      part_motion: {
+        case_body: {
+          from_rot_deg: [-viewAngle, 0, 0],
+          to_rot_deg: [-viewAngle, 0, 0],
+          opacity: 0.45,
+        },
+        kickstand: {
+          from_offset_mm: [0, 0, 36],
+          to_offset_mm: [0, 0, 0],
+          from_rot_deg: [-fullSpreadDeg - viewAngle, 0, 0],
+          to_rot_deg: [-fullSpreadDeg - viewAngle, 0, 0],
+          pivot_mm: [magCenterX, hingeWorldY, hingeWorldZ],
+        },
+        hinge_pins: {
+          from_offset_mm: [0, 0, 36],
+          to_offset_mm: [0, 0, 0],
+          from_rot_deg: [-viewAngle, 0, 0],
+          to_rot_deg: [-viewAngle, 0, 0],
+        },
+      },
+    })
+    .step("Seat MagSafe ring, snap in phone & deploy to hard-stop", {
+      parts: ["case_body", "kickstand", "magsafe_ring"],
+      hardware: ["1x MagSafe N52 Magnet Ring"],
+      instruction: "Press the 55 mm MagSafe N52 ring into its recessed pocket, snap in the Pixel 8 Pro (which locks both hinge pins into their saddles), and swing the kickstand out until both arms seat firmly against the angled case hard-stops.",
+      view: "iso",
+      part_motion: {
+        case_body: {
+          from_rot_deg: [-20, 0, 0],
+          to_rot_deg: [0, 0, 0],
+          opacity: 1.0,
+        },
+        kickstand: {
+          from_rot_deg: [-fullSpreadDeg, 0, 0],
+          to_rot_deg: [0, 0, 0],
+          pivot_mm: [magCenterX, hingeWorldY, hingeWorldZ],
+          opacity: 1.0,
+        },
+        hinge_pins: {
+          from_rot_deg: [-20, 0, 0],
+          to_rot_deg: [0, 0, 0],
+          opacity: 1.0,
+        },
+        magsafe_ring: {
+          from_offset_mm: [0, -18, 28],
+          to_offset_mm: [0, 0, 0],
+          opacity: 1.0,
+        },
+      },
     });
 }
 
@@ -323,59 +489,7 @@ asm
     spec: "OD 55 mm x ID 45 mm x 0.8 mm adhesive array",
     notes: "Drops into interior back pocket centered 80 mm from phone bottom edge",
   })
-  .bom("M1.6x10 Stainless Dowel Pin", 2, {
-    spec: "DIN 7 / ISO 2338, Ø1.6 x 10 mm",
-    notes: "Press-fit through left and right case hinge knuckles & kickstand ears",
-  })
-  .step("Inspect printed case shell face-down", {
-    parts: ["case_body"],
-    instruction: "Lay the PETG `case_body` flat on its screen rim with the back U-channel and hinge knuckles facing up.",
-    view: { yaw_deg: 135, pitch_deg: 36 },
-    part_motion: {
-      case_body: {
-        from_offset_mm: [0, 0, 28],
-        to_offset_mm: [0, 0, 0],
-        from_rot_deg: [-viewAngle, 0, 0],
-        to_rot_deg: [-viewAngle, 0, 0],
-      },
-    },
-  })
-  .step("Angle kickstand into the U-channel & pin hinge", {
-    parts: ["kickstand"],
-    hardware: ["2x M1.6x10 Stainless Dowel Pin"],
-    instruction: "Angle `kickstand` ~40° to clear the U-channel edges, lower the ears between the knuckles, align the bores, and press one M1.6x10 stainless pin into each side.",
-    view: { yaw_deg: 140, pitch_deg: 22 },
-    part_motion: {
-      case_body: {
-        from_rot_deg: [0, 0, 0],
-        to_rot_deg: [0, 0, 0],
-        opacity: 0.42,
-      },
-      kickstand: {
-        from_offset_mm: [0, 44, 18],
-        to_offset_mm: [0, 0, 0],
-        from_rot_deg: [-42, 0, 0],
-        to_rot_deg: [0, 0, 0],
-        pivot_mm: [magCenterX, hingeWorldY, hingeWorldZ],
-      },
-    },
-  })
-  .step("Seat MagSafe ring & deploy desk stand", {
-    parts: ["case_body", "kickstand"],
-    hardware: ["1x MagSafe N52 Magnet Ring"],
-    instruction: "Flip the case upright, press the 55 mm MagSafe N52 ring into the recessed interior pocket (80 mm from bottom), and snap in the Pixel 8 Pro.",
-    view: "iso",
-    part_motion: {
-      case_body: {
-        from_rot_deg: [-20, 0, 0],
-        to_rot_deg: [0, 0, 0],
-        opacity: 1.0,
-      },
-      kickstand: {
-        from_rot_deg: [-55, 0, 0],
-        to_rot_deg: [0, 0, 0],
-        pivot_mm: [magCenterX, hingeWorldY, hingeWorldZ],
-        opacity: 1.0,
-      },
-    },
+  .bom("M1.6x12 Stainless Dowel Pin", 2, {
+    spec: "DIN 7 / ISO 2338, Ø1.6 x 12 mm",
+    notes: "Slide through kickstand ears first, then drop straight down into the open +Z case saddles from inside the phone cavity",
   });
