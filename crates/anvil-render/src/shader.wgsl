@@ -70,7 +70,7 @@ struct SolidVarying {
     @location(0) @interpolate(perspective, centroid) world: vec3<f32>,
     @location(1) @interpolate(perspective, centroid) normal: vec3<f32>,
     @location(2) @interpolate(flat) overhang_deg: f32,
-    @location(3) @interpolate(flat) stress: f32,
+    @location(3) @interpolate(perspective, centroid) stress: f32,
 };
 
 @vertex
