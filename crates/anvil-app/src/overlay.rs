@@ -1,0 +1,291 @@
+//! 2D viewport overlays projected from 3D world coordinates (pins, measurements, HUD).
+
+use anvil_core::{Annotation, Assembly};
+use anvil_render::{OrbitCamera, PickHit};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke, Vec2};
+use glam::{Mat4, Vec3};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewportTool {
+    #[default]
+    Inspect,
+    Measure,
+    Annotate,
+    Poke,
+}
+
+impl ViewportTool {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Inspect => "Inspect",
+            Self::Measure => "Measure",
+            Self::Annotate => "Annotate",
+            Self::Poke => "Poke",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Inspect => "Click a surface to inspect coordinates, normal & part",
+            Self::Measure => "Click two 3D points to measure distance & deltas",
+            Self::Annotate => "Click a surface to place a pin for MCP agents",
+            Self::Poke => "Click a movable part to apply a live physics poke",
+        }
+    }
+}
+
+pub struct OverlayData<'a> {
+    pub camera: &'a OrbitCamera,
+    pub rect: Rect,
+    pub tool: ViewportTool,
+    pub active_view_label: &'a str,
+    pub assembly: &'a Assembly,
+    pub inspect_hit: Option<&'a PickHit>,
+    pub measure_a: Option<&'a PickHit>,
+    pub measure_b: Option<&'a PickHit>,
+    pub annotations: &'a [Annotation],
+    pub pending_annotation: Option<&'a PickHit>,
+    pub hover_part: Option<&'a str>,
+    pub eval_error: Option<&'a str>,
+    pub status_message: Option<(&'a str, bool)>,
+}
+
+/// Projects a 3D world-space point (mm) into `egui` viewport coordinates.
+///
+/// Returns `None` when the point lies behind the camera or outside the `0..1` clip depth range.
+pub fn project_world_to_screen(world: Vec3, view_proj: Mat4, rect: Rect) -> Option<Pos2> {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return None;
+    }
+    let clip = view_proj * world.extend(1.0);
+    if !clip.w.is_finite() || clip.w <= 1e-5 {
+        return None;
+    }
+    let ndc = clip.truncate() / clip.w;
+    if !(0.0..=1.0).contains(&ndc.z) || !ndc.x.is_finite() || !ndc.y.is_finite() {
+        return None;
+    }
+    let x = rect.center().x + ndc.x * 0.5 * rect.width();
+    let y = rect.center().y - ndc.y * 0.5 * rect.height();
+    Some(Pos2::new(x, y))
+}
+
+/// Paints 3D-anchored annotations, measurement overlays, inspect markers, and the bottom-left HUD.
+pub fn draw_viewport_overlay(ui: &egui::Ui, data: &OverlayData<'_>) {
+    let painter = ui.painter_at(data.rect);
+    let vp = data.camera.view_proj(data.rect.aspect_ratio());
+
+    // 1. Inspect marker + surface normal tick
+    if let Some(hit) = data.inspect_hit {
+        let p = Vec3::from(hit.point_mm);
+        let n = Vec3::from(hit.normal).normalize_or_zero();
+        if let Some(screen_p) = project_world_to_screen(p, vp, data.rect) {
+            let cyan = Color32::from_rgb(56, 189, 248);
+            painter.circle_stroke(screen_p, 6.0, Stroke::new(2.0, cyan));
+            painter.circle_filled(screen_p, 2.5, Color32::WHITE);
+            let tick_len = (data.camera.distance * 0.04).clamp(2.0, 20.0);
+            if let Some(screen_tip) = project_world_to_screen(p + n * tick_len, vp, data.rect) {
+                painter.line_segment([screen_p, screen_tip], Stroke::new(2.0, cyan));
+            }
+        }
+    }
+
+    // 2. Measure A -- B line + distance pill
+    let amber = Color32::from_rgb(251, 191, 36);
+    let screen_a = data
+        .measure_a
+        .and_then(|hit| project_world_to_screen(Vec3::from(hit.point_mm), vp, data.rect));
+    let screen_b = data
+        .measure_b
+        .and_then(|hit| project_world_to_screen(Vec3::from(hit.point_mm), vp, data.rect));
+
+    if let (Some(sa), Some(sb), Some(ha), Some(hb)) =
+        (screen_a, screen_b, data.measure_a, data.measure_b)
+    {
+        painter.line_segment([sa, sb], Stroke::new(2.5, amber));
+        let dist = Vec3::from(ha.point_mm).distance(Vec3::from(hb.point_mm));
+        let mid = Pos2::new(0.5 * (sa.x + sb.x), 0.5 * (sa.y + sb.y)) + Vec2::new(0.0, -14.0);
+        draw_pill_label(
+            &painter,
+            mid,
+            &format!("{dist:.2} mm"),
+            Color32::from_rgba_unmultiplied(15, 23, 42, 225),
+            amber,
+            Color32::WHITE,
+        );
+    }
+    if let Some(sa) = screen_a {
+        draw_pin_badge(&painter, sa, "A", amber, Color32::from_rgb(15, 23, 42));
+    }
+    if let Some(sb) = screen_b {
+        draw_pin_badge(&painter, sb, "B", amber, Color32::from_rgb(15, 23, 42));
+    }
+
+    // 3. Pending annotation candidate pin
+    if let Some(hit) = data.pending_annotation
+        && let Some(pos) = project_world_to_screen(Vec3::from(hit.point_mm), vp, data.rect)
+    {
+        let emerald = Color32::from_rgb(52, 211, 153);
+        painter.circle_stroke(pos, 10.0, Stroke::new(2.0, emerald));
+        draw_pin_badge(&painter, pos, "+", emerald, Color32::from_rgb(15, 23, 42));
+    }
+
+    // 4. Saved annotation pins
+    let pointer = ui.ctx().pointer_hover_pos();
+    for (idx, ann) in data.annotations.iter().enumerate() {
+        let Some(pos) = project_world_to_screen(Vec3::from(ann.point_mm), vp, data.rect) else {
+            continue;
+        };
+        let label = format!("{}", idx + 1);
+        let fill = Color32::from_rgb(59, 130, 246);
+        draw_pin_badge(&painter, pos, &label, fill, Color32::WHITE);
+
+        let hovered = pointer.is_some_and(|p| p.distance(pos) <= 14.0);
+        if hovered || data.annotations.len() <= 5 {
+            let preview = if ann.text.len() > 28 && !hovered {
+                format!("{}...", &ann.text[..25])
+            } else {
+                ann.text.clone()
+            };
+            draw_pill_label(
+                &painter,
+                pos + Vec2::new(14.0, -14.0),
+                &preview,
+                Color32::from_rgba_unmultiplied(15, 23, 42, 220),
+                fill,
+                Color32::from_rgb(226, 232, 240),
+            );
+        }
+    }
+
+    // 5. Bottom-left subtle HUD
+    draw_hud(&painter, data);
+}
+
+fn draw_pin_badge(painter: &egui::Painter, pos: Pos2, text: &str, fill: Color32, fg: Color32) {
+    let radius = 9.5;
+    painter.circle_filled(
+        pos + Vec2::new(1.0, 1.5),
+        radius,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+    );
+    painter.circle_filled(pos, radius, fill);
+    painter.circle_stroke(pos, radius, Stroke::new(1.5, Color32::WHITE));
+    painter.text(
+        pos,
+        Align2::CENTER_CENTER,
+        text,
+        FontId::proportional(11.0),
+        fg,
+    );
+}
+
+fn draw_pill_label(
+    painter: &egui::Painter,
+    anchor: Pos2,
+    text: &str,
+    bg: Color32,
+    border: Color32,
+    fg: Color32,
+) {
+    let galley = painter.layout_no_wrap(text.to_owned(), FontId::proportional(11.5), fg);
+    let pad = Vec2::new(6.0, 3.0);
+    let rect = Rect::from_center_size(anchor, galley.size() + pad * 2.0);
+    painter.rect_filled(rect, 4.0, bg);
+    painter.rect_stroke(rect, 4.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    painter.galley(rect.min + pad, galley, fg);
+}
+
+fn draw_hud(painter: &egui::Painter, data: &OverlayData<'_>) {
+    let margin = 10.0;
+    let mut lines: Vec<(String, Color32)> = Vec::new();
+
+    if let Some(err) = data.eval_error {
+        let short = err.lines().next().unwrap_or(err);
+        lines.push((
+            format!("Script error: {short}"),
+            Color32::from_rgb(248, 113, 113),
+        ));
+    }
+    if let Some((msg, is_err)) = data.status_message {
+        let color = if is_err {
+            Color32::from_rgb(248, 113, 113)
+        } else {
+            Color32::from_rgb(134, 239, 172)
+        };
+        lines.push((msg.to_owned(), color));
+    }
+
+    let hover = data
+        .hover_part
+        .map_or_else(String::new, |p| format!("  |  Hover: {p}"));
+    let main_line = format!(
+        "Tool: {}  |  View: {}  |  Parts: {}{hover}",
+        data.tool.label(),
+        data.active_view_label,
+        data.assembly.parts.len(),
+    );
+    lines.push((main_line, Color32::from_rgb(226, 232, 240)));
+    lines.push((
+        data.tool.hint().to_owned(),
+        Color32::from_rgb(148, 163, 184),
+    ));
+
+    let font = FontId::proportional(11.5);
+    let galleys: Vec<_> = lines
+        .into_iter()
+        .map(|(text, color)| (painter.layout_no_wrap(text, font.clone(), color), color))
+        .collect();
+    let max_w = galleys
+        .iter()
+        .map(|(g, _)| g.size().x)
+        .fold(0.0_f32, f32::max);
+    let line_gap = 2.0;
+    let total_h: f32 = galleys.iter().map(|(g, _)| g.size().y).sum::<f32>()
+        + line_gap * galleys.len().saturating_sub(1) as f32;
+
+    let pad = Vec2::new(10.0, 7.0);
+    let box_size = Vec2::new(max_w + pad.x * 2.0, total_h + pad.y * 2.0);
+    let box_min = Pos2::new(
+        data.rect.left() + margin,
+        data.rect.bottom() - margin - box_size.y,
+    );
+    let box_rect = Rect::from_min_size(box_min, box_size);
+    painter.rect_filled(
+        box_rect,
+        6.0,
+        Color32::from_rgba_unmultiplied(15, 23, 42, 205),
+    );
+    painter.rect_stroke(
+        box_rect,
+        6.0,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(71, 85, 105, 160)),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut y = box_rect.min.y + pad.y;
+    for (galley, color) in galleys {
+        let h = galley.size().y;
+        painter.galley(Pos2::new(box_rect.min.x + pad.x, y), galley, color);
+        y += h + line_gap;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projects_camera_target_to_viewport_center() {
+        let camera = OrbitCamera::default();
+        let rect = Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::new(800.0, 600.0));
+        let vp = camera.view_proj(rect.aspect_ratio());
+        let projected = project_world_to_screen(camera.target, vp, rect).unwrap();
+        assert!((projected.x - rect.center().x).abs() < 1e-3);
+        assert!((projected.y - rect.center().y).abs() < 1e-3);
+
+        // A point behind the camera does not project.
+        let behind = camera.eye_position() + camera.basis().2 * 50.0;
+        assert!(project_world_to_screen(behind, vp, rect).is_none());
+    }
+}

@@ -1,0 +1,928 @@
+//! CLI argument definitions (`clap`) and headless subcommand runners.
+
+use anvil_core::{
+    Assembly, ContactMode, DEFAULT_BRIDGE_PORT, ExportFormat, ParamOverrides, PrintabilityReport,
+    SimResult,
+};
+use anvil_render::{OffscreenRenderer, RenderOptions, SectionPlane, ViewPreset};
+use anyhow::{Context, Result, bail};
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "anvil",
+    version,
+    about = "Anvil parametric CAD, rigid-body physics, and FDM printability studio"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Commands>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Commands {
+    /// Launch the interactive native desktop CAD GUI and localhost MCP bridge.
+    Open(OpenArgs),
+    /// Run the Anvil MCP server over stdio (logs strictly to stderr).
+    Mcp(McpArgs),
+    /// Render a CAD script headlessly to a PNG image or 2x2 contact sheet.
+    Render(RenderArgs),
+    /// Run a rigid-body physics simulation test on a CAD script.
+    Sim(SimArgs),
+    /// Analyze FDM 3D-printability (overhangs, bed fit, thin walls, clearances).
+    Check(CheckArgs),
+    /// Export an assembly to binary STL or 3MF.
+    Export(ExportArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct OpenArgs {
+    /// Optional `.js` parametric script to open on startup.
+    pub file: Option<PathBuf>,
+    /// Localhost port for the MCP HTTP bridge.
+    #[arg(long, default_value_t = DEFAULT_BRIDGE_PORT)]
+    pub port: u16,
+    /// Disable the localhost MCP HTTP bridge.
+    #[arg(long)]
+    pub no_bridge: bool,
+}
+
+impl Default for OpenArgs {
+    fn default() -> Self {
+        Self {
+            file: None,
+            port: DEFAULT_BRIDGE_PORT,
+            no_bridge: false,
+        }
+    }
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct McpArgs {
+    /// Port of a running `anvil` GUI HTTP bridge.
+    #[arg(long, default_value_t = DEFAULT_BRIDGE_PORT)]
+    pub port: u16,
+    /// Run MCP in headless mode without connecting to a GUI bridge.
+    #[arg(long)]
+    pub no_bridge: bool,
+    /// Optional `.js` script to load when starting the MCP server.
+    #[arg(long)]
+    pub script: Option<PathBuf>,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliView {
+    Iso,
+    Front,
+    Back,
+    Left,
+    #[value(alias = "side")]
+    Right,
+    Top,
+    Bottom,
+    Sheet,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliSectionAxis {
+    X,
+    Y,
+    Z,
+}
+
+impl CliSectionAxis {
+    pub fn unit_vec(self) -> [f32; 3] {
+        match self {
+            Self::X => [1.0, 0.0, 0.0],
+            Self::Y => [0.0, 1.0, 0.0],
+            Self::Z => [0.0, 0.0, 1.0],
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliContactMode {
+    Hybrid,
+    Kinematic,
+    Full,
+}
+
+impl From<CliContactMode> for ContactMode {
+    fn from(mode: CliContactMode) -> Self {
+        match mode {
+            CliContactMode::Hybrid => ContactMode::Hybrid,
+            CliContactMode::Kinematic => ContactMode::KinematicCoupled,
+            CliContactMode::Full => ContactMode::FullContact,
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliExportFormat {
+    Stl,
+    #[value(name = "3mf")]
+    ThreeMf,
+}
+
+impl From<CliExportFormat> for ExportFormat {
+    fn from(fmt: CliExportFormat) -> Self {
+        match fmt {
+            CliExportFormat::Stl => ExportFormat::Stl,
+            CliExportFormat::ThreeMf => ExportFormat::ThreeMf,
+        }
+    }
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct RenderArgs {
+    /// Path to the `.js` CAD script.
+    pub file: PathBuf,
+    /// Output PNG path.
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Camera preset or `sheet` for a 2x2 contact sheet.
+    #[arg(long, value_enum, default_value_t = CliView::Iso)]
+    pub view: CliView,
+    /// Image width in pixels.
+    #[arg(long, default_value_t = 1024)]
+    pub width: u32,
+    /// Image height in pixels.
+    #[arg(long, default_value_t = 768)]
+    pub height: u32,
+    /// Explode factor (`0.0` = assembled).
+    #[arg(long, default_value_t = 0.0)]
+    pub explode: f32,
+    /// Enable overhang heatmap shading.
+    #[arg(long)]
+    pub heatmap: bool,
+    /// Maximum unsupported overhang angle from vertical (degrees).
+    #[arg(long, default_value_t = 45.0)]
+    pub overhang_angle: f32,
+    /// Section cutting plane axis.
+    #[arg(long, value_enum)]
+    pub section_axis: Option<CliSectionAxis>,
+    /// Section cutting plane offset along the chosen axis (mm).
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    pub section_offset: f32,
+    /// Hide the build-plate grid and origin axes.
+    #[arg(long)]
+    pub no_grid: bool,
+    /// Hide non-printable payload parts.
+    #[arg(long)]
+    pub no_payloads: bool,
+    /// Override a script parameter (`key=value`). Repeatable.
+    #[arg(long = "param", value_parser = parse_param_override, action = ArgAction::Append)]
+    pub params: Vec<(String, f64)>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct SimArgs {
+    /// Path to the `.js` CAD script.
+    pub file: PathBuf,
+    /// Name of the simulation test defined in the script (defaults to first test).
+    #[arg(long)]
+    pub test: Option<String>,
+    /// Override the test's contact mode.
+    #[arg(long, value_enum)]
+    pub mode: Option<CliContactMode>,
+    /// Print the full [`SimResult`] as JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Override a script parameter (`key=value`). Repeatable.
+    #[arg(long = "param", value_parser = parse_param_override, action = ArgAction::Append)]
+    pub params: Vec<(String, f64)>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct CheckArgs {
+    /// Path to the `.js` CAD script.
+    pub file: PathBuf,
+    /// Extruder nozzle diameter in mm.
+    #[arg(long, default_value_t = 0.4)]
+    pub nozzle: f32,
+    /// Maximum unsupported overhang angle from vertical (degrees).
+    #[arg(long, default_value_t = 45.0)]
+    pub overhang: f32,
+    /// Print bed dimensions `X,Y,Z` in mm.
+    #[arg(long, value_parser = parse_bed_size, default_value = "220,220,220")]
+    pub bed: [f32; 3],
+    /// Minimum desired clearance between separate parts (mm).
+    #[arg(long, default_value_t = 0.2)]
+    pub clearance: f32,
+    /// Print the full [`PrintabilityReport`] as JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Override a script parameter (`key=value`). Repeatable.
+    #[arg(long = "param", value_parser = parse_param_override, action = ArgAction::Append)]
+    pub params: Vec<(String, f64)>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ExportArgs {
+    /// Path to the `.js` CAD script.
+    pub file: PathBuf,
+    /// Output STL or 3MF file path.
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Output format (inferred from `--out` extension when omitted).
+    #[arg(long, value_enum)]
+    pub format: Option<CliExportFormat>,
+    /// Include non-printable payload parts in the exported file.
+    #[arg(long)]
+    pub include_payloads: bool,
+    /// Override a script parameter (`key=value`). Repeatable.
+    #[arg(long = "param", value_parser = parse_param_override, action = ArgAction::Append)]
+    pub params: Vec<(String, f64)>,
+}
+
+pub fn parse_param_override(raw: &str) -> Result<(String, f64), String> {
+    let (key, val) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("expected `key=value`, got `{raw}`"))?;
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(format!("parameter name cannot be empty in `{raw}`"));
+    }
+    let value: f64 = val
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid numeric value `{val}` for parameter `{key}`"))?;
+    if !value.is_finite() {
+        return Err(format!("parameter `{key}` must be finite, got `{val}`"));
+    }
+    Ok((key.to_owned(), value))
+}
+
+pub fn parse_bed_size(raw: &str) -> Result<[f32; 3], String> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "expected bed dimensions `X,Y,Z` (e.g. `220,220,220`), got `{raw}`"
+        ));
+    }
+    let mut dims = [0.0_f32; 3];
+    for (i, part) in parts.iter().enumerate() {
+        let v: f32 = part
+            .parse()
+            .map_err(|_| format!("invalid bed dimension `{part}` in `{raw}`"))?;
+        if !(v.is_finite() && v > 0.0) {
+            return Err(format!("bed dimensions must be positive, got `{part}`"));
+        }
+        dims[i] = v;
+    }
+    Ok(dims)
+}
+
+pub fn build_param_overrides(pairs: &[(String, f64)]) -> ParamOverrides {
+    pairs.iter().cloned().collect()
+}
+
+pub fn load_and_evaluate(file: &Path, params: &[(String, f64)]) -> Result<Assembly> {
+    let script = std::fs::read_to_string(file)
+        .with_context(|| format!("failed reading script {}", file.display()))?;
+    let overrides = build_param_overrides(params);
+    anvil_cad::evaluate_script(&script, &overrides)
+        .with_context(|| format!("failed evaluating script {}", file.display()))
+}
+
+pub fn resolve_export_format(
+    out: &Path,
+    explicit: Option<CliExportFormat>,
+) -> Result<ExportFormat> {
+    if let Some(fmt) = explicit {
+        return Ok(fmt.into());
+    }
+    let ext = out
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("stl") => Ok(ExportFormat::Stl),
+        Some("3mf") => Ok(ExportFormat::ThreeMf),
+        Some(other) => bail!(
+            "cannot infer export format from extension `.{other}`; pass `--format stl` or `--format 3mf`"
+        ),
+        None => bail!(
+            "output path {} has no extension; pass `--format stl` or `--format 3mf`",
+            out.display()
+        ),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderOutputSummary {
+    pub bytes: usize,
+    pub assembly_name: String,
+    pub out_path: PathBuf,
+}
+
+pub fn run_render(args: &RenderArgs) -> Result<RenderOutputSummary> {
+    let assembly = load_and_evaluate(&args.file, &args.params)?;
+    let section_plane = args
+        .section_axis
+        .map(|axis| SectionPlane::new(axis.unit_vec(), args.section_offset));
+    let view_preset = match args.view {
+        CliView::Iso | CliView::Sheet => ViewPreset::Iso,
+        CliView::Front => ViewPreset::Front,
+        CliView::Back => ViewPreset::Back,
+        CliView::Left => ViewPreset::Left,
+        CliView::Right => ViewPreset::Right,
+        CliView::Top => ViewPreset::Top,
+        CliView::Bottom => ViewPreset::Bottom,
+    };
+    let opts = RenderOptions {
+        view: view_preset,
+        width: args.width,
+        height: args.height,
+        section_plane,
+        explode_factor: args.explode,
+        show_grid: !args.no_grid,
+        show_payloads: !args.no_payloads,
+        overhang_heatmap: args.heatmap,
+        overhang_angle_deg: args.overhang_angle,
+        ..RenderOptions::default()
+    };
+
+    let renderer = OffscreenRenderer::new();
+    let png_bytes = if args.view == CliView::Sheet {
+        renderer.render_contact_sheet(&assembly, &ViewPreset::CONTACT_SHEET, &opts)?
+    } else {
+        renderer.render_png(&assembly, &opts)?
+    };
+
+    if let Some(parent) = args.out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&args.out, &png_bytes)
+        .with_context(|| format!("failed writing PNG to {}", args.out.display()))?;
+
+    Ok(RenderOutputSummary {
+        bytes: png_bytes.len(),
+        assembly_name: assembly.name,
+        out_path: args.out.clone(),
+    })
+}
+
+pub fn run_sim(args: &SimArgs) -> Result<SimResult> {
+    let assembly = load_and_evaluate(&args.file, &args.params)?;
+    let override_test = if let Some(mode) = args.mode {
+        let mut test = match args.test.as_deref() {
+            Some(name) => assembly
+                .tests
+                .iter()
+                .find(|t| t.name == name)
+                .cloned()
+                .with_context(|| {
+                    let known: Vec<&str> = assembly.tests.iter().map(|t| t.name.as_str()).collect();
+                    format!("no test named '{name}' (available: {known:?})")
+                })?,
+            None => assembly.tests.first().cloned().unwrap_or_default(),
+        };
+        test.contact_mode = mode.into();
+        Some(test)
+    } else {
+        None
+    };
+
+    anvil_sim::run_simulation(&assembly, args.test.as_deref(), override_test)
+}
+
+pub fn run_check(args: &CheckArgs) -> Result<PrintabilityReport> {
+    let assembly = load_and_evaluate(&args.file, &args.params)?;
+    Ok(anvil_sim::analyze_printability(
+        &assembly,
+        args.nozzle,
+        args.overhang,
+        args.bed,
+        args.clearance,
+    ))
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportOutputSummary {
+    pub bytes: usize,
+    pub format: ExportFormat,
+    pub assembly_name: String,
+    pub out_path: PathBuf,
+}
+
+pub fn run_export(args: &ExportArgs) -> Result<ExportOutputSummary> {
+    let format = resolve_export_format(&args.out, args.format)?;
+    let assembly = load_and_evaluate(&args.file, &args.params)?;
+    let bytes = anvil_core::export_assembly(&assembly, &args.out, format, args.include_payloads)?;
+    Ok(ExportOutputSummary {
+        bytes,
+        format,
+        assembly_name: assembly.name,
+        out_path: args.out.clone(),
+    })
+}
+
+pub fn format_sim_summary(result: &SimResult) -> String {
+    let mut out = String::new();
+    let badge = if result.passed { "PASS" } else { "FAIL" };
+    let _ = writeln!(
+        out,
+        "[{badge}] Test `{}` ({:.2}s, mode: {:?})",
+        result.test_name, result.duration_s, result.contact_mode
+    );
+    let _ = writeln!(out, "Summary: {}", result.summary);
+    if let Some(min_c) = result.min_observed_clearance_mm {
+        let _ = writeln!(out, "Min observed clearance: {min_c:.3} mm");
+    }
+    if !result.part_summaries.is_empty() {
+        let _ = writeln!(out, "Parts:");
+        for part in &result.part_summaries {
+            let status = if part.tipped { " [TIPPED]" } else { "" };
+            let _ = writeln!(
+                out,
+                "  - {}: tilt {:.1} deg, disp {:.2} mm, rot {:.1} deg{status}",
+                part.name, part.max_tilt_deg, part.max_displacement_mm, part.total_rotation_deg
+            );
+        }
+    }
+    if !result.tip_sweep.is_empty() {
+        let _ = writeln!(out, "Tip sweep:");
+        for entry in &result.tip_sweep {
+            let state = if entry.tipped { "TIPPED" } else { "stable" };
+            let _ = writeln!(
+                out,
+                "  - {:>5.2} N -> {:<6} (max tilt {:.1} deg, disp {:.2} mm)",
+                entry.force_n, state, entry.max_tilt_deg, entry.max_displacement_mm
+            );
+        }
+    }
+    if !result.interference_events.is_empty() {
+        let _ = writeln!(
+            out,
+            "Interference events ({}):",
+            result.interference_events.len()
+        );
+        for ev in result.interference_events.iter().take(10) {
+            let _ = writeln!(
+                out,
+                "  - t={:.2}s: `{}` vs `{}` ({:.3} mm)",
+                ev.time_s, ev.part_a, ev.part_b, ev.signed_distance_mm
+            );
+        }
+        if result.interference_events.len() > 10 {
+            let _ = writeln!(
+                out,
+                "  ... and {} more",
+                result.interference_events.len() - 10
+            );
+        }
+    }
+    out
+}
+
+pub fn format_printability_report(report: &PrintabilityReport) -> String {
+    let mut out = String::new();
+    let bed_badge = if report.fits_bed { "FITS BED" } else { "EXCEEDS BED" };
+    let _ = writeln!(
+        out,
+        "[{bed_badge}] Nozzle {:.2} mm | Overhang > {:.0} deg | Bed {:.0}x{:.0}x{:.0} mm | Total filament: {:.1} g",
+        report.nozzle_mm,
+        report.overhang_angle_deg,
+        report.bed_size_mm[0],
+        report.bed_size_mm[1],
+        report.bed_size_mm[2],
+        report.total_filament_g
+    );
+    for part in &report.parts {
+        let wall = part
+            .min_wall_estimate_mm
+            .map_or_else(|| "n/a".to_owned(), |w| format!("{w:.2} mm"));
+        let wt = if part.watertight { "watertight" } else { "OPEN" };
+        let float_flag = if part.floating_parts { " FLOATING" } else { "" };
+        let _ = writeln!(
+            out,
+            "  - {} ({wt}{float_flag}): {:.1}x{:.1}x{:.1} mm, {:.1} g, overhang {:.1}% (severe {:.1}%), min wall {wall}, bed contact {:.0} mm^2",
+            part.name,
+            part.size_mm[0],
+            part.size_mm[1],
+            part.size_mm[2],
+            part.mass_g,
+            part.overhang_percent,
+            part.severe_overhang_percent,
+            part.bed_contact_area_mm2
+        );
+        for w in &part.warnings {
+            let _ = writeln!(out, "      ! {w}");
+        }
+    }
+    if !report.clearances.is_empty() {
+        let _ = writeln!(out, "Clearances:");
+        for c in &report.clearances {
+            let _ = writeln!(
+                out,
+                "  - `{}` <-> `{}`: {:.3} mm ({})",
+                c.part_a, c.part_b, c.signed_distance_mm, c.status
+            );
+        }
+    }
+    if !report.warnings.is_empty() {
+        let _ = writeln!(out, "Assembly warnings:");
+        for w in &report.warnings {
+            let _ = writeln!(out, "  ! {w}");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn example_path(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples")
+            .join(name)
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "anvil_app_test_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cli_parses_all_subcommands_and_flags() {
+        // Default (no subcommand)
+        let cli = Cli::try_parse_from(["anvil"]).unwrap();
+        assert!(cli.command.is_none());
+
+        // open
+        let cli =
+            Cli::try_parse_from(["anvil", "open", "part.js", "--port", "30000", "--no-bridge"])
+                .unwrap();
+        match cli.command {
+            Some(Commands::Open(args)) => {
+                assert_eq!(args.file.as_deref(), Some(Path::new("part.js")));
+                assert_eq!(args.port, 30000);
+                assert!(args.no_bridge);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // mcp
+        let cli = Cli::try_parse_from([
+            "anvil",
+            "mcp",
+            "--port",
+            "28000",
+            "--no-bridge",
+            "--script",
+            "a.js",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Mcp(args)) => {
+                assert_eq!(args.port, 28000);
+                assert!(args.no_bridge);
+                assert_eq!(args.script.as_deref(), Some(Path::new("a.js")));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // render with negative section offset and multiple --param flags
+        let cli = Cli::try_parse_from([
+            "anvil",
+            "render",
+            "model.js",
+            "--out",
+            "out.png",
+            "--view",
+            "sheet",
+            "--width",
+            "640",
+            "--height",
+            "480",
+            "--explode",
+            "0.5",
+            "--heatmap",
+            "--overhang-angle",
+            "50.0",
+            "--section-axis",
+            "y",
+            "--section-offset",
+            "-12.5",
+            "--no-grid",
+            "--no-payloads",
+            "--param",
+            "width=80",
+            "--param",
+            "tilt_angle=60",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Render(args)) => {
+                assert_eq!(args.view, CliView::Sheet);
+                assert_eq!((args.width, args.height), (640, 480));
+                assert_eq!(args.explode, 0.5);
+                assert!(args.heatmap);
+                assert_eq!(args.overhang_angle, 50.0);
+                assert_eq!(args.section_axis, Some(CliSectionAxis::Y));
+                assert_eq!(args.section_offset, -12.5);
+                assert!(args.no_grid && args.no_payloads);
+                assert_eq!(args.params.len(), 2);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // sim
+        let cli = Cli::try_parse_from([
+            "anvil",
+            "sim",
+            "gears.js",
+            "--test",
+            "gear_drive_test",
+            "--mode",
+            "kinematic",
+            "--json",
+            "--param",
+            "module=2.5",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Sim(args)) => {
+                assert_eq!(args.test.as_deref(), Some("gear_drive_test"));
+                assert_eq!(args.mode, Some(CliContactMode::Kinematic));
+                assert!(args.json);
+                assert_eq!(args.params, vec![("module".into(), 2.5)]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // check
+        let cli = Cli::try_parse_from([
+            "anvil",
+            "check",
+            "stand.js",
+            "--nozzle",
+            "0.6",
+            "--overhang",
+            "50",
+            "--bed",
+            "250,210,210",
+            "--clearance",
+            "0.25",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Check(args)) => {
+                assert_eq!(args.nozzle, 0.6);
+                assert_eq!(args.overhang, 50.0);
+                assert_eq!(args.bed, [250.0, 210.0, 210.0]);
+                assert_eq!(args.clearance, 0.25);
+                assert!(args.json);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // export
+        let cli = Cli::try_parse_from([
+            "anvil",
+            "export",
+            "stand.js",
+            "--out",
+            "stand.3mf",
+            "--include-payloads",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Export(args)) => {
+                assert!(args.format.is_none());
+                assert!(args.include_payloads);
+                assert_eq!(
+                    resolve_export_format(&args.out, args.format).unwrap(),
+                    ExportFormat::ThreeMf
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn headless_render_sim_check_export_phone_stand() {
+        let dir = temp_dir("phone_stand");
+        let file = example_path("phone_stand.js");
+
+        // Render PNG
+        let png_path = dir.join("stand_iso.png");
+        let render_summary = run_render(&RenderArgs {
+            file: file.clone(),
+            out: png_path.clone(),
+            view: CliView::Iso,
+            width: 320,
+            height: 240,
+            explode: 0.0,
+            heatmap: false,
+            overhang_angle: 45.0,
+            section_axis: None,
+            section_offset: 0.0,
+            no_grid: false,
+            no_payloads: false,
+            params: vec![("width".into(), 76.0)],
+        })
+        .expect("render phone_stand");
+        assert_eq!(render_summary.assembly_name, "phone_stand");
+        let png = std::fs::read(&png_path).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let w = u32::from_be_bytes(png[16..20].try_into().unwrap());
+        let h = u32::from_be_bytes(png[20..24].try_into().unwrap());
+        assert_eq!((w, h), (320, 240));
+
+        // Render contact sheet
+        let sheet_path = dir.join("stand_sheet.png");
+        run_render(&RenderArgs {
+            file: file.clone(),
+            out: sheet_path.clone(),
+            view: CliView::Sheet,
+            width: 320,
+            height: 240,
+            explode: 0.0,
+            heatmap: true,
+            overhang_angle: 45.0,
+            section_axis: None,
+            section_offset: 0.0,
+            no_grid: true,
+            no_payloads: true,
+            params: vec![],
+        })
+        .expect("render phone_stand sheet");
+        let sheet = std::fs::read(&sheet_path).unwrap();
+        assert!(sheet.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Sim
+        let sim = run_sim(&SimArgs {
+            file: file.clone(),
+            test: None,
+            mode: Some(CliContactMode::Hybrid),
+            json: false,
+            params: vec![],
+        })
+        .expect("sim phone_stand");
+        assert_eq!(sim.test_name, "tip_stability");
+        assert!(sim.passed, "phone_stand sim failed: {}", sim.summary);
+        assert!(!sim.tip_sweep.is_empty());
+        assert!(!format_sim_summary(&sim).is_empty());
+
+        // Check
+        let report = run_check(&CheckArgs {
+            file: file.clone(),
+            nozzle: 0.4,
+            overhang: 45.0,
+            bed: [220.0, 220.0, 220.0],
+            clearance: 0.2,
+            json: false,
+            params: vec![],
+        })
+        .expect("check phone_stand");
+        assert!(report.fits_bed);
+        assert_eq!(report.parts.len(), 1);
+        assert!(!format_printability_report(&report).is_empty());
+
+        // Export STL (inferred format)
+        let stl_path = dir.join("stand.stl");
+        let stl_summary = run_export(&ExportArgs {
+            file: file.clone(),
+            out: stl_path.clone(),
+            format: None,
+            include_payloads: false,
+            params: vec![],
+        })
+        .expect("export STL");
+        assert_eq!(stl_summary.format, ExportFormat::Stl);
+        let stl = std::fs::read(&stl_path).unwrap();
+        assert!(stl.len() >= 84);
+        let tris = u32::from_le_bytes(stl[80..84].try_into().unwrap()) as usize;
+        assert!(tris > 0);
+        assert_eq!(stl.len(), 84 + tris * 50);
+
+        // Export 3MF (inferred format)
+        let mf_path = dir.join("stand.3mf");
+        let mf_summary = run_export(&ExportArgs {
+            file,
+            out: mf_path.clone(),
+            format: None,
+            include_payloads: true,
+            params: vec![],
+        })
+        .expect("export 3MF");
+        assert_eq!(mf_summary.format, ExportFormat::ThreeMf);
+        let mf = std::fs::read(&mf_path).unwrap();
+        assert!(mf.starts_with(b"PK\x03\x04"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headless_sim_check_export_meshing_gears() {
+        let dir = temp_dir("meshing_gears");
+        let file = example_path("meshing_gears.js");
+
+        let sim = run_sim(&SimArgs {
+            file: file.clone(),
+            test: Some("gear_drive_test".into()),
+            mode: None,
+            json: false,
+            params: vec![],
+        })
+        .expect("sim meshing_gears");
+        assert!(sim.passed, "meshing_gears sim failed: {}", sim.summary);
+        assert!(!sim.keyframes.is_empty());
+
+        let report = run_check(&CheckArgs {
+            file: file.clone(),
+            nozzle: 0.4,
+            overhang: 45.0,
+            bed: [220.0, 220.0, 220.0],
+            clearance: 0.2,
+            json: false,
+            params: vec![],
+        })
+        .expect("check meshing_gears");
+        assert!(report.fits_bed);
+        assert_eq!(report.parts.len(), 3);
+
+        let stl_path = dir.join("gears.stl");
+        run_export(&ExportArgs {
+            file,
+            out: stl_path.clone(),
+            format: Some(CliExportFormat::Stl),
+            include_payloads: false,
+            params: vec![],
+        })
+        .expect("export gears STL");
+        assert!(std::fs::metadata(&stl_path).unwrap().len() > 84);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_parsers_reject_malformed_inputs() {
+        assert!(parse_param_override("no_equals").is_err());
+        assert!(parse_param_override("=10").is_err());
+        assert!(parse_param_override("w=abc").is_err());
+        assert!(parse_param_override("w=NaN").is_err());
+        assert_eq!(parse_param_override(" width = 72.5 ").unwrap(), ("width".into(), 72.5));
+
+        assert!(parse_bed_size("220,220").is_err());
+        assert!(parse_bed_size("220,0,220").is_err());
+        assert!(parse_bed_size("220,abc,220").is_err());
+        assert_eq!(parse_bed_size("250, 210, 220").unwrap(), [250.0, 210.0, 220.0]);
+
+        assert!(resolve_export_format(Path::new("model.obj"), None).is_err());
+        assert!(resolve_export_format(Path::new("model"), None).is_err());
+        assert_eq!(
+            resolve_export_format(Path::new("model.STL"), None).unwrap(),
+            ExportFormat::Stl
+        );
+    }
+
+    #[test]
+    fn headless_render_with_section_and_explode() {
+        let dir = temp_dir("section_render");
+        let file = example_path("meshing_gears.js");
+        let out_path = dir.join("gears_cut.png");
+
+        run_render(&RenderArgs {
+            file,
+            out: out_path.clone(),
+            view: CliView::Top,
+            width: 256,
+            height: 256,
+            explode: 0.4,
+            heatmap: false,
+            overhang_angle: 45.0,
+            section_axis: Some(CliSectionAxis::Z),
+            section_offset: 8.0,
+            no_grid: false,
+            no_payloads: false,
+            params: vec![],
+        })
+        .expect("render gears with section and explode");
+
+        let png = std::fs::read(&out_path).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let w = u32::from_be_bytes(png[16..20].try_into().unwrap());
+        let h = u32::from_be_bytes(png[20..24].try_into().unwrap());
+        assert_eq!((w, h), (256, 256));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
