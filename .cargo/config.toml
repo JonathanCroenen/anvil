@@ -1,0 +1,2 @@
+[env]
+MANIFOLD3D_LIB_KIND = "static"

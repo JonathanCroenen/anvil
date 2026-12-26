@@ -1,0 +1,6 @@
+/target
+Cargo.lock
+*.stl
+*.3mf
+*.png
+.DS_Store

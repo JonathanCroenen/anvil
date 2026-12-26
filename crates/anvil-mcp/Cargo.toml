@@ -1,0 +1,21 @@
+[package]
+name = "anvil-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anvil-core.workspace = true
+anvil-cad.workspace = true
+anvil-sim.workspace = true
+anvil-render.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+base64.workspace = true
+tokio.workspace = true
+rmcp.workspace = true
+ureq.workspace = true
+tracing.workspace = true

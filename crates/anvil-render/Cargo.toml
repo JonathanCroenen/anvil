@@ -1,0 +1,17 @@
+[package]
+name = "anvil-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anvil-core.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+eframe.workspace = true
+pollster.workspace = true
+png.workspace = true
+tracing.workspace = true
