@@ -14,3 +14,6 @@ glam.workspace = true
 manifold3d.workspace = true
 rquickjs.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+zip.workspace = true

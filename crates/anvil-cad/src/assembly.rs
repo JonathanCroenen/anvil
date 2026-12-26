@@ -1,0 +1,446 @@
+//! The `param()` and `assembly()` script API, and the checks run on the finished assembly.
+
+use crate::args::{Args, Opts};
+use crate::bindings::{Entry, define, script_class};
+use crate::geom::{Solid, rotation_xyz_deg};
+use crate::runtime::HostRef;
+use anvil_core::{
+    Assembly, ColliderHint, JointDef, JointKind, Material, ParamDef, ParamOverrides, Part,
+    PartStats, Pose, PushDef, SimTestDef,
+};
+use anyhow::{Result as AnyResult, bail, ensure};
+use glam::DQuat;
+use rquickjs::class::{JsClass, Readable, Trace, Tracer};
+use rquickjs::function::Constructor;
+use rquickjs::{Class, Ctx, IntoJs, JsLifetime, Object, Result, Value};
+
+/// Joint parent name that stands for the fixed world.
+const GROUND: &str = "ground";
+const DEFAULT_INFILL: f64 = 0.2;
+const DEFAULT_PUSH_DURATION_S: f64 = 0.5;
+const PAYLOAD_COLOR: [f32; 4] = [0.28, 0.33, 0.41, 1.0];
+/// Colors given to parts that do not set one, in order of declaration.
+const PART_COLORS: [[f32; 4]; 6] = [
+    [0.23, 0.51, 0.96, 1.0],
+    [0.98, 0.45, 0.09, 1.0],
+    [0.06, 0.73, 0.51, 1.0],
+    [0.66, 0.33, 0.97, 1.0],
+    [0.92, 0.70, 0.03, 1.0],
+    [0.93, 0.28, 0.60, 1.0],
+];
+
+/// The builder returned by `assembly()`. The assembly itself lives in the host.
+pub struct JsAssembly;
+script_class!(JsAssembly, "Assembly", ASSEMBLY_METHODS);
+
+pub const GLOBALS: &[Entry] = &[
+    (
+        "param(name, default, { min, max, step, unit, description }?)",
+        param,
+    ),
+    ("assembly(name?)", |a| {
+        if a.host.assembly_declared.replace(true) {
+            return Err(a.error(
+                "a script builds exactly one assembly; keep the first one in a variable and add every part to it",
+            ));
+        }
+        if let Some(name) = a.opt_string(0, "name")? {
+            a.host.assembly.borrow_mut().name = name;
+        }
+        Class::instance(a.ctx.clone(), JsAssembly)?.into_js(&a.ctx)
+    }),
+];
+
+pub const ASSEMBLY_METHODS: &[Entry] = &[
+    ("part(name, solid, opts?)", |a| add_part(a, "part", false)),
+    ("payload(name, solid, opts?)", |a| {
+        add_part(a, "payload", true)
+    }),
+    (
+        "joint({ name, kind, parent, child, anchor, axis, limits?, motor_velocity?, motor_max_force?, gear_ratio? })",
+        add_joint,
+    ),
+    ("test(name, opts?)", add_test),
+];
+
+fn param<'js>(a: &Args<'js>) -> Result<Value<'js>> {
+    let name = a.string(0, "name")?;
+    let default = a.number(1, "default")?;
+    let keys = &["min", "max", "step", "unit", "description"];
+    let o = a.opts(2, &format!("param({name:?})"), keys)?;
+    let (min, max) = (o.number("min")?, o.number("max")?);
+    let low = min.unwrap_or(f64::NEG_INFINITY);
+    let high = max.unwrap_or(f64::INFINITY);
+    if low > high {
+        return Err(o.error(format!("`min` ({low}) is greater than `max` ({high})")));
+    }
+    if !(low..=high).contains(&default) {
+        return Err(o.error(format!("the default {default} is outside {low}..{high}")));
+    }
+
+    let requested = a.host.overrides.get(&name).filter(|v| v.is_finite());
+    let value = requested.map_or(default, |v| v.clamp(low, high));
+    let def = ParamDef {
+        name,
+        default,
+        value,
+        min,
+        max,
+        step: o.number_in("step", f64::MIN_POSITIVE.., "greater than 0")?,
+        unit: o.string("unit")?,
+        description: o.string("description")?,
+    };
+
+    let mut assembly = a.host.assembly.borrow_mut();
+    match assembly.params.iter().find(|p| p.name == def.name) {
+        Some(p) if (p.default, p.value) == (default, value) => {}
+        Some(p) => {
+            let first = (p.default, p.min, p.max);
+            return Err(o.error(format!(
+                "already defined with (default, min, max) = {first:?}"
+            )));
+        }
+        None => assembly.params.push(def),
+    }
+    Ok(Value::new_number(a.ctx.clone(), value))
+}
+
+fn to_f32<const N: usize>(v: [f64; N]) -> [f32; N] {
+    v.map(|x| x as f32)
+}
+
+fn parse_hex_color(text: &str) -> Option<[f32; 4]> {
+    let hex = text.strip_prefix('#')?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let long = match hex.len() {
+        3 => hex.chars().flat_map(|c| [c, c]).collect(),
+        6 | 8 => hex.to_string(),
+        _ => return None,
+    };
+    let mut color = [1.0; 4];
+    for (channel, pair) in color.iter_mut().zip(long.as_bytes().chunks(2)) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        *channel = f32::from(u8::from_str_radix(pair, 16).ok()?) / 255.0;
+    }
+    Some(color)
+}
+
+/// Reads `#rgb`, `#rrggbb`, `#rrggbbaa`, `[r, g, b]` or `[r, g, b, a]`.
+fn color(o: &Opts<'_>) -> Result<Option<[f32; 4]>> {
+    let Some(value) = o.get("color")? else {
+        return Ok(None);
+    };
+    let color = if value.is_string() {
+        o.string("color")?.and_then(|s| parse_hex_color(&s))
+    } else {
+        o.numbers("color")?
+            .filter(|c| (3..=4).contains(&c.len()) && c.iter().all(|x| (0.0..=1.0).contains(x)))
+            .map(|c| to_f32([c[0], c[1], c[2], c.get(3).copied().unwrap_or(1.0)]))
+    };
+    match color {
+        Some(c) => Ok(Some(c)),
+        None => Err(o.error(
+            "`color` must be a hex string such as \"#3b82f6\" or [r, g, b, a] with values from 0 to 1",
+        )),
+    }
+}
+
+/// Collision shape for `mode`, using the exact shape of the solid where one is known.
+fn collider_hint(o: &Opts<'_>, solid: &Solid) -> Result<ColliderHint> {
+    let exact = solid.collider_hint.clone();
+    match o.string("collider")?.as_deref() {
+        None | Some("auto") => Ok(match exact {
+            Some(hint) => hint,
+            None if solid.is_convex() => ColliderHint::ConvexHull,
+            None => ColliderHint::AutoVhacd,
+        }),
+        Some("compound") => Ok(exact.unwrap_or(ColliderHint::AutoVhacd)),
+        Some("convex") => Ok(ColliderHint::ConvexHull),
+        Some("trimesh") => Ok(ColliderHint::TriMesh),
+        Some(other) => Err(o.error(format!(
+            "`collider` must be \"auto\", \"convex\", \"compound\" or \"trimesh\", got {other:?}"
+        ))),
+    }
+}
+
+fn default_color(a: &Args<'_>, is_payload: bool) -> [f32; 4] {
+    if is_payload {
+        return PAYLOAD_COLOR;
+    }
+    let index = a.host.assembly.borrow().printable_parts().count();
+    PART_COLORS[index % PART_COLORS.len()]
+}
+
+fn add_part<'js>(a: &Args<'js>, method: &str, is_payload: bool) -> Result<Value<'js>> {
+    let name = a.string(0, "name")?;
+    let solid = a.solid(1, "solid")?;
+    let keys = &[
+        "material",
+        "infill",
+        "color",
+        "fixed",
+        "mass_g",
+        "at",
+        "rot",
+        "explode_dir",
+        "collider",
+    ];
+    let o = a.opts(2, &format!("{method}({name:?})"), keys)?;
+
+    if name.is_empty() || name == GROUND {
+        return Err(o.error(format!("the name must not be empty or {GROUND:?}")));
+    }
+    if solid.is_empty() {
+        return Err(o.error(
+            "the solid is empty; check that a .subtract() or .intersect() did not remove everything",
+        ));
+    }
+
+    let [rx, ry, rz] = o.vector("rot")?.unwrap_or_default();
+    let rotation = DQuat::from_mat3(&rotation_xyz_deg(rx, ry, rz)).normalize();
+    let infill = o.number_in(
+        "infill",
+        0.0..=1.0,
+        "a fraction from 0 to 1 (0.25 means 25%)",
+    )?;
+    let mut part = Part {
+        mesh: solid.to_mesh(),
+        color: color(&o)?.unwrap_or_else(|| default_color(a, is_payload)),
+        material: o
+            .string("material")?
+            .map_or_else(Material::default, |m| Material::preset(&m)),
+        infill: infill.unwrap_or(DEFAULT_INFILL) as f32,
+        mass_override_g: o
+            .number_in("mass_g", f64::MIN_POSITIVE.., "greater than 0")?
+            .map(|m| m as f32),
+        is_payload,
+        fixed: o.boolean("fixed")?.unwrap_or(false),
+        initial_pose: Pose {
+            position: to_f32(o.vector("at")?.unwrap_or_default()),
+            rotation: rotation.as_quat().to_array(),
+        },
+        collider_hint: collider_hint(&o, &solid)?,
+        explode_dir: o.vector("explode_dir")?.map(to_f32),
+        stats: PartStats {
+            gear: solid.gear.clone(),
+            ..PartStats::default()
+        },
+        name,
+    };
+    part.recompute_stats();
+
+    let mut assembly = a.host.assembly.borrow_mut();
+    if assembly.part_by_name(&part.name).is_some() {
+        return Err(o.error("a part with this name already exists"));
+    }
+    assembly.parts.push(part);
+    Ok(a.this.clone())
+}
+
+fn add_joint<'js>(a: &Args<'js>) -> Result<Value<'js>> {
+    let keys = &[
+        "name",
+        "kind",
+        "parent",
+        "child",
+        "anchor",
+        "axis",
+        "limits",
+        "motor_velocity",
+        "motor_max_force",
+        "gear_ratio",
+    ];
+    let unnamed = a.opts(0, "joint()", keys)?;
+    let name = unnamed.require("name", unnamed.string("name")?)?;
+    let o = a.opts(0, &format!("joint({name:?})"), keys)?;
+    let kind: JointKind = o.require("kind", o.choice("kind")?)?;
+
+    let mut anchor = o.vector("anchor")?.map(to_f32);
+    let mut axis = o.direction("axis")?;
+    // Couplings and welds act the same wherever they are anchored.
+    if !matches!(
+        kind,
+        JointKind::Revolute | JointKind::Prismatic | JointKind::Spherical
+    ) {
+        anchor = anchor.or(Some([0.0; 3]));
+    }
+    if !matches!(kind, JointKind::Revolute | JointKind::Prismatic) {
+        axis = axis.or(Some([0.0, 0.0, 1.0]));
+    }
+    let limits = o.vector("limits")?.map(to_f32);
+    if let Some([low, high]) = limits.filter(|[low, high]| low > high) {
+        return Err(o.error(format!("`limits` must be [min, max], got [{low}, {high}]")));
+    }
+
+    let joint = JointDef {
+        kind,
+        parent: o.require("parent", o.string("parent")?)?,
+        child: o.require("child", o.string("child")?)?,
+        anchor: o.require("anchor", anchor)?,
+        axis: o.require("axis", axis)?,
+        limits,
+        motor_velocity: o.number("motor_velocity")?.map(|v| v as f32),
+        motor_max_force: o
+            .number_in("motor_max_force", 0.0.., ">= 0")?
+            .map(|v| v as f32),
+        gear_ratio: o.number("gear_ratio")?.map(|v| v as f32),
+        name,
+    };
+    let mut assembly = a.host.assembly.borrow_mut();
+    if assembly.joints.iter().any(|j| j.name == joint.name) {
+        return Err(o.error("a joint with this name already exists"));
+    }
+    assembly.joints.push(joint);
+    Ok(a.this.clone())
+}
+
+fn add_push(o: &Opts<'_>) -> Result<PushDef> {
+    Ok(PushDef {
+        target: o.require("target", o.string("target")?)?,
+        point: o.vector("point")?.map(to_f32),
+        dir: o.require("dir", o.direction("dir")?)?,
+        force_n: o.require("force_n", o.number("force_n")?)? as f32,
+        start_s: o.number_in("start_s", 0.0.., ">= 0")?.unwrap_or(0.0) as f32,
+        duration_s: o
+            .number_in("duration_s", f64::MIN_POSITIVE.., "greater than 0")?
+            .unwrap_or(DEFAULT_PUSH_DURATION_S) as f32,
+    })
+}
+
+fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
+    let name = a.string(0, "name")?;
+    let keys = &[
+        "duration_s",
+        "dt_s",
+        "gravity",
+        "ground_plane",
+        "ground_z_mm",
+        "ground_friction",
+        "pushes",
+        "sweep_forces_n",
+        "check_interference",
+        "min_clearance_mm",
+        "contact_mode",
+    ];
+    let o = a.opts(1, &format!("test({name:?})"), keys)?;
+    let positive = |key| o.number_in(key, f64::MIN_POSITIVE.., "greater than 0");
+    let push_keys = &["target", "point", "dir", "force_n", "start_s", "duration_s"];
+    let pushes = o.list("pushes", push_keys)?;
+    let d = SimTestDef::default();
+    let test = SimTestDef {
+        duration_s: positive("duration_s")?.map_or(d.duration_s, |v| v as f32),
+        dt_s: positive("dt_s")?.map_or(d.dt_s, |v| v as f32),
+        gravity: o.boolean("gravity")?.unwrap_or(d.gravity),
+        ground_plane: o.boolean("ground_plane")?.unwrap_or(d.ground_plane),
+        ground_z_mm: o.number("ground_z_mm")?.map(|v| v as f32),
+        ground_friction: o
+            .number_in("ground_friction", 0.0.., ">= 0")?
+            .map_or(d.ground_friction, |v| v as f32),
+        pushes: pushes.iter().map(add_push).collect::<Result<_>>()?,
+        sweep_forces_n: o
+            .numbers("sweep_forces_n")?
+            .map(|v| v.into_iter().map(|f| f as f32).collect()),
+        check_interference: o
+            .boolean("check_interference")?
+            .unwrap_or(d.check_interference),
+        min_clearance_mm: o
+            .number_in("min_clearance_mm", 0.0.., ">= 0")?
+            .map_or(d.min_clearance_mm, |v| v as f32),
+        contact_mode: o.choice("contact_mode")?.unwrap_or(d.contact_mode),
+        name,
+    };
+    let mut assembly = a.host.assembly.borrow_mut();
+    if assembly.tests.iter().any(|t| t.name == test.name) {
+        return Err(o.error("a test with this name already exists"));
+    }
+    assembly.tests.push(test);
+    Ok(a.this.clone())
+}
+
+/// Resolves names between parts, joints and tests, which may be declared in any order.
+pub fn finish(mut assembly: Assembly, overrides: &ParamOverrides) -> AnyResult<Assembly> {
+    ensure!(
+        !assembly.parts.is_empty(),
+        "the script defined no parts; end it with assembly(\"name\").part(\"body\", solid)"
+    );
+    for name in overrides.keys() {
+        if !assembly.params.iter().any(|p| &p.name == name) {
+            tracing::warn!("ignoring override of unknown parameter {name:?}");
+        }
+    }
+
+    let names: Vec<&str> = assembly.parts.iter().map(|p| p.name.as_str()).collect();
+    let require_part = |user: String, role: &str, name: &str| {
+        ensure!(
+            names.contains(&name),
+            "{user}: {role} {name:?} is not a part; parts: {}",
+            names.join(", ")
+        );
+        Ok(())
+    };
+    for joint in &assembly.joints {
+        let user = format!("joint({:?})", joint.name);
+        if joint.parent != GROUND {
+            require_part(user.clone(), "parent", &joint.parent)?;
+        }
+        require_part(user.clone(), "child", &joint.child)?;
+        ensure!(
+            joint.parent != joint.child,
+            "{user}: parent and child are both {:?}",
+            joint.child
+        );
+    }
+    for test in &assembly.tests {
+        for push in &test.pushes {
+            require_part(
+                format!("test({:?})", test.name),
+                "push target",
+                &push.target,
+            )?;
+        }
+    }
+
+    let teeth = |name: &str| {
+        let gear = assembly.part_by_name(name)?.stats.gear.as_ref()?;
+        Some(gear.teeth as f32)
+    };
+    let mut ratios = Vec::with_capacity(assembly.joints.len());
+    for joint in &assembly.joints {
+        let ratio = match (joint.kind, joint.gear_ratio) {
+            (JointKind::Gear, None) => match (teeth(&joint.parent), teeth(&joint.child)) {
+                (Some(parent), Some(child)) => Some(-parent / child),
+                _ => bail!(
+                    "joint({:?}): `gear_ratio` is required because parent and child are not both spurGear() parts",
+                    joint.name
+                ),
+            },
+            (JointKind::RackAndPinion, None) => bail!(
+                "joint({:?}): `gear_ratio` is required (rack mm/s per pinion rad/s, the signed pitch radius)",
+                joint.name
+            ),
+            (_, ratio) => ratio,
+        };
+        ratios.push(ratio);
+    }
+    for (joint, ratio) in assembly.joints.iter_mut().zip(ratios) {
+        joint.gear_ratio = ratio;
+    }
+    Ok(assembly)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_colors() {
+        assert_eq!(parse_hex_color("#ff0000"), Some([1.0, 0.0, 0.0, 1.0]));
+        assert_eq!(parse_hex_color("#0f0"), Some([0.0, 1.0, 0.0, 1.0]));
+        assert_eq!(parse_hex_color("#0000ff00"), Some([0.0, 0.0, 1.0, 0.0]));
+        for bad in ["red", "#12345", "#gggggg", "#€€", "#+1+1+1", ""] {
+            assert_eq!(parse_hex_color(bad), None, "{bad}");
+        }
+    }
+}

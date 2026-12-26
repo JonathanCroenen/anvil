@@ -1,0 +1,564 @@
+//! Live 3D view inside `egui`, on top of `egui_wgpu` paint callbacks.
+//!
+//! Install the renderer once when the app starts, then show the view in any panel:
+//!
+//! ```no_run
+//! # use anvil_render::{OrbitCamera, RenderOptions, ViewportRenderer, show_viewport};
+//! # use std::sync::Arc;
+//! # fn create(cc: &eframe::CreationContext<'_>) {
+//! ViewportRenderer::install(cc.wgpu_render_state.as_ref().expect("eframe runs on wgpu"));
+//! # }
+//! # fn ui(ui: &mut eframe::egui::Ui, assembly: &Arc<anvil_core::Assembly>, camera: &mut OrbitCamera, opts: &RenderOptions) {
+//! let view = show_viewport(ui, assembly, camera, opts);
+//! if view.response.clicked()
+//!     && let Some(hit) = view.pick(assembly, opts)
+//! {
+//!     println!("{} at {:?}", hit.part_name, hit.point_mm);
+//! }
+//! # }
+//! ```
+//!
+//! The scene is drawn to its own multisampled, depth-tested texture and then copied into egui's
+//! render pass, so the app needs no depth buffer or multisampling in its `NativeOptions`.
+
+use crate::camera::{OrbitCamera, RenderOptions};
+use crate::frame::{FrameData, FrameInput};
+use crate::pick::{PickHit, pick_visible_surface};
+use crate::pipeline::{CadPipeline, FrameBuffers, MSAA_SAMPLES, RenderTargets, SceneMeshes};
+use crate::wgpu;
+use anvil_core::Assembly;
+use eframe::egui;
+use eframe::egui_wgpu::{
+    Callback, CallbackResources, CallbackTrait, RenderState, RendererOptions, ScreenDescriptor,
+};
+use glam::Vec3;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// GPU state of all viewports, kept in [`CallbackResources`].
+pub struct ViewportRenderer {
+    pipeline: CadPipeline,
+    blit: wgpu::RenderPipeline,
+    blit_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    views: HashMap<egui::Id, View>,
+}
+
+struct View {
+    /// Keeps the assembly alive, so a different one can never have the same address.
+    assembly: Arc<Assembly>,
+    /// `None` when the assembly could not be uploaded.
+    meshes: Option<SceneMeshes>,
+    target: Option<ViewTarget>,
+}
+
+struct ViewTarget {
+    targets: RenderTargets,
+    blit_group: wgpu::BindGroup,
+    /// What `targets` currently shows.
+    rendered: Option<FrameData>,
+}
+
+impl ViewportRenderer {
+    /// Registers the renderer with egui. Call once, before the first [`ViewportCallback`] is
+    /// painted. Suits apps that keep eframe's default of no depth buffer and no multisampling;
+    /// see [`Self::install_with`] for others.
+    pub fn install(render_state: &RenderState) {
+        Self::install_with(render_state, RendererOptions::default());
+    }
+
+    /// Like [`Self::install`], for an egui renderer created with `egui_options`.
+    pub fn install_with(render_state: &RenderState, egui_options: RendererOptions) {
+        let renderer = Self::new(
+            &render_state.device,
+            render_state.target_format,
+            egui_options,
+        );
+        render_state
+            .renderer
+            .write()
+            .callback_resources
+            .insert(renderer);
+    }
+
+    /// Creates the renderer for an egui pass that draws to `target_format`.
+    pub fn new(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        egui_options: RendererOptions,
+    ) -> Self {
+        let module = device.create_shader_module(wgpu::include_wgsl!("blit.wgsl"));
+        let blit = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("anvil viewport blit"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: egui_options.depth_stencil_format.map(|format| {
+                wgpu::DepthStencilState {
+                    format,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }
+            }),
+            multisample: wgpu::MultisampleState {
+                count: egui_options.msaa_samples.max(1),
+                ..Default::default()
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some(if target_format.is_srgb() {
+                    "fs_linear"
+                } else {
+                    "fs_gamma"
+                }),
+                compilation_options: Default::default(),
+                targets: &[Some(target_format.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            pipeline: CadPipeline::new(device, MSAA_SAMPLES),
+            blit_layout: blit.get_bind_group_layout(0),
+            blit,
+            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("anvil viewport blit"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
+            views: HashMap::new(),
+        }
+    }
+
+    /// Brings the texture of one view up to date. Does nothing while the image stays the same.
+    fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        callback: &ViewportCallback,
+        size: [u32; 2],
+        scale: f32,
+    ) {
+        let limit = device.limits().max_texture_dimension_2d;
+        let size = size.map(|v| v.min(limit));
+        if size.contains(&0) {
+            return;
+        }
+
+        let stale = self
+            .views
+            .get(&callback.id)
+            .is_none_or(|view| !Arc::ptr_eq(&view.assembly, &callback.assembly));
+        if stale {
+            let meshes = SceneMeshes::upload(device, &callback.assembly)
+                .inspect_err(|error| tracing::error!("cannot show assembly: {error:#}"))
+                .ok();
+            // The texture survives a new assembly; only its content is out of date.
+            let target = self.views.remove(&callback.id).and_then(|view| view.target);
+            self.views.insert(
+                callback.id,
+                View {
+                    assembly: callback.assembly.clone(),
+                    meshes,
+                    target: target.map(|target| ViewTarget {
+                        rendered: None,
+                        ..target
+                    }),
+                },
+            );
+        }
+        let Some(view) = self.views.get_mut(&callback.id) else {
+            return;
+        };
+        let Some(meshes) = &view.meshes else {
+            view.target = None;
+            return;
+        };
+
+        if view.target.as_ref().is_none_or(|t| t.targets.size != size) {
+            let targets = RenderTargets::new(
+                device,
+                &self.pipeline,
+                size,
+                wgpu::TextureUsages::TEXTURE_BINDING,
+            );
+            let blit_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("anvil viewport blit"),
+                layout: &self.blit_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&targets.color_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            view.target = Some(ViewTarget {
+                targets,
+                blit_group,
+                rendered: None,
+            });
+        }
+        let Some(target) = &mut view.target else {
+            return;
+        };
+
+        let data = FrameData::build(&FrameInput {
+            assembly: &callback.assembly,
+            initial: &meshes.initial,
+            camera: &callback.camera,
+            opts: &callback.options,
+            size,
+            scale,
+            label: None,
+        });
+        if target.rendered.as_ref() == Some(&data) {
+            return;
+        }
+        match FrameBuffers::new(device, &self.pipeline, &data) {
+            Ok(buffers) => {
+                self.pipeline
+                    .encode(encoder, &target.targets, meshes, &buffers, &data);
+                target.rendered = Some(data);
+            }
+            Err(error) => tracing::error!("cannot render viewport: {error:#}"),
+        }
+    }
+}
+
+/// Paint callback that shows an assembly in part of an egui frame.
+///
+/// Meshes are uploaded again only when `assembly` is a different `Arc`, so keep passing clones of
+/// the same one while the design stays unchanged. The view, width and height of `options` are
+/// ignored in favor of `camera` and the painted rectangle.
+pub struct ViewportCallback {
+    pub id: egui::Id,
+    pub assembly: Arc<Assembly>,
+    pub camera: OrbitCamera,
+    pub options: RenderOptions,
+    rect: egui::Rect,
+}
+
+impl ViewportCallback {
+    /// `id` tells viewports that are visible at the same time apart.
+    pub fn new(
+        id: egui::Id,
+        assembly: Arc<Assembly>,
+        camera: OrbitCamera,
+        options: RenderOptions,
+    ) -> Self {
+        Self {
+            id,
+            assembly,
+            camera,
+            options,
+            rect: egui::Rect::NOTHING,
+        }
+    }
+
+    /// Shape to add to a painter, covering `rect`.
+    pub fn into_shape(mut self, rect: egui::Rect) -> egui::PaintCallback {
+        self.rect = rect;
+        Callback::new_paint_callback(rect, self)
+    }
+}
+
+impl CallbackTrait for ViewportCallback {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        screen: &ScreenDescriptor,
+        egui_encoder: &mut wgpu::CommandEncoder,
+        resources: &mut CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        let Some(renderer) = resources.get_mut::<ViewportRenderer>() else {
+            tracing::error!("ViewportRenderer::install was not called, the 3D view stays empty");
+            return Vec::new();
+        };
+        let pixels = egui::PaintCallbackInfo {
+            viewport: self.rect,
+            clip_rect: self.rect,
+            pixels_per_point: screen.pixels_per_point,
+            screen_size_px: screen.size_in_pixels,
+        }
+        .viewport_in_pixels();
+        let size = [pixels.width_px, pixels.height_px].map(|v| v.max(0) as u32);
+        renderer.prepare(device, egui_encoder, self, size, screen.pixels_per_point);
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        resources: &CallbackResources,
+    ) {
+        let Some(renderer) = resources.get::<ViewportRenderer>() else {
+            return;
+        };
+        let target = renderer
+            .views
+            .get(&self.id)
+            .and_then(|view| view.target.as_ref());
+        if let Some(target) = target {
+            render_pass.set_pipeline(&renderer.blit);
+            render_pass.set_bind_group(0, &target.blit_group, &[]);
+            render_pass.draw(0..3, 0..1);
+        }
+    }
+}
+
+/// Result of [`show_viewport`].
+pub struct ViewportResponse {
+    pub response: egui::Response,
+    /// World-space ray `(origin, unit direction)` under the pointer.
+    pub pointer_ray: Option<(Vec3, Vec3)>,
+}
+
+impl ViewportResponse {
+    /// Visible surface under the pointer.
+    pub fn pick(&self, assembly: &Assembly, options: &RenderOptions) -> Option<PickHit> {
+        let (origin, dir) = self.pointer_ray?;
+        pick_visible_surface(assembly, options, origin, dir)
+    }
+}
+
+/// Fills the available space with the 3D view and applies camera input: drag to orbit, drag with
+/// the secondary or middle button or with Shift to pan, scroll or pinch to zoom.
+pub fn show_viewport(
+    ui: &mut egui::Ui,
+    assembly: &Arc<Assembly>,
+    camera: &mut OrbitCamera,
+    options: &RenderOptions,
+) -> ViewportResponse {
+    let (rect, response) =
+        ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+    let drag = response.drag_delta();
+    if drag != egui::Vec2::ZERO {
+        let pan = response.dragged_by(egui::PointerButton::Secondary)
+            || response.dragged_by(egui::PointerButton::Middle)
+            || ui.input(|i| i.modifiers.shift);
+        if pan {
+            camera.pan_in_viewport(drag.x, drag.y, rect.height());
+        } else {
+            camera.orbit(drag.x, drag.y);
+        }
+    }
+    if response.hovered() {
+        let zoom = ui.input(|i| i.zoom_delta() * (i.smooth_scroll_delta().y * 0.003).exp());
+        if zoom != 1.0 {
+            camera.zoom(zoom);
+        }
+    }
+    let callback = ViewportCallback::new(response.id, assembly.clone(), *camera, options.clone());
+    ui.painter().add(callback.into_shape(rect));
+
+    let pointer = response
+        .hover_pos()
+        .or_else(|| response.interact_pointer_pos());
+    ViewportResponse {
+        pointer_ray: pointer.map(|pos| pointer_ray(camera, rect, pos)),
+        response,
+    }
+}
+
+/// World-space ray `(origin, unit direction)` through `pos` in a viewport covering `rect`.
+pub fn pointer_ray(camera: &OrbitCamera, rect: egui::Rect, pos: egui::Pos2) -> (Vec3, Vec3) {
+    let offset = (pos - rect.center()) / (0.5 * rect.size());
+    camera.ray_from_ndc(offset.x, -offset.y, rect.aspect_ratio())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::visible_bounds;
+    use crate::geometry::test_support::*;
+    use crate::offscreen::{Gpu, Image, OffscreenRenderer};
+    use anvil_core::Aabb3;
+    use eframe::egui_wgpu::Renderer;
+
+    const RED: [f32; 4] = [0.9, 0.1, 0.1, 1.0];
+    const GREEN: [f32; 4] = [0.1, 0.8, 0.1, 1.0];
+    const SCREEN: [u32; 2] = [400, 300];
+
+    fn cube(color: [f32; 4]) -> Arc<Assembly> {
+        Arc::new(assembly(vec![part(
+            "cube",
+            box_mesh([0.0; 3], [20.0; 3]),
+            color,
+        )]))
+    }
+
+    /// An egui app without a window that shows only the viewport.
+    struct App<'a> {
+        gpu: &'a Gpu,
+        ctx: egui::Context,
+        egui: Renderer,
+        camera: OrbitCamera,
+        options: RenderOptions,
+    }
+
+    impl<'a> App<'a> {
+        fn new(gpu: &'a Gpu, bounds: &Aabb3) -> Self {
+            let format = wgpu::TextureFormat::Rgba8Unorm;
+            let mut egui = Renderer::new(&gpu.device, format, RendererOptions::default());
+            egui.callback_resources.insert(ViewportRenderer::new(
+                &gpu.device,
+                format,
+                RendererOptions::default(),
+            ));
+            let mut camera = OrbitCamera::default();
+            camera.fit_bounds(bounds);
+            Self {
+                gpu,
+                ctx: egui::Context::default(),
+                egui,
+                camera,
+                options: RenderOptions::default(),
+            }
+        }
+
+        fn frame(
+            &mut self,
+            assembly: &Arc<Assembly>,
+            events: Vec<egui::Event>,
+        ) -> (Image, Option<PickHit>) {
+            let size = egui::vec2(SCREEN[0] as f32, SCREEN[1] as f32);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            };
+            let mut hit = None;
+            let mut output = self.ctx.clone().run_ui(input, |ui| {
+                let view = show_viewport(ui, assembly, &mut self.camera, &self.options);
+                hit = view.pick(assembly, &self.options);
+            });
+
+            let Gpu { device, queue, .. } = self.gpu;
+            for (id, deltas) in &output.textures_delta.set {
+                for delta in deltas {
+                    self.egui.update_texture(device, queue, *id, delta);
+                }
+            }
+            output.textures_delta.clear();
+            let jobs = self.ctx.tessellate(output.shapes, 1.0);
+            let screen = ScreenDescriptor {
+                size_in_pixels: SCREEN,
+                pixels_per_point: 1.0,
+            };
+            let mut encoder = device.create_command_encoder(&Default::default());
+            self.egui
+                .update_buffers(device, queue, &mut encoder, &jobs, &screen);
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: SCREEN[0],
+                    height: SCREEN[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = target.create_view(&Default::default());
+            let mut pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations::default(),
+                    })],
+                    ..Default::default()
+                })
+                .forget_lifetime();
+            self.egui.render(&mut pass, &jobs, &screen);
+            drop(pass);
+            (self.gpu.submit_and_read(encoder, &target).unwrap(), hit)
+        }
+    }
+
+    /// Color on the top face of the cube, clear of the feature lines that meet in the center.
+    fn top_face(image: &Image) -> [u8; 3] {
+        let [width, height] = image.size;
+        let start = (((height / 2 - 30) * width + width / 2) * 3) as usize;
+        image.pixels[start..start + 3].try_into().unwrap()
+    }
+
+    #[test]
+    fn viewport_draws_picks_and_orbits_inside_egui() {
+        let red = cube(RED);
+        let bounds = visible_bounds(&red, &RenderOptions::default());
+        OffscreenRenderer::new()
+            .with_gpu(|gpu| {
+                let mut app = App::new(gpu, &bounds);
+                let middle = egui::pos2(200.0, 150.0);
+                let button = |pos, pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                };
+
+                app.frame(&red, vec![egui::Event::PointerMoved(middle)]);
+                let (image, hit) = app.frame(&red, vec![]);
+                let [r, g, b] = top_face(&image);
+                assert!(r > 200 && r > g + 100 && r > b + 100, "{r} {g} {b}");
+                let hit = hit.expect("the pointer is over the cube");
+                assert_eq!(hit.part_name, "cube");
+                // The iso camera aims at the center of the cube, through its near corner.
+                let corner = Vec3::new(20.0, 0.0, 20.0);
+                assert!(Vec3::from(hit.point_mm).distance(corner) < 0.5, "{hit:?}");
+
+                let (repeated, _) = app.frame(&red, vec![]);
+                assert!(
+                    image.pixels == repeated.pixels,
+                    "an idle view keeps its image"
+                );
+
+                let (image, _) = app.frame(&cube(GREEN), vec![]);
+                let [r, g, _] = top_face(&image);
+                assert!(
+                    g > r + 60,
+                    "a new assembly replaces the old one, got {r} {g}"
+                );
+
+                let before = app.camera;
+                app.frame(&red, vec![button(middle, true)]);
+                let moved = middle + egui::vec2(60.0, 0.0);
+                app.frame(&red, vec![egui::Event::PointerMoved(moved)]);
+                app.frame(&red, vec![button(moved, false)]);
+                assert!(app.camera.yaw < before.yaw - 0.1, "dragging orbits");
+                assert_eq!(app.camera.target, before.target);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn pointer_rays_follow_screen_orientation() {
+        let camera = OrbitCamera::default();
+        let rect = egui::Rect::from_min_size(egui::pos2(50.0, 20.0), egui::vec2(300.0, 200.0));
+        let (right, up, back) = camera.basis();
+        let (_, dir) = pointer_ray(&camera, rect, rect.center());
+        assert!(dir.distance(-back) < 1e-5);
+        let (_, dir) = pointer_ray(&camera, rect, rect.right_top());
+        assert!(dir.dot(right) > 0.1 && dir.dot(up) > 0.1);
+    }
+}

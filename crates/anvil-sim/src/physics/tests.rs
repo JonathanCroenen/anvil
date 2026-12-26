@@ -1,0 +1,716 @@
+use super::*;
+use crate::test_meshes::{
+    assembly, box_mesh, cylinder_mesh, gear, joint, part, part_at, u_channel_mesh,
+};
+use anvil_core::{ColliderHint, Part};
+
+fn push(target: &str, dir: [f32; 3], force_n: f32) -> PushDef {
+    PushDef {
+        target: target.into(),
+        point: None,
+        dir,
+        force_n,
+        start_s: 0.3,
+        duration_s: 0.5,
+    }
+}
+
+fn motion<'a>(result: &'a SimResult, name: &str) -> &'a PartMotionSummary {
+    result
+        .part_summaries
+        .iter()
+        .find(|p| p.name == name)
+        .unwrap()
+}
+
+/// 20 x 20 x 100 mm block, 50 g.
+fn tall_block() -> Part {
+    let mut block = part("block", box_mesh([-10.0, -10.0, 0.0], [10.0, 10.0, 100.0]));
+    block.stats.mass_g = 50.0;
+    block
+}
+
+/// 120 x 120 x 20 mm slab, 1.5 kg.
+fn wide_base() -> Part {
+    let mut base = part("base", box_mesh([-60.0, -60.0, 0.0], [60.0, 60.0, 20.0]));
+    base.stats.mass_g = 1500.0;
+    base
+}
+
+fn mechanism_test() -> SimTestDef {
+    SimTestDef {
+        gravity: false,
+        ground_plane: false,
+        duration_s: 2.0,
+        ..SimTestDef::default()
+    }
+}
+
+/// Two cylinders on hinges, the first driven at `speed` rad/s, coupled at `ratio`.
+fn coupled_cylinders(ratio: f32, speed: f32) -> Assembly {
+    let mesh = |r| cylinder_mesh(r, 0.0, 8.0, 48);
+    let mut drive_shaft = joint("drive_shaft", JointKind::Revolute, "ground", "drive");
+    drive_shaft.motor_velocity = Some(speed);
+    drive_shaft.motor_max_force = Some(2.0);
+    let mut driven_shaft = joint("driven_shaft", JointKind::Revolute, "ground", "driven");
+    driven_shaft.anchor = [30.5, 0.0, 0.0];
+    let mut mesh_joint = joint("mesh", JointKind::Gear, "drive", "driven");
+    mesh_joint.gear_ratio = Some(ratio);
+    assembly(
+        vec![
+            part("drive", mesh(10.0)),
+            part_at("driven", mesh(20.0), [30.5, 0.0, 0.0]),
+        ],
+        vec![drive_shaft, driven_shaft, mesh_joint],
+    )
+}
+
+/// A 16:24 involute pair, meshing at its pitch circles, driven at half a turn per second.
+fn gear_pair(backlash_mm: f32) -> Assembly {
+    let mut driven = gear("driven", 24, 2.0, 8.0, 180.0 + 180.0 / 24.0, backlash_mm);
+    driven.initial_pose.position = [40.0, 0.0, 0.0];
+    driven.recompute_stats();
+    let mut scene = coupled_cylinders(-16.0 / 24.0, std::f32::consts::PI);
+    scene.parts = vec![gear("drive", 16, 2.0, 8.0, 0.0, backlash_mm), driven];
+    scene.joints[1].anchor = [40.0, 0.0, 0.0];
+    scene
+}
+
+#[test]
+fn tall_block_tips_and_wide_base_does_not() {
+    for (part, expect_tip) in [(tall_block(), true), (wide_base(), false)] {
+        let name = part.name.clone();
+        let test = SimTestDef {
+            pushes: vec![push(&name, [1.0, 0.0, 0.0], 2.0)],
+            ..SimTestDef::default()
+        };
+        let result = run_simulation(&assembly(vec![part], vec![]), None, Some(test)).unwrap();
+        let block = motion(&result, &name);
+        assert_eq!(block.tipped, expect_tip, "{}", result.summary);
+        assert_eq!(result.passed, !expect_tip, "{}", result.summary);
+        if expect_tip {
+            assert!(block.max_tilt_deg > 80.0, "{block:?}");
+        } else {
+            assert!(block.max_tilt_deg < 1.0, "{block:?}");
+        }
+    }
+}
+
+#[test]
+fn resting_block_stays_put() {
+    let result = run_simulation(&assembly(vec![tall_block()], vec![]), None, None).unwrap();
+    let block = motion(&result, "block");
+    assert!(result.passed, "{}", result.summary);
+    assert!(block.max_displacement_mm < 0.1, "{block:?}");
+    assert!(block.total_rotation_deg < 0.2, "{block:?}");
+    assert!((30..=60).contains(&result.keyframes.len()));
+    assert_eq!(result.keyframes[0].time_s, 0.0);
+    assert!((result.keyframes.last().unwrap().time_s - result.duration_s).abs() < 1e-4);
+}
+
+#[test]
+fn tip_sweep_separates_safe_from_tipping_forces() {
+    // Statically the block tips once F * 50 mm exceeds 0.49 N * 10 mm, i.e. just below 0.1 N.
+    let test = SimTestDef {
+        pushes: vec![push("block", [1.0, 0.0, 0.0], 0.05)],
+        sweep_forces_n: Some(vec![0.05, 0.08, 0.5, 2.0]),
+        ..SimTestDef::default()
+    };
+    let result = run_simulation(&assembly(vec![tall_block()], vec![]), None, Some(test)).unwrap();
+    let tipped: Vec<bool> = result.tip_sweep.iter().map(|e| e.tipped).collect();
+    assert_eq!(tipped, [false, false, true, true], "{:?}", result.tip_sweep);
+    assert!(result.passed, "the gentle main push must not fail the test");
+    assert!(
+        result.summary.contains("tips at 0.5 N"),
+        "{}",
+        result.summary
+    );
+}
+
+#[test]
+fn round_post_tips_at_its_static_limit_in_every_direction() {
+    // 0.981 N * 20 mm / 70 mm = 0.28 N, slightly less for a suddenly applied push.
+    let mut post = part("post", cylinder_mesh(20.0, 0.0, 80.0, 48));
+    post.stats.mass_g = 100.0;
+    let cylinder = ColliderHint::Cylinder {
+        half_height: 40.0,
+        radius: 20.0,
+    };
+    for hint in [ColliderHint::ConvexHull, cylinder] {
+        post.collider_hint = hint;
+        for dir in [[1.0, 0.0, 0.0], [-0.7, 0.7, 0.0], [0.38, -0.92, 0.0]] {
+            let mut high = push("post", dir, 0.0);
+            high.point = Some([0.0, 0.0, 70.0]);
+            let test = SimTestDef {
+                pushes: vec![high],
+                sweep_forces_n: Some(vec![0.0, 0.25, 0.31]),
+                check_interference: false,
+                ..SimTestDef::default()
+            };
+            let scene = assembly(vec![post.clone()], vec![]);
+            let sweep = run_simulation(&scene, None, Some(test)).unwrap().tip_sweep;
+            let tipped: Vec<bool> = sweep.iter().map(|e| e.tipped).collect();
+            assert_eq!(tipped, [false, false, true], "{dir:?} {sweep:?}");
+        }
+    }
+}
+
+#[test]
+fn sliding_block_stops_without_tripping() {
+    // Friction at the floor acts 35 mm below the center of mass, which sits 20 mm inside the
+    // edges: the block only trips above a friction coefficient of 0.57.
+    let mut block = part("block", box_mesh([-20.0, -20.0, 0.0], [20.0, 20.0, 70.0]));
+    block.stats.mass_g = 100.0;
+    block.material.friction = 0.45;
+    let test = SimTestDef {
+        pushes: vec![push("block", [0.0, 1.0, 0.0], 1.0)],
+        sweep_forces_n: Some(vec![0.6, 0.8, 1.0, 1.5, 2.0]),
+        ground_friction: 0.45,
+        check_interference: false,
+        ..SimTestDef::default()
+    };
+    let result = run_simulation(&assembly(vec![block], vec![]), None, Some(test)).unwrap();
+    let slid = |i: usize| result.tip_sweep[i].max_displacement_mm;
+    assert!(slid(0) > 10.0 && slid(4) > 500.0, "{:?}", result.tip_sweep);
+    assert!(
+        result.tip_sweep.iter().all(|e| !e.tipped),
+        "{:?}",
+        result.tip_sweep
+    );
+}
+
+#[test]
+fn sweep_without_pushes_targets_the_free_part() {
+    let test = SimTestDef {
+        sweep_forces_n: Some(vec![0.05, 2.0]),
+        ..SimTestDef::default()
+    };
+    let result = run_simulation(&assembly(vec![tall_block()], vec![]), None, Some(test)).unwrap();
+    assert!(!result.tip_sweep[0].tipped && result.tip_sweep[1].tipped);
+}
+
+#[test]
+fn push_at_a_point_turns_the_part() {
+    let mut slab = wide_base();
+    slab.stats.mass_g = 100.0;
+    let mut off_center = push("base", [0.0, 1.0, 0.0], 3.0);
+    off_center.point = Some([55.0, 0.0, 10.0]);
+    let test = SimTestDef {
+        pushes: vec![off_center],
+        ground_friction: 0.1,
+        ..SimTestDef::default()
+    };
+    let result = run_simulation(&assembly(vec![slab], vec![]), None, Some(test)).unwrap();
+    assert!(motion(&result, "base").total_rotation_deg > 5.0);
+}
+
+#[test]
+fn coupled_cylinders_turn_at_the_exact_ratio() {
+    let speed = std::f32::consts::PI;
+    for ratio in [-0.5, -2.0, 1.5] {
+        let scene = coupled_cylinders(ratio, speed);
+        let result = run_simulation(&scene, None, Some(mechanism_test())).unwrap();
+        let drive = motion(&result, "drive").total_rotation_deg;
+        let driven = motion(&result, "driven").total_rotation_deg;
+        assert!((drive - 360.0).abs() < 2.0, "ratio {ratio}: {drive}");
+        assert!(
+            (driven - 360.0 * ratio.abs()).abs() < 3.0,
+            "ratio {ratio}: {driven}"
+        );
+        assert!(result.passed, "{}", result.summary);
+
+        let mut sim = LiveSim::new(&scene, mechanism_test()).unwrap();
+        for _ in 0..60 {
+            sim.step(1.0 / 60.0);
+        }
+        let omega = |i: usize| sim.world.bodies[sim.bodies[i]].angvel().z;
+        assert!((omega(0) - speed).abs() < 1e-2, "{}", omega(0));
+        assert!((omega(1) - ratio * omega(0)).abs() < 1e-3, "{}", omega(1));
+    }
+}
+
+#[test]
+fn small_pinion_spins_up_a_heavy_gear_without_lag() {
+    let mut scene = coupled_cylinders(-0.1, 10.0);
+    scene.parts[1] = part_at(
+        "driven",
+        cylinder_mesh(100.0, 0.0, 8.0, 48),
+        [110.5, 0.0, 0.0],
+    );
+    scene.joints[1].anchor = [110.5, 0.0, 0.0];
+    let result = run_simulation(&scene, None, Some(mechanism_test())).unwrap();
+    let expected = 20.0_f32.to_degrees();
+    let drive = motion(&result, "drive").total_rotation_deg;
+    assert!(
+        (drive / expected - 1.0).abs() < 0.01,
+        "{drive} vs {expected}"
+    );
+}
+
+#[test]
+fn weak_motor_accelerates_the_reflected_inertia() {
+    let torque = 1.0e-5;
+    let mut scene = coupled_cylinders(-1.0, 1000.0);
+    scene.parts[1] = part_at(
+        "driven",
+        cylinder_mesh(10.0, 0.0, 8.0, 48),
+        [30.5, 0.0, 0.0],
+    );
+    scene.joints[0].motor_max_force = Some(torque);
+    let mut sim = LiveSim::new(&scene, mechanism_test()).unwrap();
+    for _ in 0..60 {
+        sim.step(1.0 / 240.0);
+    }
+    let inertia = sim.plan.parts[0].mass.inertia.z_axis.z as f32;
+    let expected = torque * 0.25 / (2.0 * inertia);
+    let omega = sim.world.bodies[sim.bodies[0]].angvel().z;
+    assert!(
+        (omega / expected - 1.0).abs() < 0.02,
+        "{omega} vs {expected}"
+    );
+}
+
+#[test]
+fn hybrid_gears_keep_their_clearance() {
+    let scene = gear_pair(0.2);
+    let test = SimTestDef {
+        min_clearance_mm: 0.05,
+        ..mechanism_test()
+    };
+    let result = run_simulation(&scene, None, Some(test)).unwrap();
+    assert!(result.passed, "{}", result.summary);
+    assert!(result.interference_events.is_empty(), "{}", result.summary);
+    let clearance = result.min_observed_clearance_mm.unwrap();
+    assert!((0.05..0.25).contains(&clearance), "{clearance}");
+}
+
+#[test]
+fn wrong_gear_ratio_is_reported_as_jamming() {
+    let mut scene = gear_pair(0.2);
+    scene.joints[2].gear_ratio = Some(-0.5);
+    let result = run_simulation(&scene, None, Some(mechanism_test())).unwrap();
+    assert!(!result.passed);
+    assert!(result.min_observed_clearance_mm.unwrap() < -0.5);
+    assert!(result.summary.contains("overlap"), "{}", result.summary);
+}
+
+#[test]
+fn full_contact_teeth_drive_each_other() {
+    let test = SimTestDef {
+        contact_mode: ContactMode::FullContact,
+        ..mechanism_test()
+    };
+    let result = run_simulation(&gear_pair(0.2), None, Some(test)).unwrap();
+    let drive = motion(&result, "drive").total_rotation_deg;
+    let driven = motion(&result, "driven").total_rotation_deg;
+    assert!((drive - 360.0).abs() < 3.0, "{drive}");
+    assert!((driven - 240.0).abs() < 3.0, "{driven}");
+    assert!(result.passed, "{}", result.summary);
+    assert!(
+        result.min_observed_clearance_mm.unwrap() > -0.05,
+        "{}",
+        result.summary
+    );
+}
+
+#[test]
+fn rack_follows_its_pinion() {
+    let mut shaft = joint("shaft", JointKind::Revolute, "ground", "pinion");
+    shaft.motor_velocity = Some(2.0);
+    let mut rail = joint("rail", JointKind::Prismatic, "ground", "rack");
+    rail.axis = [1.0, 0.0, 0.0];
+    let mut mesh = joint("mesh", JointKind::RackAndPinion, "pinion", "rack");
+    mesh.gear_ratio = Some(12.0);
+    let parts = vec![
+        part("pinion", cylinder_mesh(12.0, 0.0, 8.0, 48)),
+        part("rack", box_mesh([-40.0, -20.0, 0.0], [40.0, -12.5, 8.0])),
+    ];
+    let mut scene = assembly(parts, vec![shaft, rail, mesh]);
+    for swapped in [false, true] {
+        if swapped {
+            scene.joints[2].parent = "rack".into();
+            scene.joints[2].child = "pinion".into();
+        }
+        let result = run_simulation(&scene, None, Some(mechanism_test())).unwrap();
+        let rack = motion(&result, "rack").final_pose.position;
+        assert!((rack[0] - 48.0).abs() < 0.5, "{rack:?}");
+        assert!(rack[1].abs() < 0.05 && rack[2].abs() < 0.05, "{rack:?}");
+    }
+}
+
+/// A pinion that lifts a 10 g rack with a payload of the given mass standing on top, at 10 mm/s.
+fn rack_lift(payload_g: f32) -> Assembly {
+    let mut shaft = joint("shaft", JointKind::Revolute, "ground", "pinion");
+    shaft.anchor = [-12.0, 0.0, 0.0];
+    shaft.axis = [0.0, 1.0, 0.0];
+    shaft.motor_velocity = Some(1.0);
+    let rail = joint("rail", JointKind::Prismatic, "ground", "rack");
+    let mut mesh = joint("mesh", JointKind::RackAndPinion, "pinion", "rack");
+    mesh.axis = [0.0, 1.0, 0.0];
+    mesh.gear_ratio = Some(10.0);
+    let mut payload = part("payload", box_mesh([1.0, -4.0, 40.0], [9.0, 4.0, 50.0]));
+    payload.stats.mass_g = payload_g;
+    payload.is_payload = true;
+    let parts = vec![
+        part("pinion", box_mesh([-22.0, -4.0, -5.0], [-2.0, 4.0, 5.0])),
+        part("rack", box_mesh([0.0, -5.0, -40.0], [10.0, 5.0, 40.0])),
+        payload,
+    ];
+    assembly(parts, vec![shaft, rail, mesh])
+}
+
+/// Two seconds under gravity without a floor or interference checks.
+fn lifting_test() -> SimTestDef {
+    SimTestDef {
+        ground_plane: false,
+        duration_s: 2.0,
+        check_interference: false,
+        ..SimTestDef::default()
+    }
+}
+
+#[test]
+fn rack_lifts_a_payload_much_heavier_than_itself() {
+    for payload_g in [10.0, 200.0, 1000.0] {
+        let result = run_simulation(&rack_lift(payload_g), None, Some(lifting_test())).unwrap();
+        for name in ["rack", "payload"] {
+            let height = motion(&result, name).final_pose.position[2];
+            assert!(
+                (height - 20.0).abs() < 0.5,
+                "{name}, {payload_g} g: {height}"
+            );
+        }
+    }
+}
+
+#[test]
+fn overloaded_rack_gives_way() {
+    // 2 N of payload on a pinion that can push 0.5 N.
+    let mut scene = rack_lift(200.0);
+    scene.joints[0].motor_max_force = Some(0.005);
+    let result = run_simulation(&scene, None, Some(lifting_test())).unwrap();
+    let height = motion(&result, "rack").final_pose.position[2];
+    assert!(height < -100.0, "{height}");
+}
+
+/// A horizontal 80 mm arm on a hinge at the origin with a tip of the given mass welded to its end,
+/// raised at `speed` rad/s.
+fn arm(parent: &str, tip_g: f32, speed: f32) -> (Vec<Part>, Vec<JointDef>) {
+    let mut hinge = joint("hinge", JointKind::Revolute, parent, "arm");
+    hinge.axis = [0.0, -1.0, 0.0];
+    hinge.motor_velocity = Some(speed);
+    let mut tip = part("tip", box_mesh([80.0, -5.0, -5.0], [90.0, 5.0, 5.0]));
+    tip.stats.mass_g = tip_g;
+    let beam = part("arm", box_mesh([0.0, -5.0, -5.0], [80.0, 5.0, 5.0]));
+    let glue = joint("glue", JointKind::Fixed, "arm", "tip");
+    (vec![beam, tip], vec![hinge, glue])
+}
+
+#[test]
+fn motor_raises_an_off_center_arm_at_its_set_speed() {
+    for tip_g in [5.0, 50.0, 500.0] {
+        let (parts, joints) = arm("ground", tip_g, 1.0);
+        let result = run_simulation(&assembly(parts, joints), None, Some(lifting_test())).unwrap();
+        let turned = motion(&result, "arm").total_rotation_deg;
+        let expected = 2.0_f32.to_degrees();
+        assert!(
+            (turned - expected).abs() < 1.0,
+            "{tip_g} g: {turned} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn weak_motor_cannot_hold_a_heavy_arm() {
+    // 50 g at 85 mm need 0.042 N·m.
+    for (torque, holds) in [(0.1, true), (0.02, false)] {
+        let (parts, mut joints) = arm("ground", 50.0, 0.0);
+        joints[0].motor_max_force = Some(torque);
+        let result = run_simulation(&assembly(parts, joints), None, Some(lifting_test())).unwrap();
+        let turned = motion(&result, "arm").total_rotation_deg;
+        assert_eq!(turned < 0.5, holds, "{torque} N·m: {turned}");
+    }
+}
+
+#[test]
+fn crane_tips_a_base_that_is_too_light() {
+    // Arm and tip act 30 and 75 mm outside the base, whose own weight sits 40 mm inside: 120 g
+    // balance them.
+    for (base_g, expect_tip) in [(140.0, false), (100.0, true)] {
+        let (mut parts, joints) = arm("base", 60.0, 0.0);
+        let mut base = part("base", box_mesh([-70.0, -20.0, -60.0], [10.0, 20.0, -50.0]));
+        base.stats.mass_g = base_g;
+        parts.push(base);
+        let test = SimTestDef {
+            check_interference: false,
+            duration_s: 1.5,
+            ..SimTestDef::default()
+        };
+        let result = run_simulation(&assembly(parts, joints), None, Some(test)).unwrap();
+        let base = motion(&result, "base");
+        assert_eq!(base.tipped, expect_tip, "{base_g} g: {base:?}");
+        if !expect_tip {
+            assert!(base.max_tilt_deg < 0.5, "{base:?}");
+        }
+    }
+}
+
+#[test]
+fn four_bar_linkage_turns_and_stays_closed() {
+    // Crank-rocker in the XZ plane, starting with the crank upright.
+    let (a, b, d) = ([0.0, 0.0], [0.0, 15.0], [60.0, 0.0]);
+    let c: [f32; 2] = [48.372, 27.646];
+    let link = |name: &str, from: [f32; 2], to: [f32; 2], y: f32| {
+        let (dx, dz) = (to[0] - from[0], to[1] - from[1]);
+        let mesh = box_mesh([0.0, y, -2.0], [dx.hypot(dz), y + 4.0, 2.0]);
+        let mut link = part(name, mesh);
+        link.initial_pose = Pose::from_pos_euler_deg(
+            [from[0], 0.0, from[1]],
+            [0.0, -dz.atan2(dx).to_degrees(), 0.0],
+        );
+        link
+    };
+    let hinge = |parent: &str, child: &str, at: [f32; 2]| {
+        let mut hinge = joint(
+            &format!("{parent}-{child}"),
+            JointKind::Revolute,
+            parent,
+            child,
+        );
+        hinge.anchor = [at[0], 0.0, at[1]];
+        hinge.axis = [0.0, 1.0, 0.0];
+        hinge
+    };
+    let mut joints = vec![
+        hinge("ground", "crank", a),
+        hinge("crank", "coupler", b),
+        hinge("ground", "rocker", d),
+        hinge("rocker", "coupler", c),
+    ];
+    joints[0].motor_velocity = Some(std::f32::consts::PI);
+    let parts = vec![
+        link("crank", a, b, 0.0),
+        link("coupler", b, c, 5.0),
+        link("rocker", d, c, 0.0),
+    ];
+    let result = run_simulation(&assembly(parts, joints), None, Some(lifting_test())).unwrap();
+    let turned = motion(&result, "crank").total_rotation_deg;
+    assert!((turned - 360.0).abs() < 2.0, "{turned}");
+    for frame in &result.keyframes {
+        let end = |name: &str, length: f32| {
+            pose_mm(&frame.poses[name]).transform_point(Vector::new(length, 0.0, 0.0))
+        };
+        let gap = (end("coupler", 50.0) - end("rocker", 30.0)).length();
+        assert!(gap < 0.2, "{gap} mm at {} s", frame.time_s);
+    }
+}
+
+#[test]
+fn planetary_stage_reduces_through_its_carrier() {
+    // Sun 12, planet 12, fixed ring 36 teeth: the carrier turns at 12 / (12 + 36) of the sun.
+    let disc = |r| cylinder_mesh(r, 0.0, 5.0, 32);
+    let mut ring = part_at("ring", disc(5.0), [0.0, 0.0, 40.0]);
+    ring.fixed = true;
+    let parts = vec![
+        part("sun", disc(12.0)),
+        part_at("carrier", disc(20.0), [0.0, 0.0, 10.0]),
+        part_at("planet", disc(12.0), [24.0, 0.0, 0.0]),
+        ring,
+    ];
+    let mut sun_shaft = joint("sun_shaft", JointKind::Revolute, "ground", "sun");
+    sun_shaft.motor_velocity = Some(4.0);
+    let carrier_shaft = joint("carrier_shaft", JointKind::Revolute, "ground", "carrier");
+    let mut pin = joint("pin", JointKind::Revolute, "carrier", "planet");
+    pin.anchor = [24.0, 0.0, 0.0];
+    let mut inner = joint("inner", JointKind::Gear, "sun", "planet");
+    inner.gear_ratio = Some(-1.0);
+    let mut outer = joint("outer", JointKind::Gear, "planet", "ring");
+    outer.gear_ratio = Some(12.0 / 36.0);
+    let test = SimTestDef {
+        check_interference: false,
+        ..mechanism_test()
+    };
+    let scene = assembly(parts, vec![sun_shaft, carrier_shaft, pin, inner, outer]);
+    let result = run_simulation(&scene, None, Some(test)).unwrap();
+    let turned = |name: &str| motion(&result, name).total_rotation_deg;
+    assert!(
+        (turned("sun") - 8.0_f32.to_degrees()).abs() < 5.0,
+        "{}",
+        turned("sun")
+    );
+    let ratio = turned("carrier") / turned("sun");
+    assert!((ratio - 0.25).abs() < 0.01, "{ratio}");
+}
+
+#[test]
+fn coupling_without_a_shaft_is_an_error() {
+    let mut scene = coupled_cylinders(-1.0, 1.0);
+    scene.joints.remove(1);
+    let error = run_simulation(&scene, None, Some(mechanism_test())).unwrap_err();
+    let text = error.to_string();
+    assert!(
+        text.contains("driven") && text.contains("revolute"),
+        "{text}"
+    );
+}
+
+#[test]
+fn hinge_and_slider_respect_limits() {
+    let mut hinge = joint("hinge", JointKind::Revolute, "ground", "arm");
+    hinge.limits = Some([-0.5, 0.5]);
+    hinge.motor_velocity = Some(2.0);
+    hinge.motor_max_force = Some(0.05);
+    let mut slide = joint("slide", JointKind::Prismatic, "ground", "sled");
+    slide.anchor = [0.0, 100.0, 0.0];
+    slide.axis = [1.0, 0.0, 0.0];
+    slide.limits = Some([0.0, 15.0]);
+    slide.motor_velocity = Some(20.0);
+    slide.motor_max_force = Some(5.0);
+    let parts = vec![
+        part("arm", box_mesh([0.0, -2.0, 0.0], [40.0, 2.0, 4.0])),
+        part("sled", box_mesh([0.0, 90.0, 0.0], [20.0, 110.0, 10.0])),
+    ];
+    let result = run_simulation(
+        &assembly(parts, vec![hinge, slide]),
+        None,
+        Some(mechanism_test()),
+    )
+    .unwrap();
+    let arm = motion(&result, "arm");
+    assert!(
+        (arm.total_rotation_deg - 0.5_f32.to_degrees()).abs() < 1.0,
+        "{arm:?}"
+    );
+    assert!(!arm.tipped);
+    let sled = motion(&result, "sled").final_pose.position;
+    assert!((sled[0] - 15.0).abs() < 0.2, "{sled:?}");
+}
+
+#[test]
+fn spherical_joint_swings_and_fixed_joint_holds() {
+    let mut ball = joint("ball", JointKind::Spherical, "ground", "bob");
+    ball.anchor = [0.0, 0.0, 100.0];
+    let glue = joint("glue", JointKind::Fixed, "bob", "tag");
+    let parts = vec![
+        part("bob", box_mesh([50.0, -5.0, 95.0], [60.0, 5.0, 105.0])),
+        part("tag", box_mesh([60.0, -5.0, 95.0], [65.0, 5.0, 105.0])),
+    ];
+    let test = SimTestDef {
+        ground_plane: false,
+        duration_s: 1.0,
+        ..SimTestDef::default()
+    };
+    let result = run_simulation(&assembly(parts, vec![ball, glue]), None, Some(test)).unwrap();
+    let bob = motion(&result, "bob");
+    assert!(bob.max_displacement_mm > 40.0 && !bob.tipped, "{bob:?}");
+    for frame in &result.keyframes {
+        let (bob, tag) = (frame.poses["bob"], frame.poses["tag"]);
+        let drift = vector(bob.position) - vector(tag.position);
+        assert!(drift.length() < 0.2, "{drift:?}");
+    }
+}
+
+#[test]
+fn payload_rests_in_a_concave_stand() {
+    let stand = part("stand", u_channel_mesh());
+    let mut payload = part("payload", box_mesh([-12.0, -10.0, 6.0], [12.0, 10.0, 20.0]));
+    payload.is_payload = true;
+    let result = run_simulation(&assembly(vec![stand, payload], vec![]), None, None).unwrap();
+    assert!(result.passed, "{}", result.summary);
+    assert!(result.interference_events.is_empty());
+    let rest = motion(&result, "payload").final_pose.position[2];
+    assert!(
+        (rest + 1.0).abs() < 0.2,
+        "payload should settle on the floor: {rest}"
+    );
+}
+
+#[test]
+fn overlapping_payload_is_reported() {
+    let mut stand = part("stand", u_channel_mesh());
+    stand.fixed = true;
+    let payload = part("payload", box_mesh([-12.0, -10.0, 3.0], [12.0, 10.0, 20.0]));
+    let result = run_simulation(&assembly(vec![stand, payload], vec![]), None, None).unwrap();
+    assert!(!result.passed);
+    let first = &result.interference_events[0];
+    assert!(
+        first.time_s == 0.0 && first.signed_distance_mm < -1.5,
+        "{first:?}"
+    );
+}
+
+#[test]
+fn separate_axle_does_not_fight_the_hinge() {
+    let mut axle = part("axle", cylinder_mesh(3.0, -5.0, 15.0, 32));
+    axle.fixed = true;
+    let mut wheel = gear("wheel", 16, 2.0, 8.0, 0.0, 0.1);
+    // The convex hub of the collider fills the bore around the axle.
+    assert!(matches!(
+        wheel.collider_hint,
+        ColliderHint::CompoundConvex(_)
+    ));
+    wheel.initial_pose.position = [0.0, 0.0, 1.0];
+    let mut hinge = joint("hinge", JointKind::Revolute, "ground", "wheel");
+    hinge.motor_velocity = Some(3.0);
+    let test = SimTestDef {
+        check_interference: false,
+        ..mechanism_test()
+    };
+    let result = run_simulation(&assembly(vec![axle, wheel], vec![hinge]), None, Some(test));
+    let turned = motion(&result.unwrap(), "wheel").total_rotation_deg;
+    assert!((turned - 6.0_f32.to_degrees()).abs() < 5.0, "{turned}");
+}
+
+#[test]
+fn live_sim_pokes_and_resets() {
+    let scene = assembly(vec![tall_block()], vec![]);
+    let mut sim = run_live_stepper(&scene, None, None).unwrap();
+    let start = sim.current_poses()["block"];
+    assert!(!sim.apply_poke("nope", [0.0; 3], [1.0, 0.0, 0.0]));
+    for _ in 0..10 {
+        assert!(sim.apply_poke("block", [-10.0, 0.0, 90.0], [1.0, 0.0, 0.0]));
+        sim.step(1.0 / 60.0);
+    }
+    assert!((sim.time_s() - 10.0 / 60.0).abs() < 1e-5);
+    for _ in 0..60 {
+        sim.step(1.0 / 60.0);
+    }
+    assert!(sim.motion_summaries()[0].max_tilt_deg > 80.0);
+
+    sim.reset();
+    assert_eq!(sim.time_s(), 0.0);
+    let pose = sim.current_poses()["block"];
+    assert_eq!(pose.position, start.position);
+    assert_eq!(sim.motion_summaries()[0].max_tilt_deg, 0.0);
+    sim.step(f32::NAN);
+    assert_eq!(sim.time_s(), 0.0);
+}
+
+#[test]
+fn live_sim_can_move_to_a_worker_thread() {
+    fn assert_send<T: Send>() {}
+    assert_send::<LiveSim>();
+}
+
+#[test]
+fn test_selection_and_validation() {
+    let mut scene = assembly(vec![tall_block()], vec![]);
+    let named = |name: &str| SimTestDef {
+        name: name.into(),
+        duration_s: 0.1,
+        ..SimTestDef::default()
+    };
+    scene.tests = vec![named("first"), named("second")];
+    let ran = |name| run_simulation(&scene, name, None).map(|r| r.test_name);
+    assert_eq!(ran(None).unwrap(), "first");
+    assert_eq!(ran(Some("second")).unwrap(), "second");
+    let error = ran(Some("third")).unwrap_err().to_string();
+    assert!(error.contains("second"), "{error}");
+
+    let mut bad_push = named("bad");
+    bad_push.pushes = vec![push("ghost", [1.0, 0.0, 0.0], 1.0)];
+    assert!(run_simulation(&scene, None, Some(bad_push)).is_err());
+    let mut endless = named("endless");
+    endless.dt_s = 0.0;
+    assert!(run_simulation(&scene, None, Some(endless)).is_err());
+}

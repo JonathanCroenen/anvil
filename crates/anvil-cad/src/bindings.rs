@@ -1,0 +1,408 @@
+//! Geometry functions and classes exposed to scripts.
+
+use crate::args::Args;
+use crate::gears::{self, RackSpec, SpurGearSpec};
+use crate::geom::{Profile2D, Solid};
+use crate::runtime::{Host, HostRef, LiveTriangles};
+use glam::{DVec2, DVec3};
+use manifold3d::JoinType;
+use rquickjs::class::{JsClass, Readable, Trace, Tracer};
+use rquickjs::function::{Constructor, Rest, This};
+use rquickjs::{Class, Ctx, Function, IntoJs, JsLifetime, Object, Result, Value};
+use std::rc::Rc;
+
+/// Default `clearance` of gears and racks, a typical FDM fit.
+const DEFAULT_GEAR_CLEARANCE_MM: f64 = 0.2;
+const DEFAULT_PRESSURE_ANGLE_DEG: f64 = 20.0;
+
+pub type NativeFn = for<'js> fn(&Args<'js>) -> Result<Value<'js>>;
+
+/// A script function: its call signature, whose leading identifier is its name, and its body.
+pub type Entry = (&'static str, NativeFn);
+
+pub fn entry_name(signature: &'static str) -> &'static str {
+    signature.split('(').next().unwrap_or(signature)
+}
+
+/// Defines `entries` as functions on `target`. `prefix` is prepended to names in errors.
+pub fn define<'js>(
+    target: &Object<'js>,
+    host: &Rc<Host>,
+    prefix: &str,
+    entries: &'static [Entry],
+) -> Result<()> {
+    for &(usage, body) in entries {
+        let key = entry_name(usage);
+        let name: Rc<str> = format!("{prefix}{key}").into();
+        let host = Rc::clone(host);
+        let call = move |ctx: Ctx<'js>, this: This<Value<'js>>, values: Rest<Value<'js>>| {
+            let args = Args {
+                ctx,
+                host: Rc::clone(&host),
+                name: Rc::clone(&name),
+                usage,
+                this: this.0,
+                values: values.0,
+            };
+            args.host.check_time(&args.ctx)?;
+            body(&args)
+        };
+        target.set(
+            key,
+            Function::new(target.ctx().clone(), call)?.with_name(key)?,
+        )?;
+    }
+    Ok(())
+}
+
+/// Implements the traits of a script class that owns no JavaScript values.
+macro_rules! script_class {
+    ($type:ty, $name:literal, $methods:expr) => {
+        impl<'js> Trace<'js> for $type {
+            fn trace<'a>(&self, _: Tracer<'a, 'js>) {}
+        }
+
+        // SAFETY: the type is 'static and holds no value tied to a JavaScript lifetime.
+        unsafe impl<'js> JsLifetime<'js> for $type {
+            type Changed<'to> = $type;
+        }
+
+        impl<'js> JsClass<'js> for $type {
+            const NAME: &'static str = $name;
+            type Mutable = Readable;
+
+            fn prototype(ctx: &Ctx<'js>) -> Result<Option<Object<'js>>> {
+                let host = ctx
+                    .userdata::<HostRef>()
+                    .expect("the host is stored before any script class is used");
+                let prototype = Object::new(ctx.clone())?;
+                define(&prototype, &host.0, concat!($name, "."), $methods)?;
+                Ok(Some(prototype))
+            }
+
+            fn constructor(_: &Ctx<'js>) -> Result<Option<Constructor<'js>>> {
+                Ok(None)
+            }
+        }
+    };
+}
+pub(crate) use script_class;
+
+pub struct JsSolid {
+    pub solid: Solid,
+    _live: LiveTriangles,
+}
+script_class!(JsSolid, "Solid", SOLID_METHODS);
+
+pub struct JsProfile(pub Profile2D);
+script_class!(JsProfile, "Profile2D", PROFILE_METHODS);
+
+fn solid<'js>(a: &Args<'js>, solid: anyhow::Result<Solid>) -> Result<Value<'js>> {
+    let evaluated = solid.and_then(|s| s.evaluate(&a.host.exec));
+    a.host.check_time(&a.ctx)?;
+    let solid = a.check(evaluated)?;
+    let live = a.check(a.host.track_triangles(solid.manifold.num_tri()))?;
+    let solid = JsSolid { solid, _live: live };
+    Class::instance(a.ctx.clone(), solid)?.into_js(&a.ctx)
+}
+
+fn profile<'js>(a: &Args<'js>, profile: anyhow::Result<Profile2D>) -> Result<Value<'js>> {
+    let profile = JsProfile(a.check(profile)?);
+    Class::instance(a.ctx.clone(), profile)?.into_js(&a.ctx)
+}
+
+fn vec3(a: &Args<'_>, names: [&str; 3]) -> Result<DVec3> {
+    Ok(DVec3::new(
+        a.number(0, names[0])?,
+        a.number(1, names[1])?,
+        a.number(2, names[2])?,
+    ))
+}
+
+/// Reads `{ centered: true }` or a plain boolean at `index`.
+fn centered(a: &Args<'_>, index: usize) -> Result<bool> {
+    if let Some(flag) = a.get(index).and_then(|v| v.as_bool()) {
+        return Ok(flag);
+    }
+    let opts = a.opts(index, &format!("{}()", a.name), &["centered"])?;
+    Ok(opts.boolean("centered")?.unwrap_or(false))
+}
+
+/// Applies `centered` to a solid that was built from the origin corner.
+fn place(solid: anyhow::Result<Solid>, centered: bool) -> anyhow::Result<Solid> {
+    if centered { solid?.center() } else { solid }
+}
+
+pub const GLOBALS: &[Entry] = &[
+    ("rect(w, h, { centered }?)", |a| {
+        profile(
+            a,
+            Profile2D::rect(a.number(0, "w")?, a.number(1, "h")?, centered(a, 2)?),
+        )
+    }),
+    ("circle(r, segs?)", |a| {
+        profile(
+            a,
+            Profile2D::circle(a.number(0, "r")?, a.opt_count(1, "segs")?),
+        )
+    }),
+    ("polygon([[x, y], ...])", |a| {
+        profile(a, Profile2D::polygon(&a.points(0, "points")?))
+    }),
+    ("roundedRect(w, h, r, segs?)", |a| {
+        let (w, h, r) = (a.number(0, "w")?, a.number(1, "h")?, a.number(2, "r")?);
+        profile(a, Profile2D::rounded_rect(w, h, r, a.opt_count(3, "segs")?))
+    }),
+    ("regularPolygon(sides, r)", |a| {
+        profile(
+            a,
+            Profile2D::regular_polygon(a.count(0, "sides")?, a.number(1, "r")?),
+        )
+    }),
+    ("box(x, y, z, { centered }?)", |a| {
+        let v = vec3(a, ["x", "y", "z"])?;
+        solid(a, Solid::cuboid(v.x, v.y, v.z, centered(a, 3)?))
+    }),
+    ("cube(size, { centered }?)", |a| {
+        let s = a.number(0, "size")?;
+        solid(a, Solid::cuboid(s, s, s, centered(a, 1)?))
+    }),
+    ("roundedBox(x, y, z, r, segs?, { centered }?)", |a| {
+        let v = vec3(a, ["x", "y", "z"])?;
+        let r = a.number(3, "r")?;
+        // `segs` may be left out in front of the options.
+        let has_segs = a.get(4).is_none_or(|v| v.is_number());
+        let segs = if has_segs {
+            a.opt_count(4, "segs")?
+        } else {
+            None
+        };
+        let centered = centered(a, if has_segs { 5 } else { 4 })?;
+        solid(
+            a,
+            place(Solid::rounded_box(v.x, v.y, v.z, r, segs), centered),
+        )
+    }),
+    ("chamferedBox(x, y, z, chamfer, { centered }?)", |a| {
+        let v = vec3(a, ["x", "y", "z"])?;
+        let chamfer = a.number(3, "chamfer")?;
+        solid(
+            a,
+            place(
+                Solid::chamfered_box(v.x, v.y, v.z, chamfer),
+                centered(a, 4)?,
+            ),
+        )
+    }),
+    ("cylinder(r, h, segs?)", |a| {
+        let (r, h) = (a.number(0, "r")?, a.number(1, "h")?);
+        solid(a, Solid::cylinder(r, h, a.opt_count(2, "segs")?))
+    }),
+    ("cone(rBottom, rTop, h, segs?)", |a| {
+        let v = vec3(a, ["rBottom", "rTop", "h"])?;
+        solid(a, Solid::cone(v.x, v.y, v.z, a.opt_count(3, "segs")?))
+    }),
+    ("sphere(r, segs?)", |a| {
+        solid(a, Solid::sphere(a.number(0, "r")?, a.opt_count(1, "segs")?))
+    }),
+    ("torus(majorR, minorR, majorSegs?, minorSegs?)", |a| {
+        let (major, minor) = (a.number(0, "majorR")?, a.number(1, "minorR")?);
+        let (ns, ms) = (a.opt_count(2, "majorSegs")?, a.opt_count(3, "minorSegs")?);
+        solid(a, Solid::torus(major, minor, ns, ms))
+    }),
+    ("hexNut(flatToFlat, height)", |a| {
+        solid(
+            a,
+            Solid::hex_nut(a.number(0, "flatToFlat")?, a.number(1, "height")?),
+        )
+    }),
+    ("countersunkHole(shaftR, headR, headH, totalH)", |a| {
+        let v = vec3(a, ["shaftR", "headR", "headH"])?;
+        solid(
+            a,
+            Solid::countersunk_hole(v.x, v.y, v.z, a.number(3, "totalH")?),
+        )
+    }),
+    (
+        "spurGear({ teeth, module, thickness, bore?, pressure_angle?, clearance?, helix_deg?, backlash? })",
+        |a| {
+            let keys = &[
+                "teeth",
+                "module",
+                "thickness",
+                "bore",
+                "pressure_angle",
+                "clearance",
+                "helix_deg",
+                "backlash",
+            ];
+            let o = a.opts(0, "spurGear()", keys)?;
+            let spec = SpurGearSpec {
+                teeth: o.require("teeth", o.count("teeth")?)?,
+                module: o.require("module", o.number("module")?)?,
+                thickness: o.require("thickness", o.number("thickness")?)?,
+                bore: o.number("bore")?.unwrap_or(0.0),
+                pressure_angle_deg: o
+                    .number("pressure_angle")?
+                    .unwrap_or(DEFAULT_PRESSURE_ANGLE_DEG),
+                clearance: o.number("clearance")?.unwrap_or(DEFAULT_GEAR_CLEARANCE_MM),
+                helix_deg: o.number("helix_deg")?.unwrap_or(0.0),
+                backlash: o.number("backlash")?.unwrap_or(0.0),
+            };
+            solid(a, gears::spur_gear(&spec))
+        },
+    ),
+    (
+        "rack({ teeth, module, thickness, base_height?, pressure_angle?, clearance? })",
+        |a| {
+            let keys = &[
+                "teeth",
+                "module",
+                "thickness",
+                "base_height",
+                "pressure_angle",
+                "clearance",
+            ];
+            let o = a.opts(0, "rack()", keys)?;
+            let module = o.require("module", o.number("module")?)?;
+            let spec = RackSpec {
+                teeth: o.require("teeth", o.count("teeth")?)?,
+                module,
+                thickness: o.require("thickness", o.number("thickness")?)?,
+                base_height: o.number("base_height")?.unwrap_or(2.0 * module),
+                pressure_angle_deg: o
+                    .number("pressure_angle")?
+                    .unwrap_or(DEFAULT_PRESSURE_ANGLE_DEG),
+                clearance: o.number("clearance")?.unwrap_or(DEFAULT_GEAR_CLEARANCE_MM),
+            };
+            solid(a, gears::rack(&spec))
+        },
+    ),
+    ("union(...solids)", |a| {
+        solid(a, Ok(Solid::union_all(&a.solids()?)))
+    }),
+    ("hull(...solids)", |a| {
+        solid(a, Ok(Solid::hull_all(&a.solids()?)))
+    }),
+];
+
+fn union_with_this<'js>(a: &Args<'js>) -> Result<Value<'js>> {
+    let mut solids = vec![a.this_solid()?];
+    solids.extend(a.solids()?);
+    solid(a, Ok(Solid::union_all(&solids)))
+}
+
+fn subtract_from_this<'js>(a: &Args<'js>) -> Result<Value<'js>> {
+    solid(a, Ok(a.this_solid()?.subtract_all(&a.solids()?)))
+}
+
+pub const SOLID_METHODS: &[Entry] = &[
+    ("union(...others)", union_with_this),
+    ("add(...others)", union_with_this),
+    ("subtract(...others)", subtract_from_this),
+    ("sub(...others)", subtract_from_this),
+    ("intersect(other)", |a| {
+        solid(a, Ok(a.this_solid()?.intersect(&a.solid(0, "other")?)))
+    }),
+    ("translate(x, y, z)", |a| {
+        solid(a, Ok(a.this_solid()?.translate(vec3(a, ["x", "y", "z"])?)))
+    }),
+    ("rotate(rxDeg, ryDeg, rzDeg)", |a| {
+        let r = vec3(a, ["rxDeg", "ryDeg", "rzDeg"])?;
+        solid(a, Ok(a.this_solid()?.rotate(r.x, r.y, r.z)))
+    }),
+    ("scale(s) or scale(sx, sy, sz?)", |a| {
+        let sx = a.number(0, "sx")?;
+        let factors = match a.opt_number(1, "sy")? {
+            Some(sy) => DVec3::new(sx, sy, a.opt_number(2, "sz")?.unwrap_or(1.0)),
+            None => DVec3::splat(sx),
+        };
+        solid(a, a.this_solid()?.scale(factors))
+    }),
+    ("mirror(nx, ny, nz)", |a| {
+        solid(a, a.this_solid()?.mirror(vec3(a, ["nx", "ny", "nz"])?))
+    }),
+    ("hull()", |a| {
+        solid(a, Ok(Solid::hull_all(&[a.this_solid()?])))
+    }),
+    ("center()", |a| solid(a, a.this_solid()?.center())),
+    ("centerXY()", |a| solid(a, a.this_solid()?.center_xy())),
+    ("placeOnZ(z?)", |a| {
+        let z = a.opt_number(0, "z")?.unwrap_or(0.0);
+        solid(a, a.this_solid()?.place_on_z(z))
+    }),
+    ("bounds()", |a| {
+        let bounds = a.check(a.this_solid()?.bounds())?;
+        let out = Object::new(a.ctx.clone())?;
+        out.set("min", bounds.min.to_array().to_vec())?;
+        out.set("max", bounds.max.to_array().to_vec())?;
+        out.set("size", bounds.size().to_array().to_vec())?;
+        out.set("center", bounds.center().to_array().to_vec())?;
+        Ok(out.into_value())
+    }),
+    ("volume()", |a| {
+        Ok(Value::new_number(a.ctx.clone(), a.this_solid()?.volume()))
+    }),
+];
+
+pub const PROFILE_METHODS: &[Entry] = &[
+    ("union(...others)", |a| {
+        let mut profiles = vec![a.this_profile()?];
+        profiles.extend(a.profiles()?);
+        profile(a, Ok(Profile2D::union_all(&profiles)))
+    }),
+    ("subtract(...others)", |a| {
+        profile(a, Ok(a.this_profile()?.subtract_all(&a.profiles()?)))
+    }),
+    ("intersect(other)", |a| {
+        let others = a.profiles()?;
+        profile(a, Ok(a.this_profile()?.intersect(&others[0])))
+    }),
+    ("offset(delta, joinType?)", |a| {
+        let delta = a.number(0, "delta")?;
+        let join = match a.opt_string(1, "joinType")?.as_deref() {
+            None | Some("round") => JoinType::Round,
+            Some("miter") => JoinType::Miter,
+            Some("square") => JoinType::Square,
+            Some("bevel") => JoinType::Bevel,
+            Some(other) => {
+                return Err(a.error(format!(
+                    "`joinType` must be \"round\", \"miter\", \"square\" or \"bevel\", got {other:?}"
+                )));
+            }
+        };
+        profile(a, Ok(a.this_profile()?.offset(delta, join)))
+    }),
+    ("translate(x, y)", |a| {
+        let (x, y) = (a.number(0, "x")?, a.number(1, "y")?);
+        profile(a, Ok(a.this_profile()?.translate(x, y)))
+    }),
+    ("rotate(deg)", |a| {
+        profile(a, Ok(a.this_profile()?.rotate(a.number(0, "deg")?)))
+    }),
+    ("scale(sx, sy?)", |a| {
+        let sx = a.number(0, "sx")?;
+        let sy = a.opt_number(1, "sy")?.unwrap_or(sx);
+        profile(a, a.this_profile()?.scale(sx, sy))
+    }),
+    ("hull()", |a| profile(a, Ok(a.this_profile()?.hull()))),
+    ("extrude(height, nDivisions?, twistDeg?, scaleTop?)", |a| {
+        let height = a.number(0, "height")?;
+        let divisions = a.opt_count(1, "nDivisions")?;
+        let twist = a.opt_number(2, "twistDeg")?.unwrap_or(0.0);
+        let scale_top = match a.get(3) {
+            Some(v) if v.is_array() => DVec2::from(a.vector::<2>(3, "scaleTop")?),
+            _ => DVec2::splat(a.opt_number(3, "scaleTop")?.unwrap_or(1.0)),
+        };
+        solid(
+            a,
+            a.this_profile()?
+                .extrude(height, divisions, twist, scale_top),
+        )
+    }),
+    ("revolve(segs?, degrees?)", |a| {
+        let segs = a.opt_count(0, "segs")?;
+        let degrees = a.opt_number(1, "degrees")?.unwrap_or(360.0);
+        solid(a, a.this_profile()?.revolve(segs, degrees))
+    }),
+];

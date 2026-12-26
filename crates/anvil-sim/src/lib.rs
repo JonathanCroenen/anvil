@@ -1,1 +1,20 @@
-pub fn init() {}
+//! Physics simulation, clearance measurement and 3D-printability analysis for Anvil assemblies.
+//!
+//! Every public type speaks `anvil-core` units: millimeters, Z-up, grams. Rapier runs in meters and
+//! kilograms; the conversion lives in [`convert`] and never leaks out of this crate.
+
+mod colliders;
+mod convert;
+mod drivetrain;
+mod geometry;
+pub mod measure;
+pub mod physics;
+pub mod printability;
+mod topology;
+
+#[cfg(test)]
+mod test_meshes;
+
+pub use measure::{check_clearances, measure_between_parts};
+pub use physics::{LiveSim, run_live_stepper, run_simulation};
+pub use printability::{analyze_printability, compute_overhang_severity_per_triangle};

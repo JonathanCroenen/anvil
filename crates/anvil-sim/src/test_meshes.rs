@@ -1,0 +1,228 @@
+//! Watertight mesh and part builders shared by the unit tests.
+
+use anvil_core::{
+    Assembly, ColliderHint, GearMeta, JointDef, JointKind, Material, MeshData, Part, PartStats,
+    Pose,
+};
+use std::collections::HashMap;
+
+/// Solid made of the filled cells of a rectilinear grid, emitted as one welded surface.
+pub(crate) fn grid_solid(
+    xs: &[f32],
+    ys: &[f32],
+    zs: &[f32],
+    filled: impl Fn(usize, usize, usize) -> bool,
+) -> MeshData {
+    let cells = [xs.len() - 1, ys.len() - 1, zs.len() - 1];
+    let solid = |c: [i32; 3]| {
+        (0..3).all(|k| c[k] >= 0 && (c[k] as usize) < cells[k])
+            && filled(c[0] as usize, c[1] as usize, c[2] as usize)
+    };
+    let mut ids: HashMap<[usize; 3], u32> = HashMap::new();
+    let mut positions = Vec::new();
+    let mut indices = Vec::new();
+    for i in 0..cells[0] {
+        for j in 0..cells[1] {
+            for k in 0..cells[2] {
+                let cell = [i as i32, j as i32, k as i32];
+                if !solid(cell) {
+                    continue;
+                }
+                for axis in 0..3 {
+                    for side in 0..2 {
+                        let mut neighbor = cell;
+                        neighbor[axis] += 2 * side - 1;
+                        if solid(neighbor) {
+                            continue;
+                        }
+                        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                        let quad = [[0, 0], [1, 0], [1, 1], [0, 1]].map(|[du, dv]| {
+                            let mut corner = [i, j, k];
+                            corner[axis] += side as usize;
+                            corner[u] += du;
+                            corner[v] += dv;
+                            *ids.entry(corner).or_insert_with(|| {
+                                positions.push([xs[corner[0]], ys[corner[1]], zs[corner[2]]]);
+                                positions.len() as u32 - 1
+                            })
+                        });
+                        let [a, b, c, d] = quad;
+                        if side == 1 {
+                            indices.extend([[a, b, c], [a, c, d]]);
+                        } else {
+                            indices.extend([[a, c, b], [a, d, c]]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    MeshData::new(positions, indices)
+}
+
+pub(crate) fn box_mesh(min: [f32; 3], max: [f32; 3]) -> MeshData {
+    grid_solid(
+        &[min[0], max[0]],
+        &[min[1], max[1]],
+        &[min[2], max[2]],
+        |_, _, _| true,
+    )
+}
+
+/// Cube of half-size `outer` with a sealed internal cavity of half-size `inner`.
+pub(crate) fn hollow_box_mesh(outer: f32, inner: f32) -> MeshData {
+    let s = [-outer, -inner, inner, outer];
+    grid_solid(&s, &s, &s, |i, j, k| [i, j, k] != [1, 1, 1])
+}
+
+/// 40 x 30 x 30 mm channel, open at the top and ends, with a 5 mm floor and 5 mm walls.
+pub(crate) fn u_channel_mesh() -> MeshData {
+    grid_solid(
+        &[-20.0, -15.0, 15.0, 20.0],
+        &[-15.0, 15.0],
+        &[0.0, 5.0, 30.0],
+        |i, _, k| k == 0 || i != 1,
+    )
+}
+
+/// Prism over a polygon that is star-shaped about the origin (counter-clockwise outline).
+fn prism(outline: &[[f32; 2]], z0: f32, z1: f32) -> MeshData {
+    let n = outline.len() as u32;
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    for z in [z0, z1] {
+        positions.extend(outline.iter().map(|p| [p[0], p[1], z]));
+    }
+    positions.extend([[0.0, 0.0, z0], [0.0, 0.0, z1]]);
+    let mut indices = Vec::new();
+    for i in 0..n {
+        let j = (i + 1) % n;
+        indices.extend([
+            [i, j, n + j],
+            [i, n + j, n + i],
+            [2 * n, j, i],
+            [2 * n + 1, n + i, n + j],
+        ]);
+    }
+    MeshData::new(positions, indices)
+}
+
+pub(crate) fn cylinder_mesh(radius: f32, z0: f32, z1: f32, segments: usize) -> MeshData {
+    let outline: Vec<[f32; 2]> = (0..segments)
+        .map(|i| {
+            let a = i as f32 / segments as f32 * std::f32::consts::TAU;
+            [radius * a.cos(), radius * a.sin()]
+        })
+        .collect();
+    prism(&outline, z0, z1)
+}
+
+pub(crate) fn part(name: &str, mesh: MeshData) -> Part {
+    part_at(name, mesh, [0.0; 3])
+}
+
+pub(crate) fn part_at(name: &str, mesh: MeshData, position: [f32; 3]) -> Part {
+    let mut part = Part {
+        name: name.into(),
+        mesh,
+        color: [0.5, 0.5, 0.5, 1.0],
+        material: Material::preset("pla"),
+        infill: 1.0,
+        mass_override_g: None,
+        is_payload: false,
+        fixed: false,
+        initial_pose: Pose {
+            position,
+            ..Pose::default()
+        },
+        collider_hint: ColliderHint::AutoVhacd,
+        explode_dir: None,
+        stats: PartStats::default(),
+    };
+    part.recompute_stats();
+    part
+}
+
+/// Involute spur gear (20° pressure angle) centered on Z with a tooth pointing along
+/// `phase_deg`, and one convex hull per tooth plus the hub as its collider hint.
+pub(crate) fn gear(
+    name: &str,
+    teeth: u32,
+    module: f32,
+    thickness: f32,
+    phase_deg: f32,
+    backlash_mm: f32,
+) -> Part {
+    let pressure = 20.0_f32.to_radians();
+    let involute = |a: f32| a.tan() - a;
+    let pitch = module * teeth as f32 / 2.0;
+    let base = pitch * pressure.cos();
+    let (root, tip) = (pitch - 1.25 * module, pitch + module);
+    let half_width = |r: f32| {
+        let at_r = (base / r.max(base)).min(1.0).acos();
+        std::f32::consts::PI / (2.0 * teeth as f32) + involute(pressure)
+            - involute(at_r)
+            - backlash_mm / (2.0 * pitch)
+    };
+    let polar = |r: f32, a: f32| [r * a.cos(), r * a.sin()];
+    let radii: Vec<f32> = (0..=6)
+        .map(|i| root + (tip - root) * i as f32 / 6.0)
+        .collect();
+
+    let mut outline = Vec::new();
+    let mut hulls = Vec::new();
+    let mut hub = Vec::new();
+    for t in 0..teeth {
+        let center = phase_deg.to_radians() + t as f32 / teeth as f32 * std::f32::consts::TAU;
+        let right = radii.iter().map(|&r| polar(r, center - half_width(r)));
+        let left = radii
+            .iter()
+            .rev()
+            .map(|&r| polar(r, center + half_width(r)));
+        let tooth: Vec<[f32; 2]> = right.chain(left).collect();
+        let slab = |points: &[[f32; 2]]| -> Vec<[f32; 3]> {
+            [0.0, thickness]
+                .iter()
+                .flat_map(|&z| points.iter().map(move |p| [p[0], p[1], z]))
+                .collect()
+        };
+        hulls.push(slab(&tooth));
+        hub.extend(slab(&[tooth[0], tooth[tooth.len() - 1]]));
+        outline.extend(tooth);
+    }
+    hulls.push(hub);
+
+    let mut part = part(name, prism(&outline, 0.0, thickness));
+    part.collider_hint = ColliderHint::CompoundConvex(hulls);
+    part.stats.gear = Some(GearMeta {
+        teeth,
+        module_mm: module,
+        pressure_angle_deg: 20.0,
+        pitch_radius_mm: pitch,
+        thickness_mm: thickness,
+    });
+    part
+}
+
+pub(crate) fn joint(name: &str, kind: JointKind, parent: &str, child: &str) -> JointDef {
+    JointDef {
+        name: name.into(),
+        kind,
+        parent: parent.into(),
+        child: child.into(),
+        anchor: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        limits: None,
+        motor_velocity: None,
+        motor_max_force: None,
+        gear_ratio: None,
+    }
+}
+
+pub(crate) fn assembly(parts: Vec<Part>, joints: Vec<JointDef>) -> Assembly {
+    Assembly {
+        name: "test".into(),
+        parts,
+        joints,
+        ..Assembly::default()
+    }
+}

@@ -1,64 +1,71 @@
 // Parametric 3D-printable phone stand with charging cable pass-through,
 // a 200g phone payload, and a tipping stability sweep test.
 
-const baseLength = param("base_length", 92, { min: 55, max: 140, step: 2, unit: "mm", description: "Front-to-back footprint" });
+const baseLength = param("base_length", 96, { min: 55, max: 140, step: 2, unit: "mm", description: "Front-to-back footprint" });
 const width      = param("width", 72, { min: 50, max: 110, step: 2, unit: "mm", description: "Stand width" });
 const tiltDeg    = param("tilt_angle", 65, { min: 45, max: 80, step: 1, unit: "deg", description: "Backrest angle from horizontal" });
 const wall       = param("wall_thickness", 5, { min: 3, max: 10, step: 0.5, unit: "mm" });
 const lipHeight  = param("lip_height", 14, { min: 8, max: 24, step: 1, unit: "mm" });
 const cableSlot  = param("cable_slot_width", 18, { min: 10, max: 30, step: 1, unit: "mm" });
 
-// Build side profile in 2D (X = front-to-back, Y = height) and extrude along width,
-// then orient Z-up with stand resting cleanly on Z = 0.
 const backH = 95;
-const rad = (tiltDeg * Math.PI) / 180;
-const dx = backH / Math.tan(rad);
+const leanDeg = 90 - tiltDeg; // lean backward from vertical (+Z toward +Y via negative X rotation)
+const leanRad = (leanDeg * Math.PI) / 180;
 
 const base = box(width, baseLength, wall)
   .translate(-width / 2, -baseLength / 2, 0);
 
-// Front cradle shelf & lip
-const shelfY = -baseLength / 2 + 16;
+// Front retaining lip at the front edge of the base
+const lipY = -baseLength / 2;
 const lip = box(width, wall, lipHeight)
-  .translate(-width / 2, shelfY - wall, wall);
+  .translate(-width / 2, lipY, wall);
 
-// Angled backrest positioned behind the cradle
+// Angled backrest leaning backward (+Y) behind the cradle pocket
+const cradleY = lipY + wall + 14;
 const backPlate = box(width, wall, backH)
   .translate(-width / 2, 0, 0)
-  .rotate(90 - tiltDeg, 0, 0)
-  .translate(0, shelfY + 12, wall);
+  .rotate(-leanDeg, 0, 0)
+  .translate(0, cradleY, wall);
 
-// Side gusset ribs for stiffness & rear stability
-const gussetLen = Math.min(baseLength - 22, dx + 22);
-const gussetPts = [
-  [0, 0],
-  [gussetLen, 0],
-  [0, Math.min(backH * 0.55, 52)],
-];
-const gusset = polygon(gussetPts)
+// Rear triangular gusset ribs behind the backrest (in YZ plane, extruded along X)
+const gussetH = Math.min(backH * 0.65, 62);
+const backTopY = cradleY + wall * Math.cos(leanRad) + gussetH * Math.sin(leanRad);
+const backTopZ = wall + gussetH * Math.cos(leanRad);
+const rearY = baseLength / 2;
+const gussetStartY = cradleY + wall * 0.5;
+const gussetProfile = polygon([
+  [gussetStartY, wall],
+  [rearY, wall],
+  [Math.min(backTopY, rearY - 2), backTopZ],
+]);
+// Extrude along Z by `wall`, then rotate so polygon's X->world Y, polygon's Y->world Z, extrude Z->world X
+const gusset = gussetProfile
   .extrude(wall)
-  .rotate(90, 0, 90)
-  .translate(0, shelfY + 14, wall);
+  .rotate(90, 0, 90);
 
 const leftGusset  = gusset.translate(-width / 2, 0, 0);
 const rightGusset = gusset.translate(width / 2 - wall, 0, 0);
 
-// Cable routing cutout through front lip and lower backrest
-const cableCutout = box(cableSlot, baseLength, lipHeight + 24)
-  .translate(-cableSlot / 2, shelfY - wall - 5, wall + 2);
+// Charging cable pass-through slot in the front lip & lower cradle
+const cableCutout = box(cableSlot, 32, lipHeight + 18)
+  .translate(-cableSlot / 2, lipY - 2, wall + 2);
+
+// Trim anything below Z=0 so the base prints completely flat on the build plate
+const buildVolume = box(500, 500, 500).translate(-250, -250, 0);
 
 const stand = base
   .union(lip)
   .union(backPlate)
   .union(leftGusset)
   .union(rightGusset)
-  .subtract(cableCutout);
+  .subtract(cableCutout)
+  .intersect(buildVolume);
 
-// Phone proxy payload (78mm wide x 10mm thick x 155mm tall, 200g) resting against the backrest
+// 200g phone payload (78mm wide x 10mm thick x 155mm tall) resting just in front of backrest
 const phone = box(78, 10, 155)
-  .translate(-39, -10, 0)
-  .rotate(90 - tiltDeg, 0, 0)
-  .translate(0, shelfY + 11, wall + 2);
+  .translate(-39, -10.6, 1.5)
+  .rotate(-leanDeg, 0, 0)
+  .translate(0, cradleY, wall);
 
 assembly("phone_stand")
   .part("stand", stand, {

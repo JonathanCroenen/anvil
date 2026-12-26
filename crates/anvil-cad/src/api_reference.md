@@ -1,0 +1,155 @@
+# Anvil CAD scripting reference
+
+Scripts are plain JavaScript (ES2023, strict mode, no imports, no file or network access, no
+async). A script reads its parameters with `param()`, builds solids, and ends with one
+`assembly()` chain. `console.log()` output is shown when the script fails.
+
+## Conventions
+
+- Lengths are millimeters, forces newtons, masses grams. **Z is up** and right-handed; the print
+  bed is the XY plane.
+- Script angles are **degrees**, counter-clockwise seen from the positive axis. Joint `limits`
+  and `motor_velocity` use radians.
+- Solids and profiles are immutable: every method returns a new value, so results can be reused.
+- Boxes start at the origin corner. Round shapes are centered on the Z axis.
+- `segs` is the number of segments of a full circle (3 to 512). Leave it out for a smooth,
+  printable default.
+- Invalid arguments, unknown option names and empty parts throw an error with the script line.
+
+## Parameters
+
+`param(name, default, { min, max, step, unit, description }?)` returns a number that users can
+change in the UI. Changed values are clamped to `min..max`. Use `Math.round()` for counts, and 0/1
+for flags.
+
+## 2D profiles (XY plane)
+
+- `rect(w, h, { centered }?)` spans `[0,0]..[w,h]`
+- `roundedRect(w, h, r, segs?)` spans `[0,0]..[w,h]`
+- `circle(r, segs?)` centered on the origin
+- `regularPolygon(sides, r)` with corner radius `r` and the first corner on +X
+- `polygon([[x, y], ...])` in either winding direction; make holes with `.subtract()`
+
+Profile2D methods:
+
+- `.union(...others)`, `.subtract(...others)`, `.intersect(other)`, `.hull()`
+- `.offset(delta, joinType?)` grows or, if negative, shrinks the outline. `joinType` is
+  `"round"` (default), `"miter"`, `"square"` or `"bevel"`
+- `.translate(x, y)`, `.rotate(deg)`, `.scale(sx, sy?)`
+- `.extrude(height, nDivisions?, twistDeg?, scaleTop?)` makes a Solid on `z = 0..height`.
+  `scaleTop` is a number or `[sx, sy]`; 0 makes a point
+- `.revolve(segs?, degrees?)` turns the `x > 0` half around the Z axis; profile Y becomes Z
+
+## 3D primitives
+
+- `box(x, y, z, { centered }?)` spans `[0,0,0]..[x,y,z]`
+- `cube(size, { centered }?)`
+- `roundedBox(x, y, z, r, segs?, { centered }?)` has rounded vertical edges
+- `chamferedBox(x, y, z, chamfer, { centered }?)` has 45° chamfers on the top and bottom edges
+- `cylinder(r, h, segs?)` and `cone(rBottom, rTop, h, segs?)` stand on `z = 0`
+- `sphere(r, segs?)` and `torus(majorR, minorR, majorSegs?, minorSegs?)` are centered on the origin
+- `hexNut(flatToFlat, height)` is a hexagonal prism on `z = 0..height` with flats facing ±Y.
+  Subtract it for a nut trap and add 0.2 to 0.4 mm to `flatToFlat` for fit
+- `countersunkHole(shaftR, headR, headH, totalH)` is a screw cutter on `z = 0..totalH` with the
+  head at the top. Subtract it with its top at the surface
+
+`{ centered: true }` centers the shape on the origin in X, Y and Z.
+
+## Gears
+
+`spurGear({ teeth, module, thickness, bore?, pressure_angle?, clearance?, helix_deg?, backlash? })`
+
+- An involute gear on `z = 0..thickness`, centered on Z, with a tooth pointing along +X.
+- Pitch radius is `module * teeth / 2`. Meshing gears need the same `module` and
+  `pressure_angle` (default 20), and a center distance equal to the sum of their pitch radii.
+- `bore` is the shaft hole **diameter** (default 0).
+- `clearance` (default 0.2) is the gap in mm left at each tooth flank when both gears use the
+  same value. `backlash` (default 0) thins the teeth further.
+- `helix_deg` makes a helical gear. Meshing helical gears need opposite signs.
+- To mesh a second gear placed at +X of the first, rotate it about Z by
+  `teethB % 2 === 0 ? 180 / teethB : 0` degrees before translating it.
+
+`rack({ teeth, module, thickness, base_height?, pressure_angle?, clearance? })`
+
+- A straight rack along +X on `z = 0..thickness` with teeth pointing to +Y. The pitch line is
+  `y = 0`, the tooth pitch is `Math.PI * module`, and gaps are centered on multiples of the pitch.
+- A gear meshes when its center is one pitch radius above the pitch line, at a gap, with a tooth
+  pointing down (`.rotate(0, 0, -90)`).
+- `base_height` (default `2 * module`) is the height of the bar below the teeth.
+
+Gears and racks carry an exact collider with one convex piece per tooth. It follows every
+transform, and is replaced by automatic decomposition after a boolean. The collider ignores the
+bore, so make holes with `bore` where possible.
+
+## Solid methods
+
+- `.union(...others)` or `.add()`, `.subtract(...others)` or `.sub()`, `.intersect(other)`
+- `.translate(x, y, z)`
+- `.rotate(rxDeg, ryDeg, rzDeg)` turns about the world X axis, then Y, then Z, through the origin
+- `.scale(s)` or `.scale(sx, sy, sz?)`, with factors greater than 0
+- `.mirror(nx, ny, nz)` reflects across the plane through the origin with that normal
+- `.hull()`
+- `.center()`, `.centerXY()`, `.placeOnZ(z?)` move the bounding box; `placeOnZ` puts its lowest
+  point at `z` (default 0)
+- `.bounds()` returns `{ min, max, size, center }`, each `[x, y, z]`
+- `.volume()` in mm³
+
+`union(...solids)` and `hull(...solids)` combine many solids at once, also from an array. One
+`union(list)` call is much faster than a chain. Let cutters stick out of the surface by about
+0.1 mm so that no thin skin is left.
+
+## Assembly
+
+`assembly(name?)` starts the assembly and is called once. Its methods can be chained.
+
+`.part(name, solid, opts?)` adds a printed part. `.payload(name, solid, opts?)` adds an object that
+is simulated but not printed, such as a phone. Options:
+
+- `material`: `"PLA"` (default), `"PETG"`, `"ABS"`, `"ASA"`, `"TPU"`, `"rubber"`, `"silicone"`,
+  `"aluminum"`, `"steel"`
+- `infill`: 0 to 1 (default 0.2). Payloads are always solid
+- `mass_g`: replaces the mass computed from volume, material and infill
+- `color`: `"#rrggbb"` or `[r, g, b, a]` with values from 0 to 1
+- `fixed`: `true` keeps the part in place during simulation
+- `at: [x, y, z]` and `rot: [rx, ry, rz]`: initial pose. Same as `.rotate(...rot).translate(...at)`
+- `explode_dir: [x, y, z]`: direction and relative distance in exploded views
+- `collider`: `"auto"` (default; exact where known, otherwise a convex decomposition), `"convex"`,
+  `"compound"` or `"trimesh"`
+
+`.joint({ name, kind, parent, child, anchor, axis, limits?, motor_velocity?, motor_max_force?, gear_ratio? })`
+
+- `kind`: `"fixed"`, `"revolute"`, `"prismatic"`, `"spherical"`, `"gear"` or `"rack_and_pinion"`
+- `parent` and `child` are part names. `parent` may be `"ground"`
+- `anchor` (mm) and `axis` are in world coordinates at the initial pose. `anchor` is required for
+  revolute, prismatic and spherical joints, `axis` for revolute and prismatic joints
+- `limits: [min, max]` and `motor_velocity` use rad and rad/s, or mm and mm/s for prismatic joints
+- `motor_max_force` is N·m, or N for prismatic joints
+- `gear_ratio` for `"gear"` is child speed / parent speed, negative for external gears. It
+  defaults to `-parentTeeth / childTeeth` for two `spurGear()` parts. For `"rack_and_pinion"` it
+  is required: rack mm/s per pinion rad/s, which is the signed pitch radius
+- `"gear"` and `"rack_and_pinion"` only couple motion. Give both parts their own revolute or
+  prismatic joint as well
+
+`.test(name, opts?)` adds a physics test. Options:
+
+- `duration_s` (2.5), `dt_s` (1/240), `gravity` (true)
+- `ground_plane` (true), `ground_z_mm` (lowest printed part), `ground_friction` (0.6)
+- `pushes: [{ target, dir, force_n, point?, start_s?, duration_s? }]`: forces on a part along
+  `dir`, at `point` in world mm or else the center of mass. `start_s` is 0 and `duration_s` is 0.5
+- `sweep_forces_n: [1, 2, 5]`: repeats the first push with each force to find the tipping point
+- `check_interference` (true), `min_clearance_mm` (0.2)
+- `contact_mode`: `"hybrid"` (default), `"kinematic_coupled"` or `"full_contact"`
+
+## Example
+
+```js
+const w = param("width", 40, { min: 20, max: 80, step: 1, unit: "mm" });
+
+const plate = roundedBox(w, 30, 4, 3).centerXY();
+const hole = countersunkHole(1.7, 3.2, 1.8, 4.2).translate(0, 0, -0.1);
+const post = cylinder(4, 20).translate(0, 8, 3.9);
+
+assembly("bracket")
+  .part("bracket", plate.subtract(hole).union(post), { material: "PETG", infill: 0.3 })
+  .test("stands", { duration_s: 1.0 });
+```

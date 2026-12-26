@@ -33,8 +33,9 @@ const gearA = spurGear({
   clearance: clearance,
 }).translate(0, 0, plateThick + 0.4);
 
-// Phase-align driven gear so teeth mesh cleanly at t = 0
-const phaseDeg = 180.0 / Math.round(teethB);
+// Phase-align driven gear so teeth mesh cleanly at t = 0 (even teeth need a half-pitch offset)
+const drivenCount = Math.round(teethB);
+const phaseDeg = drivenCount % 2 === 0 ? 180.0 / drivenCount : 0.0;
 const gearB = spurGear({
   teeth: Math.round(teethB),
   module: mod,

@@ -22,9 +22,9 @@ impl Aabb3 {
     }
 
     pub fn expand_point(&mut self, p: [f32; 3]) {
-        for i in 0..3 {
-            self.min[i] = self.min[i].min(p[i]);
-            self.max[i] = self.max[i].max(p[i]);
+        for (i, &coord) in p.iter().enumerate() {
+            self.min[i] = self.min[i].min(coord);
+            self.max[i] = self.max[i].max(coord);
         }
     }
 

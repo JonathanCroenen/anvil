@@ -1,0 +1,376 @@
+// CAD scene shader: lit solids with section cut and overhang heatmap, feature lines, build-plate
+// grid, backdrop and overlay line art. World space is Z-up in mm. Output is linear RGB for an
+// sRGB target.
+
+struct Frame {
+    view_proj: mat4x4<f32>,
+    eye: vec4<f32>,
+    cam_right: vec4<f32>,
+    cam_up: vec4<f32>,
+    cam_back: vec4<f32>,
+    // Width, height and feature line width in pixels.
+    viewport: vec4<f32>,
+    // Unit normal and offset; the side beyond the offset is removed.
+    section: vec4<f32>,
+    // Hatch spacing and plane tolerance in mm.
+    section_params: vec4<f32>,
+    // Enabled flag and threshold in degrees.
+    overhang: vec4<f32>,
+    // Z, half extent, center x, center y.
+    grid: vec4<f32>,
+};
+
+struct Object {
+    model: mat4x4<f32>,
+    color: vec4<f32>,
+    edge_color: vec4<f32>,
+    // Highlight amount, hatch slant, edge width scale.
+    params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(1) @binding(0) var<uniform> object: Object;
+
+fn srgb(c: vec3<f32>) -> vec3<f32> {
+    return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
+}
+
+fn section_height(p: vec3<f32>) -> f32 {
+    return dot(p, frame.section.xyz) - frame.section.w;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Solids
+
+struct Surface {
+    albedo: vec3<f32>,
+    // Share of the albedo that shows regardless of lighting.
+    glow: f32,
+};
+
+struct SolidIn {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) overhang_deg: f32,
+};
+
+struct SolidVarying {
+    @invariant @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(perspective, centroid) world: vec3<f32>,
+    @location(1) @interpolate(perspective, centroid) normal: vec3<f32>,
+    @location(2) @interpolate(flat) overhang_deg: f32,
+};
+
+@vertex
+fn vs_solid(in: SolidIn) -> SolidVarying {
+    var out: SolidVarying;
+    let world = object.model * vec4<f32>(in.position, 1.0);
+    out.clip = frame.view_proj * world;
+    out.world = world.xyz;
+    out.normal = (object.model * vec4<f32>(in.normal, 0.0)).xyz;
+    out.overhang_deg = in.overhang_deg;
+    return out;
+}
+
+fn surface(overhang_deg: f32) -> Surface {
+    var glow = 0.0;
+    var albedo = mix(object.color.rgb, srgb(vec3<f32>(0.10, 0.62, 1.0)), 0.55 * object.params.x);
+    if (frame.overhang.x > 0.5) {
+        let threshold = frame.overhang.y;
+        let gray = vec3<f32>(dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722)));
+        albedo = mix(mix(gray, albedo, 0.15), vec3<f32>(0.45), 0.55);
+        if (overhang_deg > threshold) {
+            let t = clamp((overhang_deg - threshold) / max(90.0 - threshold, 1.0), 0.0, 1.0);
+            let yellow = vec3<f32>(1.0, 0.72, 0.02);
+            let orange = vec3<f32>(1.0, 0.24, 0.01);
+            let red = vec3<f32>(0.86, 0.02, 0.02);
+            albedo = mix(mix(yellow, orange, min(t * 2.0, 1.0)), red, max(t * 2.0 - 1.0, 0.0));
+            // These faces point down, where little light reaches.
+            glow = 0.65;
+        }
+    }
+    return Surface(albedo, glow);
+}
+
+// Key and fill lights travel with the camera so that every view is readable; the hemisphere
+// light is fixed to the world and separates floors, walls and ceilings.
+fn shade(material: Surface, n: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+    let v = normalize(frame.eye.xyz - world);
+    let right = frame.cam_right.xyz;
+    let up = frame.cam_up.xyz;
+    let back = frame.cam_back.xyz;
+    let key = normalize(-0.50 * right + 0.75 * up + 0.62 * back);
+    let fill = normalize(0.85 * right + 0.05 * up + 0.55 * back);
+
+    let n_key = max(dot(n, key), 0.0);
+    let n_fill = max(dot(n, fill), 0.0);
+    let n_view = max(dot(n, v), 1e-3);
+    let sky = vec3<f32>(0.33, 0.37, 0.43);
+    let ground = vec3<f32>(0.21, 0.185, 0.165);
+    let ambient = mix(ground, sky, 0.5 + 0.5 * n.z);
+    let diffuse = vec3<f32>(0.74, 0.72, 0.69) * n_key + vec3<f32>(0.10, 0.11, 0.13) * n_fill;
+
+    // GGX highlight of a satin plastic.
+    let h = normalize(key + v);
+    let n_half = max(dot(n, h), 0.0);
+    let a2 = 0.045;
+    let d_denom = n_half * n_half * (a2 - 1.0) + 1.0;
+    let distribution = a2 / (3.14159 * d_denom * d_denom);
+    let k = 0.28;
+    let visibility = 0.25 / ((n_key * (1.0 - k) + k) * (n_view * (1.0 - k) + k));
+    let fresnel = 0.04 + 0.96 * pow(1.0 - max(dot(h, v), 0.0), 5.0);
+    let specular = 0.9 * distribution * visibility * fresnel * n_key;
+
+    let rim = pow(1.0 - n_view, 4.0) * 0.16 * vec3<f32>(0.80, 0.90, 1.0);
+    let light = mix(diffuse + ambient, vec3<f32>(1.0), material.glow);
+    return material.albedo * light + (vec3<f32>(specular) + rim) * (1.0 - material.glow);
+}
+
+@fragment
+fn fs_solid(in: SolidVarying, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let n = normalize(select(-in.normal, in.normal, front));
+    return vec4<f32>(shade(surface(in.overhang_deg), n, in.world), object.color.a);
+}
+
+// Diagonal hatch in plane coordinates; the slant alternates between neighboring parts.
+fn hatch_coordinate(p: vec3<f32>) -> f32 {
+    let axis = frame.section.xyz;
+    let helper = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(axis.z) > 0.9);
+    let u = normalize(cross(helper, axis));
+    let w = cross(axis, u);
+    return dot(p, u * object.params.y + w) * 0.70711 / frame.section_params.x;
+}
+
+// A back face that is the first surface behind the plane means that the view ray enters the solid
+// at the plane, so the fragment is drawn as the cut surface, with flat hatched color. Opaque cut
+// surfaces write zero alpha, which keeps lines that lie behind them from being drawn on top.
+@fragment
+fn fs_solid_section(in: SolidVarying, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let ray = in.world - frame.eye.xyz;
+    let approach = dot(ray, frame.section.xyz);
+    let eye_height = section_height(frame.eye.xyz);
+    let t = -eye_height / select(approach, -1e-6, abs(approach) < 1e-6);
+    let hatch = hatch_coordinate(frame.eye.xyz + ray * t);
+    let hatch_width = max(fwidth(hatch), 1e-5);
+
+    let tolerance = frame.section_params.y;
+    if (section_height(in.world) > select(-tolerance, tolerance, front)) {
+        discard;
+    }
+    let alpha = object.color.a;
+    if (!front && eye_height > 0.0) {
+        let base = mix(object.color.rgb, vec3<f32>(1.0), 0.30) * 0.92;
+        let ink = mix(object.color.rgb, srgb(vec3<f32>(0.05, 0.35, 0.70)), object.params.x) * 0.20;
+        let from_line = abs(fract(hatch) - 0.5);
+        let line = 1.0 - smoothstep(0.08 - 0.5 * hatch_width, 0.08 + 0.5 * hatch_width, from_line);
+        return vec4<f32>(mix(base, ink, 0.75 * line), select(0.0, max(alpha, 0.75), alpha < 1.0));
+    }
+    let n = normalize(select(-in.normal, in.normal, front));
+    return vec4<f32>(shade(surface(in.overhang_deg), n, in.world), alpha);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lines, expanded to screen-space quads of constant pixel width
+
+const HIDDEN: vec4<f32> = vec4<f32>(0.0, 0.0, -1.0, 1.0);
+
+struct Corner {
+    // 0 at the first end point, 1 at the second.
+    along: f32,
+    side: f32,
+};
+
+fn line_corner(index: u32) -> Corner {
+    var out: Corner;
+    out.along = select(0.0, 1.0, index == 1u || index == 2u || index == 4u);
+    out.side = select(-1.0, 1.0, index == 2u || index == 4u || index == 5u);
+    return out;
+}
+
+fn expand_line(index: u32, a: vec4<f32>, b: vec4<f32>, width_px: f32) -> vec4<f32> {
+    if (a.z < 0.0 && b.z < 0.0) {
+        return HIDDEN;
+    }
+    var c0 = a;
+    var c1 = b;
+    if (a.z < 0.0) {
+        c0 = mix(a, b, a.z / (a.z - b.z));
+    } else if (b.z < 0.0) {
+        c1 = mix(b, a, b.z / (b.z - a.z));
+    }
+    let half_size = 0.5 * frame.viewport.xy;
+    let delta = (c1.xy / c1.w - c0.xy / c0.w) * half_size;
+    let len = length(delta);
+    let dir = select(vec2<f32>(1.0, 0.0), delta / max(len, 1e-6), len > 1e-4);
+    let corner = line_corner(index);
+    var p = select(c0, c1, corner.along > 0.5);
+    let offset = vec2<f32>(-dir.y, dir.x) * corner.side + dir * (corner.along - 0.5);
+    p = vec4<f32>(p.xy + offset * 0.5 * width_px / half_size * p.w, p.z, p.w);
+    return p;
+}
+
+// Moves a point slightly toward the eye so that lines win over the faces they lie on.
+fn lift(p: vec3<f32>) -> vec3<f32> {
+    return p + (frame.eye.xyz - p) * 0.0012;
+}
+
+struct EdgeIn {
+    @location(0) p0: vec3<f32>,
+    @location(1) p1: vec3<f32>,
+    @location(2) n0: vec3<f32>,
+    @location(3) n1: vec3<f32>,
+    // 0 smooth, 1 sharp, 2 section contour.
+    @location(4) kind: f32,
+};
+
+struct EdgeVarying {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) @interpolate(flat) kind: f32,
+};
+
+@vertex
+fn vs_edge(@builtin(vertex_index) index: u32, in: EdgeIn) -> EdgeVarying {
+    let p0 = (object.model * vec4<f32>(in.p0, 1.0)).xyz;
+    let p1 = (object.model * vec4<f32>(in.p1, 1.0)).xyz;
+    var out: EdgeVarying;
+    out.kind = in.kind;
+    out.world = select(p0, p1, line_corner(index).along > 0.5);
+    if (in.kind < 0.5) {
+        let to_eye = frame.eye.xyz - p0;
+        let facing0 = dot((object.model * vec4<f32>(in.n0, 0.0)).xyz, to_eye);
+        let facing1 = dot((object.model * vec4<f32>(in.n1, 0.0)).xyz, to_eye);
+        if (facing0 * facing1 > 0.0) {
+            out.clip = HIDDEN;
+            return out;
+        }
+    }
+    let width = frame.viewport.z * object.params.z * select(1.0, 1.35, in.kind > 1.5);
+    out.clip = expand_line(
+        index,
+        frame.view_proj * vec4<f32>(lift(p0), 1.0),
+        frame.view_proj * vec4<f32>(lift(p1), 1.0),
+        width,
+    );
+    return out;
+}
+
+@fragment
+fn fs_edge(in: EdgeVarying) -> @location(0) vec4<f32> {
+    return object.edge_color;
+}
+
+@fragment
+fn fs_edge_section(in: EdgeVarying) -> @location(0) vec4<f32> {
+    if (in.kind < 1.5 && section_height(in.world) > -frame.section_params.y) {
+        discard;
+    }
+    return object.edge_color;
+}
+
+struct LineIn {
+    @location(0) p0: vec3<f32>,
+    @location(1) p1: vec3<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) width_px: f32,
+};
+
+struct LineVarying {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(flat) color: vec4<f32>,
+};
+
+@vertex
+fn vs_scene_line(@builtin(vertex_index) index: u32, in: LineIn) -> LineVarying {
+    var out: LineVarying;
+    out.clip = expand_line(
+        index,
+        frame.view_proj * vec4<f32>(lift(in.p0), 1.0),
+        frame.view_proj * vec4<f32>(lift(in.p1), 1.0),
+        in.width_px,
+    );
+    out.color = vec4<f32>(srgb(in.color.rgb), in.color.a);
+    return out;
+}
+
+@vertex
+fn vs_overlay_line(@builtin(vertex_index) index: u32, in: LineIn) -> LineVarying {
+    var out: LineVarying;
+    let a = in.p0.xy / frame.viewport.xy * 2.0 - 1.0;
+    let b = in.p1.xy / frame.viewport.xy * 2.0 - 1.0;
+    out.clip = expand_line(index, vec4<f32>(a, 0.0, 1.0), vec4<f32>(b, 0.0, 1.0), in.width_px);
+    out.color = vec4<f32>(srgb(in.color.rgb), in.color.a);
+    return out;
+}
+
+@fragment
+fn fs_line(in: LineVarying) -> @location(0) vec4<f32> {
+    return in.color;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Build-plate grid
+
+struct GridVarying {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) plate: vec2<f32>,
+};
+
+@vertex
+fn vs_grid(@builtin(vertex_index) index: u32) -> GridVarying {
+    let corner = line_corner(index);
+    let half_extent = frame.grid.y;
+    let plate = frame.grid.zw + vec2<f32>(corner.along * 2.0 - 1.0, corner.side) * half_extent;
+    // Slightly behind the plate as seen from the eye, so that parts resting on it cover it.
+    let gap = select(1.0, -1.0, frame.eye.z > frame.grid.x) * 0.0004 * half_extent;
+    var out: GridVarying;
+    out.clip = frame.view_proj * vec4<f32>(plate, frame.grid.x + gap, 1.0);
+    out.plate = plate;
+    return out;
+}
+
+fn grid_line(plate: vec2<f32>, footprint: vec2<f32>, cell: f32, width_px: f32) -> f32 {
+    let q = plate / cell;
+    let fw = max(footprint / cell, vec2<f32>(1e-6));
+    let distance_px = abs(fract(q - 0.5) - 0.5) / fw;
+    let line = 1.0 - smoothstep(vec2<f32>(0.5 * width_px - 0.5), vec2<f32>(0.5 * width_px + 0.5), distance_px);
+    // Fades out where cells shrink to a few pixels.
+    let visible = 1.0 - smoothstep(vec2<f32>(0.12), vec2<f32>(0.40), fw);
+    return max(line.x * visible.x, line.y * visible.y);
+}
+
+@fragment
+fn fs_grid(in: GridVarying) -> @location(0) vec4<f32> {
+    let footprint = fwidth(in.plate);
+    let scale = frame.viewport.z / 1.5;
+    let minor = grid_line(in.plate, footprint, 10.0, 1.0 * scale) * 0.30;
+    let major = grid_line(in.plate, footprint, 50.0, 1.5 * scale) * 0.62;
+    let radius = length(in.plate - frame.grid.zw) / frame.grid.y;
+    let fade = 1.0 - smoothstep(0.45, 1.0, radius);
+    return vec4<f32>(srgb(vec3<f32>(0.40, 0.46, 0.54)), max(minor, major) * fade);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Backdrop and blit
+
+struct ScreenVarying {
+    @builtin(position) clip: vec4<f32>,
+    // Origin at the top-left corner.
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_screen(@builtin(vertex_index) index: u32) -> ScreenVarying {
+    let uv = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
+    var out: ScreenVarying;
+    out.clip = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    out.uv = uv;
+    return out;
+}
+
+@fragment
+fn fs_backdrop(in: ScreenVarying) -> @location(0) vec4<f32> {
+    let top = vec3<f32>(0.965, 0.973, 0.984);
+    let bottom = vec3<f32>(0.835, 0.858, 0.886);
+    return vec4<f32>(srgb(mix(top, bottom, clamp(in.uv.y, 0.0, 1.0))), 1.0);
+}

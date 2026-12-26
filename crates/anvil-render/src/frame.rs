@@ -1,0 +1,436 @@
+//! CPU-side description of one frame: part placement, uniforms, draw order and line art.
+
+use crate::camera::{OrbitCamera, RenderOptions};
+use crate::geometry::{EdgeInstance, section_contour, transformed_bounds};
+use crate::overlay::{AXIS_COLORS, LineInstance, push_gizmo, push_label};
+use anvil_core::{Aabb3, Assembly, Part, Pose};
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+const HIGHLIGHT_COLOR: [f32; 3] = [0.05, 0.55, 0.95];
+const PAYLOAD_ALPHA: f32 = 0.45;
+/// Smaller views have no room for the orientation gizmo next to the model.
+const MIN_GIZMO_VIEW_PX: u32 = 160;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct FrameUniform {
+    view_proj: [[f32; 4]; 4],
+    eye: [f32; 4],
+    cam_right: [f32; 4],
+    cam_up: [f32; 4],
+    cam_back: [f32; 4],
+    /// Width, height and feature line width in pixels.
+    viewport: [f32; 4],
+    /// Unit normal and offset of the section plane.
+    section: [f32; 4],
+    /// Hatch spacing and plane tolerance in mm.
+    section_params: [f32; 4],
+    /// Enabled flag and threshold in degrees.
+    overhang: [f32; 4],
+    /// Z, half extent, center x, center y.
+    grid: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct ObjectUniform {
+    model: [[f32; 4]; 4],
+    /// Linear RGB with straight alpha.
+    color: [f32; 4],
+    edge_color: [f32; 4],
+    /// Highlight amount, hatch slant (+1 or -1), edge width scale.
+    params: [f32; 4],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Draw {
+    /// Index into the assembly's parts, and into [`FrameData::objects`].
+    pub part: usize,
+    pub translucent: bool,
+    pub contour: Range<u32>,
+}
+
+/// Everything the GPU needs besides the part meshes. Two equal values over the same meshes give
+/// the same image.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FrameData {
+    pub frame: FrameUniform,
+    pub objects: Vec<ObjectUniform>,
+    /// Opaque parts first, then translucent parts from far to near.
+    pub draws: Vec<Draw>,
+    pub contours: Vec<EdgeInstance>,
+    pub scene_lines: Vec<LineInstance>,
+    pub overlay_lines: Vec<LineInstance>,
+    pub show_grid: bool,
+    pub section: bool,
+}
+
+/// World bounds of each part in its initial pose.
+pub(crate) fn initial_bounds(assembly: &Assembly) -> Vec<Aabb3> {
+    assembly
+        .parts
+        .iter()
+        .map(|p| transformed_bounds(&p.mesh, &p.initial_pose.to_mat4()))
+        .collect()
+}
+
+fn union<'a>(bounds: impl IntoIterator<Item = &'a Aabb3>) -> Aabb3 {
+    bounds
+        .into_iter()
+        .fold(Aabb3::empty(), |acc, b| acc.union(b))
+}
+
+fn explode_offsets(parts: &[Part], initial: &[Aabb3], factor: f32) -> Vec<Vec3> {
+    if factor <= 0.0 || !factor.is_finite() {
+        return vec![Vec3::ZERO; parts.len()];
+    }
+    let whole = union(initial);
+    let center = Vec3::from(whole.center());
+    let reach = 0.5 * whole.diagonal();
+    parts
+        .iter()
+        .zip(initial)
+        .map(|(part, bounds)| match part.explode_dir {
+            Some(dir) => Vec3::from(dir) * reach * factor,
+            None if bounds.is_valid() => (Vec3::from(bounds.center()) - center) * factor,
+            None => Vec3::ZERO,
+        })
+        .collect()
+}
+
+fn part_transforms_with(
+    parts: &[Part],
+    initial: &[Aabb3],
+    poses: Option<&BTreeMap<String, Pose>>,
+    explode_factor: f32,
+) -> Vec<Mat4> {
+    parts
+        .iter()
+        .zip(explode_offsets(parts, initial, explode_factor))
+        .map(|(part, offset)| {
+            let pose = poses
+                .and_then(|poses| poses.get(&part.name))
+                .unwrap_or(&part.initial_pose);
+            Mat4::from_translation(offset) * pose.to_mat4()
+        })
+        .collect()
+}
+
+/// Local-to-world transform of every part as drawn, in part order.
+pub fn part_transforms(
+    assembly: &Assembly,
+    poses: Option<&BTreeMap<String, Pose>>,
+    explode_factor: f32,
+) -> Vec<Mat4> {
+    let initial = if explode_factor > 0.0 {
+        initial_bounds(assembly)
+    } else {
+        vec![Aabb3::empty(); assembly.parts.len()]
+    };
+    part_transforms_with(&assembly.parts, &initial, poses, explode_factor)
+}
+
+/// World bounds of the parts that `opts` shows, with poses and explosion applied. Invalid when
+/// nothing is visible.
+pub fn visible_bounds(assembly: &Assembly, opts: &RenderOptions) -> Aabb3 {
+    let transforms = part_transforms(assembly, opts.pose_overrides.as_ref(), opts.explode_factor);
+    let bounds: Vec<Aabb3> = assembly
+        .parts
+        .iter()
+        .zip(&transforms)
+        .filter(|(part, _)| opts.show_payloads || !part.is_payload)
+        .map(|(part, transform)| transformed_bounds(&part.mesh, transform))
+        .collect();
+    union(&bounds)
+}
+
+pub(crate) struct FrameInput<'a> {
+    pub assembly: &'a Assembly,
+    /// From [`initial_bounds`].
+    pub initial: &'a [Aabb3],
+    pub camera: &'a OrbitCamera,
+    pub opts: &'a RenderOptions,
+    pub size: [u32; 2],
+    /// Scale of line widths, labels and gizmo.
+    pub scale: f32,
+    pub label: Option<&'a str>,
+}
+
+impl FrameData {
+    pub fn build(input: &FrameInput<'_>) -> Self {
+        let FrameInput {
+            assembly,
+            initial,
+            camera,
+            opts,
+            size,
+            scale,
+            label,
+        } = *input;
+        let [width, height] = size.map(|v| v as f32);
+        let eye = camera.eye_position();
+        let whole = union(initial);
+        let diagonal = whole.diagonal().max(1.0);
+
+        let transforms = part_transforms_with(
+            &assembly.parts,
+            initial,
+            opts.pose_overrides.as_ref(),
+            opts.explode_factor,
+        );
+        let section = opts.section_plane.and_then(|plane| plane.normalized());
+        let tolerance = (diagonal * 1e-5).max(1e-3);
+
+        let mut contours = Vec::new();
+        let mut draws = Vec::new();
+        let mut objects = Vec::with_capacity(assembly.parts.len());
+        for (index, (part, transform)) in assembly.parts.iter().zip(&transforms).enumerate() {
+            let highlighted = opts.highlight_part.as_deref() == Some(part.name.as_str());
+            objects.push(object_uniform(part, transform, index, highlighted));
+            if part.is_payload && !opts.show_payloads {
+                continue;
+            }
+            let start = contours.len() as u32;
+            if let Some((axis, offset)) = section {
+                // Just below the plane, so that a face lying exactly in it is still outlined.
+                let offset = offset - 2.0 * tolerance;
+                section_contour(&part.mesh, transform, axis, offset, &mut contours);
+            }
+            draws.push(Draw {
+                part: index,
+                translucent: is_translucent(part),
+                contour: start..contours.len() as u32,
+            });
+        }
+        let eye_distance = |draw: &Draw| {
+            let part = &assembly.parts[draw.part];
+            let local_center = part
+                .initial_pose
+                .to_mat4()
+                .inverse()
+                .transform_point3(Vec3::from(initial[draw.part].center()));
+            transforms[draw.part]
+                .transform_point3(local_center)
+                .distance(eye)
+        };
+        draws.sort_by(|a, b| {
+            a.translucent.cmp(&b.translucent).then_with(|| {
+                if a.translucent {
+                    eye_distance(b).total_cmp(&eye_distance(a))
+                } else {
+                    a.part.cmp(&b.part)
+                }
+            })
+        });
+
+        let grid = grid_uniform(assembly, initial, opts, &whole, diagonal);
+        let mut scene_lines = Vec::new();
+        if opts.show_grid {
+            push_origin_axes(&mut scene_lines, diagonal, scale);
+        }
+        let mut overlay_lines = Vec::new();
+        if size[0].min(size[1]) >= MIN_GIZMO_VIEW_PX {
+            push_gizmo(&mut overlay_lines, camera, scale);
+        }
+        if let Some(label) = label {
+            push_label(&mut overlay_lines, label, size[1], scale);
+        }
+
+        let (right, up, back) = camera.basis();
+        let plane = section.map_or([0.0; 4], |(axis, offset)| axis.extend(offset).to_array());
+        Self {
+            frame: FrameUniform {
+                view_proj: camera.view_proj(width / height).to_cols_array_2d(),
+                eye: eye.extend(1.0).to_array(),
+                cam_right: right.extend(0.0).to_array(),
+                cam_up: up.extend(0.0).to_array(),
+                cam_back: back.extend(0.0).to_array(),
+                viewport: [width, height, 1.5 * scale, 0.0],
+                section: plane,
+                section_params: [(diagonal / 40.0).max(0.4), tolerance, 0.0, 0.0],
+                overhang: [
+                    if opts.overhang_heatmap { 1.0 } else { 0.0 },
+                    opts.overhang_angle_deg.clamp(0.0, 89.0),
+                    0.0,
+                    0.0,
+                ],
+                grid,
+            },
+            objects,
+            draws,
+            contours,
+            scene_lines,
+            overlay_lines,
+            show_grid: opts.show_grid,
+            section: section.is_some(),
+        }
+    }
+}
+
+/// The grid height depends on the designed pose only, so it holds still during a simulation.
+fn grid_uniform(
+    assembly: &Assembly,
+    initial: &[Aabb3],
+    opts: &RenderOptions,
+    whole: &Aabb3,
+    diagonal: f32,
+) -> [f32; 4] {
+    let lowest = explode_offsets(&assembly.parts, initial, opts.explode_factor)
+        .iter()
+        .zip(initial)
+        .zip(&assembly.parts)
+        .filter(|((_, b), part)| b.is_valid() && (opts.show_payloads || !part.is_payload))
+        .map(|((offset, b), _)| b.min[2] + offset.z)
+        .fold(0.0, f32::min);
+    let center = whole.center();
+    [lowest, (diagonal * 1.6).max(120.0), center[0], center[1]]
+}
+
+fn push_origin_axes(out: &mut Vec<LineInstance>, diagonal: f32, scale: f32) {
+    let length = (diagonal * 0.3).max(10.0);
+    for (axis, color) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().zip(AXIS_COLORS) {
+        out.push(LineInstance {
+            p0: [0.0; 3],
+            p1: (axis * length).to_array(),
+            color,
+            width_px: 2.6 * scale,
+        });
+    }
+}
+
+fn object_uniform(part: &Part, transform: &Mat4, index: usize, highlighted: bool) -> ObjectUniform {
+    let srgb = Vec3::new(part.color[0], part.color[1], part.color[2]).clamp(Vec3::ZERO, Vec3::ONE);
+    let mut color = Vec3::from(srgb.to_array().map(srgb_to_linear));
+    let mut alpha = if is_translucent(part) {
+        part.color[3].clamp(0.05, 1.0)
+    } else {
+        1.0
+    };
+    if part.is_payload {
+        color = color.lerp(Vec3::splat(luminance(color)), 0.35) * 0.7;
+        alpha *= PAYLOAD_ALPHA;
+    }
+
+    let highlight = Vec3::from(HIGHLIGHT_COLOR.map(srgb_to_linear));
+    let edge = if highlighted {
+        highlight * 0.6
+    } else if luminance(color) > 0.035 {
+        color * 0.13
+    } else {
+        // Dark parts get lighter lines, since dark ones would disappear.
+        color + Vec3::splat(0.09)
+    };
+    let edge_alpha = if part.is_payload { 0.7 } else { 1.0 };
+    let slant = if index.is_multiple_of(2) { 1.0 } else { -1.0 };
+    ObjectUniform {
+        model: transform.to_cols_array_2d(),
+        color: color.extend(alpha).to_array(),
+        edge_color: edge.extend(edge_alpha).to_array(),
+        params: [
+            if highlighted { 1.0 } else { 0.0 },
+            slant,
+            if highlighted { 1.8 } else { 1.0 },
+            0.0,
+        ],
+    }
+}
+
+fn is_translucent(part: &Part) -> bool {
+    part.is_payload || part.color[3] < 0.995
+}
+
+fn luminance(linear: Vec3) -> f32 {
+    linear.dot(Vec3::new(0.2126, 0.7152, 0.0722))
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::test_support::*;
+
+    fn stacked() -> Assembly {
+        let color = [0.5, 0.5, 0.5, 1.0];
+        assembly(vec![
+            part("low", box_mesh([0.0; 3], [10.0; 3]), color),
+            part(
+                "high",
+                box_mesh([0.0, 0.0, 10.0], [10.0, 10.0, 20.0]),
+                color,
+            ),
+        ])
+    }
+
+    #[test]
+    fn parts_without_a_direction_explode_from_the_center() {
+        let transforms = part_transforms(&stacked(), None, 1.0);
+        let z = |i: usize| transforms[i].transform_point3(Vec3::ZERO).z;
+        assert!((z(0) + 5.0).abs() < 1e-4 && (z(1) - 5.0).abs() < 1e-4);
+        assert!(
+            part_transforms(&stacked(), None, 0.0)
+                .iter()
+                .all(|t| *t == Mat4::IDENTITY)
+        );
+    }
+
+    #[test]
+    fn explode_direction_and_pose_override_combine() {
+        let mut asm = stacked();
+        asm.parts[1].explode_dir = Some([1.0, 0.0, 0.0]);
+        let poses = BTreeMap::from([(
+            "high".to_owned(),
+            Pose::from_pos_euler_deg([0.0, 7.0, 0.0], [0.0; 3]),
+        )]);
+        let moved = part_transforms(&asm, Some(&poses), 0.5)[1].transform_point3(Vec3::ZERO);
+        let reach = 0.5 * (10.0_f32 * 10.0 + 10.0 * 10.0 + 20.0 * 20.0).sqrt();
+        assert!(moved.distance(Vec3::new(0.5 * reach, 7.0, 0.0)) < 1e-3);
+    }
+
+    #[test]
+    fn hidden_payloads_do_not_affect_bounds() {
+        let mut asm = stacked();
+        asm.parts[1].is_payload = true;
+        let mut opts = RenderOptions::default();
+        assert_eq!(visible_bounds(&asm, &opts).max[2], 20.0);
+        opts.show_payloads = false;
+        assert_eq!(visible_bounds(&asm, &opts).max[2], 10.0);
+    }
+
+    #[test]
+    fn translucent_parts_draw_last_from_far_to_near() {
+        let mut asm = stacked();
+        let mesh = box_mesh([0.0; 3], [5.0; 3]);
+        for (name, y) in [("near", -100.0), ("far", 100.0)] {
+            let mut payload = part(name, mesh.clone(), [1.0; 4]);
+            payload.is_payload = true;
+            payload.initial_pose.position = [0.0, y, 0.0];
+            asm.parts.insert(0, payload);
+        }
+        let camera = OrbitCamera::from_eye_target(Vec3::new(0.0, -500.0, 0.0), Vec3::ZERO);
+        let data = FrameData::build(&FrameInput {
+            assembly: &asm,
+            initial: &initial_bounds(&asm),
+            camera: &camera,
+            opts: &RenderOptions::default(),
+            size: [100, 100],
+            scale: 1.0,
+            label: None,
+        });
+        let order: Vec<&str> = data
+            .draws
+            .iter()
+            .map(|d| asm.parts[d.part].name.as_str())
+            .collect();
+        assert_eq!(order, ["low", "high", "far", "near"]);
+    }
+}

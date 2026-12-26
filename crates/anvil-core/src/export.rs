@@ -26,10 +26,10 @@ pub fn export_assembly(
         ExportFormat::Stl => export_stl_bytes(assembly, include_payloads)?,
         ExportFormat::ThreeMf => export_threemf_bytes(assembly, include_payloads)?,
     };
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, &bytes).with_context(|| format!("failed writing {}", path.display()))?;
     Ok(bytes.len())
