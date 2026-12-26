@@ -1,0 +1,493 @@
+//! Drives every tool on the example designs, without a GUI.
+
+mod common;
+
+use anvil_core::{ContactMode, ExportFormat, PrintabilityReport, PushDef, SimTestDef};
+use anvil_mcp::requests::*;
+use anvil_mcp::{AnvilMcpServer, McpConfig, serve_stdio};
+use anvil_render::SectionPlane;
+use common::*;
+use rmcp::handler::server::wrapper::Parameters;
+use serde_json::{Value, json};
+use std::path::Path;
+
+/// A slab on a post, whose underside needs support.
+const MUSHROOM: &str = r#"
+const slab = box(40, 40, 5, { centered: true }).translate(0, 0, 22);
+assembly("mushroom").part("mushroom", cylinder(5, 20).union(slab));
+"#;
+
+async fn loaded(script: &str) -> AnvilMcpServer {
+    let server = server(None);
+    set_script(&server, script).await;
+    server
+}
+
+async fn set_script(server: &AnvilMcpServer, script: &str) -> Value {
+    let request = SetScriptRequest {
+        script: script.into(),
+        params: None,
+    };
+    json(server.set_script(Parameters(request)).await)
+}
+
+fn names(list: &Value) -> Vec<&str> {
+    let items = list.as_array().unwrap().iter();
+    items.map(|item| item["name"].as_str().unwrap()).collect()
+}
+
+fn param<'a>(design: &'a Value, name: &str) -> &'a Value {
+    let params = design["params"].as_array().unwrap();
+    params.iter().find(|p| p["name"] == name).unwrap()
+}
+
+#[tokio::test]
+async fn api_reference_has_the_workflow_and_the_scripting_api() {
+    let result = server(None).get_api_reference().await.unwrap();
+    let text = &result.content[0].as_text().unwrap().text;
+    assert!(text.contains(anvil_cad::scripting_api_reference()));
+    let tools = AnvilMcpServer::new(&McpConfig::default());
+    let tools = rmcp::ServerHandler::get_info(&tools).instructions.unwrap() + text;
+    for step in [
+        "get_api_reference",
+        "set_script",
+        "render_views",
+        "measure",
+        "analyze_printability",
+        "run_simulation",
+        "export_model",
+    ] {
+        assert!(tools.contains(step), "{step} is not explained");
+    }
+}
+
+#[tokio::test]
+async fn set_script_summarizes_the_design() {
+    let server = server(None);
+    let stand = set_script(&server, PHONE_STAND).await;
+    assert_eq!(stand["name"], "phone_stand");
+    assert_eq!(stand["bridge_synced"], false);
+    assert!(stand.get("warnings").is_none());
+    let width = param(&stand, "width");
+    let expected = json!({
+        "name": "width", "default": 72.0, "value": 72.0, "min": 50.0, "max": 110.0, "step": 2.0,
+        "unit": "mm", "description": "Stand width",
+    });
+    assert_eq!(*width, expected);
+
+    assert_eq!(names(&stand["parts"]), ["stand", "phone"]);
+    let (part, phone) = (&stand["parts"][0], &stand["parts"][1]);
+    assert_eq!(part["material"], "PLA");
+    assert_eq!(part["infill"], 0.25);
+    assert_eq!(part["color"], "#3b82f6");
+    assert_eq!(part["is_payload"], false);
+    assert_eq!(part["stats"]["watertight"], true);
+    assert_eq!(part["stats"]["size_mm"][0], 72.0);
+    assert_eq!(phone["is_payload"], true);
+    assert_eq!(phone["stats"]["mass_g"], 200.0);
+    assert_eq!(names(&stand["tests"]), ["tip_stability"]);
+
+    let gears = set_script(&server, MESHING_GEARS).await;
+    assert_eq!(gears["name"], "meshing_gears");
+    assert_eq!(names(&gears["joints"]).len(), 3);
+    assert_eq!(gears["parts"][0]["fixed"], true);
+    assert_eq!(gears["parts"][1]["stats"]["gear"]["teeth"], 16);
+}
+
+#[tokio::test]
+async fn failing_script_names_the_line_and_keeps_the_design() {
+    let server = loaded(PLATE).await;
+    let request = SetScriptRequest {
+        script: "const a = 1;\nboxx(a);".into(),
+        params: None,
+    };
+    let message = error(server.set_script(Parameters(request)).await);
+    assert!(message.contains("boxx") && message.contains("line 2"));
+    let state = json(server.get_state(defaults()).await);
+    assert_eq!(state["assembly"]["name"], "plate");
+    assert_eq!(state["script"], PLATE);
+}
+
+#[tokio::test]
+async fn load_script_file_reads_from_disk() {
+    let server = server(None);
+    let request = LoadScriptFileRequest {
+        path: example_path("phone_stand.js"),
+        params: Some([("width".to_string(), 90.0)].into()),
+    };
+    let design = json(server.load_script_file(Parameters(request)).await);
+    assert_eq!(design["name"], "phone_stand");
+    assert_eq!(param(&design, "width")["value"], 90.0);
+
+    let request = LoadScriptFileRequest {
+        path: example_path("missing.js"),
+        params: None,
+    };
+    let message = error(server.load_script_file(Parameters(request)).await);
+    assert!(message.contains("missing.js"));
+}
+
+#[tokio::test]
+async fn update_params_merges_or_resets() {
+    let server = loaded(PLATE).await;
+    let update = async |params: &[(&str, f64)], reset_others| {
+        let request = UpdateParamsRequest {
+            params: params.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            reset_others,
+        };
+        server.update_params(Parameters(request)).await
+    };
+    let values = |design: &Value| {
+        ["width", "height"].map(|name| param(design, name)["value"].as_f64().unwrap())
+    };
+
+    let design = json(update(&[("width", 60.0)], None).await);
+    assert_eq!(values(&design), [60.0, 5.0]);
+    assert_eq!(design["parts"][0]["stats"]["size_mm"][0], 60.0);
+    let design = json(update(&[("height", 8.0)], None).await);
+    assert_eq!(values(&design), [60.0, 8.0]);
+    let design = json(update(&[("height", 9.0)], Some(true)).await);
+    assert_eq!(values(&design), [40.0, 9.0]);
+
+    let design = json(update(&[("width", 500.0)], None).await);
+    assert_eq!(values(&design), [80.0, 9.0]);
+    assert!(design["warnings"][0].as_str().unwrap().contains("limited"));
+
+    let message = error(update(&[("widht", 30.0)], None).await);
+    assert!(message.contains("widht") && message.contains("width"));
+    let state = json(server.get_state(defaults()).await);
+    assert_eq!(values(&state["assembly"]), [80.0, 9.0]);
+}
+
+#[tokio::test]
+async fn tools_ask_for_a_design_first() {
+    let server = server(None);
+    let export = ExportModelRequest {
+        path: output_path("nothing.stl").to_str().unwrap().into(),
+        ..Default::default()
+    };
+    for result in [
+        server.render_views(defaults()).await,
+        server.measure(defaults()).await,
+        server.analyze_printability(defaults()).await,
+        server.run_simulation(defaults()).await,
+        server.update_params(defaults()).await,
+        server.export_model(Parameters(export)).await,
+    ] {
+        assert!(error(result).contains("set_script"));
+    }
+    let state = json(server.get_state(defaults()).await);
+    assert_eq!(state["assembly"], Value::Null);
+    assert_eq!(state["gui_connected"], false);
+}
+
+#[tokio::test]
+async fn measure_reports_pairs_and_totals() {
+    let server = loaded(MESHING_GEARS).await;
+    let all = json(server.measure(defaults()).await);
+    assert_eq!(all["clearances"].as_array().unwrap().len(), 3);
+    assert_eq!(all["parts"].as_array().unwrap().len(), 3);
+    assert_eq!(all["bounds_mm"], all["printable_bounds_mm"]);
+    let masses = all["parts"].as_array().unwrap().iter();
+    let sum: f64 = masses.map(|p| p["mass_g"].as_f64().unwrap()).sum();
+    let total = all["total_printable_mass_g"].as_f64().unwrap();
+    assert!((sum - total).abs() < 0.01, "{sum} != {total}");
+
+    let pair = async |a: &str, b: Option<&str>, min_clearance_mm| {
+        let request = MeasureRequest {
+            part_a: Some(a.into()),
+            part_b: b.map(Into::into),
+            min_clearance_mm,
+        };
+        server.measure(Parameters(request)).await
+    };
+    let mesh = json(pair("gear_drive", Some("gear_driven"), Some(0.01)).await);
+    let gap = mesh["clearance"]["signed_distance_mm"].as_f64().unwrap();
+    assert!((0.05..1.0).contains(&gap), "the teeth are {gap} mm apart");
+    assert_eq!(mesh["clearance"]["status"], "ok");
+    assert_eq!(names(&mesh["parts"]), ["gear_drive", "gear_driven"]);
+    let strict = json(pair("gear_drive", Some("gear_driven"), Some(2.0)).await);
+    assert_eq!(strict["clearance"]["status"], "tight");
+
+    assert!(error(pair("gear_drive", None, None).await).contains("part_b"));
+    let message = error(pair("gear_drive", Some("lid"), None).await);
+    assert!(message.contains("lid") && message.contains("base_plate"));
+}
+
+#[tokio::test]
+async fn payloads_do_not_count_as_printed() {
+    let server = loaded(PHONE_STAND).await;
+    let all = json(server.measure(defaults()).await);
+    assert_ne!(all["bounds_mm"], all["printable_bounds_mm"]);
+    let stand = &all["parts"][0]["mass_g"];
+    assert_eq!(all["total_printable_mass_g"], *stand);
+}
+
+#[tokio::test]
+async fn printability_attaches_an_overhang_heatmap() {
+    let server = loaded(PHONE_STAND).await;
+    let (report, images) = unpack(server.analyze_printability(defaults()).await);
+    let parsed: PrintabilityReport = serde_json::from_value(report.clone()).unwrap();
+    assert!(parsed.fits_bed);
+    assert_eq!(parsed.bed_size_mm, [220.0; 3]);
+    assert_eq!(parsed.parts.len(), 1, "the phone is not printed");
+    assert!(report.get("heatmap_error").is_none(), "{report}");
+    let [heatmap] = &images[..] else {
+        panic!("expected one image, got {}", images.len());
+    };
+    assert_eq!(heatmap.size, [1024, 384]);
+    // The stand prints without support, unlike a slab on a post.
+    let hot = |png: &Png| png.count(|r, _, b| r > 150 && r > b + 100);
+    assert_eq!(parsed.parts[0].overhang_area_mm2, 0.0);
+    set_script(&server, MUSHROOM).await;
+    let (report, mushroom) = unpack(server.analyze_printability(defaults()).await);
+    assert!(report["parts"][0]["overhang_area_mm2"].as_f64().unwrap() > 1000.0);
+    let (marked, baseline) = (hot(&mushroom[0]), hot(heatmap));
+    assert!(marked > baseline + 5000, "{marked} pixels are marked");
+
+    let request = AnalyzePrintabilityRequest {
+        bed_size_mm: Some([30.0; 3]),
+        render_heatmap: Some(false),
+        ..Default::default()
+    };
+    let small_bed = json(server.analyze_printability(Parameters(request)).await);
+    assert_eq!(small_bed["fits_bed"], false);
+    let request = AnalyzePrintabilityRequest {
+        overhang_angle_deg: Some(120.0),
+        ..Default::default()
+    };
+    let message = error(server.analyze_printability(Parameters(request)).await);
+    assert!(message.contains("overhang_angle_deg"));
+}
+
+#[tokio::test]
+async fn render_views_defaults_to_a_contact_sheet() {
+    let server = loaded(MESHING_GEARS).await;
+    let (json, images) = unpack(server.render_views(defaults()).await);
+    let expected = json!([{
+        "views": ["iso", "front", "right", "top"], "width": 1024, "height": 768,
+    }]);
+    assert_eq!(json["images"], expected);
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].size, [1024, 768]);
+    let orange = images[0].count(|r, _, b| r > b + 80);
+    assert!(orange > 5000, "the drive gear covers {orange} pixels");
+}
+
+#[tokio::test]
+async fn render_views_returns_single_images_and_saves_them() {
+    let server = loaded(PLATE).await;
+    let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join("render_views/nested");
+    let _ = std::fs::remove_dir_all(&directory);
+    let request = RenderViewsRequest {
+        views: Some(vec!["front".into(), "top".into()]),
+        contact_sheet: Some(false),
+        width: Some(320),
+        height: Some(200),
+        show_grid: Some(false),
+        save_to_path: Some(directory.join("plate.png").to_str().unwrap().into()),
+        ..Default::default()
+    };
+    let (json, images) = unpack(server.render_views(Parameters(request)).await);
+    assert_eq!(images.len(), 2);
+    for (i, view) in ["front", "top"].into_iter().enumerate() {
+        assert_eq!(json["images"][i]["views"], json!([view]));
+        assert_eq!(images[i].size, [320, 200]);
+        let path = directory.join(format!("plate_{view}.png"));
+        assert_eq!(json["images"][i]["saved_to"], path.to_str().unwrap());
+        let saved = Png::decode(&std::fs::read(path).unwrap());
+        assert!(saved.pixels == images[i].pixels);
+    }
+    let red = |i: usize| images[i].count(|r, _, b| r > b + 80);
+    assert!(red(1) > red(0), "the plate is widest from above");
+}
+
+#[tokio::test]
+async fn render_views_supports_cameras_sections_and_highlights() {
+    let server = loaded(PLATE).await;
+    let render = async |request: RenderViewsRequest| {
+        let request = RenderViewsRequest {
+            width: Some(320),
+            show_grid: Some(false),
+            ..request
+        };
+        server.render_views(Parameters(request)).await
+    };
+    let camera = |distance: f32| RenderViewsRequest {
+        custom_camera: Some(CustomCamera {
+            eye: [0.0, -distance, distance],
+            target: [0.0; 3],
+        }),
+        ..Default::default()
+    };
+    let red = |png: &Png| png.count(|r, _, b| r > b + 80);
+    let (json, near) = unpack(render(camera(60.0)).await);
+    assert_eq!(json["images"][0]["views"], json!(["custom"]));
+    assert_eq!(near[0].size, [320, 240]);
+    let (_, far) = unpack(render(camera(200.0)).await);
+    assert!(red(&near[0]) > 4 * red(&far[0]));
+
+    let (_, cut) = unpack(
+        render(RenderViewsRequest {
+            section_plane: Some(SectionPlane::new([1.0, 0.0, 0.0], 0.0)),
+            ..camera(60.0)
+        })
+        .await,
+    );
+    assert!(red(&cut[0]) < red(&near[0]) * 3 / 4);
+
+    let unknown = render(RenderViewsRequest {
+        highlight_part: Some("lid".into()),
+        ..Default::default()
+    });
+    assert!(error(unknown.await).contains("lid"));
+}
+
+#[tokio::test]
+async fn simulation_of_the_gears_reports_telemetry_and_keyframes() {
+    let server = loaded(MESHING_GEARS).await;
+    let (sim, images) = unpack(server.run_simulation(defaults()).await);
+    assert_eq!(sim["test_name"], "gear_drive_test");
+    assert_eq!(sim["contact_mode"], "hybrid");
+    assert_eq!(sim["passed"], true, "{}", sim["summary"]);
+    assert_eq!(sim["bridge_synced"], false);
+    assert!(sim.get("keyframes").is_none());
+    assert_eq!(sim["part_summaries"].as_array().unwrap().len(), 3);
+    let shown = sim["keyframe_times_shown_s"].as_array().unwrap();
+    assert_eq!(shown.len(), 4);
+    assert_eq!((&shown[0], &shown[3]), (&json!(0.0), &json!(2.0)));
+    assert!(sim["keyframe_count"].as_u64().unwrap() > 4);
+
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].size, [1024, 768]);
+    let cell = |x, y| images[0].crop([x, y], [511, 383]);
+    assert!(cell(0, 0) != cell(513, 385), "the gears turn");
+
+    let state = json(server.get_state(defaults()).await);
+    assert_eq!(state["last_simulation"]["test_name"], "gear_drive_test");
+    set_script(&server, PLATE).await;
+    let state = json(server.get_state(defaults()).await);
+    assert_eq!(state["last_simulation"], Value::Null);
+}
+
+#[tokio::test]
+async fn simulation_of_the_stand_sweeps_forces() {
+    let server = loaded(PHONE_STAND).await;
+    let request = RunSimulationRequest {
+        test_name: Some("tip_stability".into()),
+        keyframe_count: Some(2),
+        view: Some("right".into()),
+        width: Some(640),
+        ..Default::default()
+    };
+    let (sim, images) = unpack(server.run_simulation(Parameters(request)).await);
+    assert_eq!(sim["tip_sweep"].as_array().unwrap().len(), 4);
+    assert_eq!(sim["part_summaries"][1]["name"], "phone");
+    assert_eq!(images[0].size, [640, 240]);
+}
+
+#[tokio::test]
+async fn simulation_accepts_an_override_and_rejects_bad_requests() {
+    let server = loaded(PLATE).await;
+    let request = RunSimulationRequest {
+        override_test: Some(SimTestDef {
+            name: "shove".into(),
+            duration_s: 0.3,
+            contact_mode: ContactMode::FullContact,
+            pushes: vec![PushDef {
+                target: "plate".into(),
+                point: None,
+                dir: [1.0, 0.0, 0.0],
+                force_n: 1.0,
+                start_s: 0.0,
+                duration_s: 0.2,
+            }],
+            ..Default::default()
+        }),
+        render_keyframes: Some(false),
+        ..Default::default()
+    };
+    let sim = json(server.run_simulation(Parameters(request)).await);
+    assert_eq!(sim["test_name"], "shove");
+    assert_eq!(sim["contact_mode"], "full_contact");
+    let moved = &sim["part_summaries"][0]["max_displacement_mm"];
+    assert!(moved.as_f64().unwrap() > 1.0, "{moved}");
+
+    let bad_test = RunSimulationRequest {
+        test_name: Some("flight".into()),
+        ..Default::default()
+    };
+    let message = error(server.run_simulation(Parameters(bad_test)).await);
+    assert!(message.contains("flight") && message.contains("rest"));
+    let bad_view = RunSimulationRequest {
+        view: Some("inside".into()),
+        ..Default::default()
+    };
+    let message = error(server.run_simulation(Parameters(bad_view)).await);
+    assert!(message.contains("inside"));
+}
+
+#[tokio::test]
+async fn export_writes_stl_and_3mf() {
+    let server = loaded(PHONE_STAND).await;
+    let export = async |path: &Path, format, include_payloads| {
+        let request = ExportModelRequest {
+            path: path.to_str().unwrap().into(),
+            format,
+            include_payloads,
+        };
+        server.export_model(Parameters(request)).await
+    };
+
+    let path = output_path("stand.stl");
+    let stl = json(export(&path, None, None).await);
+    let bytes = std::fs::read(&path).unwrap();
+    let expected = json!({
+        "path": path.to_str().unwrap(), "format": "stl", "bytes_written": bytes.len(),
+        "part_count": 1, "all_watertight": true,
+    });
+    assert_eq!(stl, expected);
+    let triangles = u32::from_le_bytes(bytes[80..84].try_into().unwrap());
+    assert_eq!(bytes.len(), 84 + 50 * triangles as usize);
+
+    let path = output_path("stand.3MF");
+    let threemf = json(export(&path, None, Some(true)).await);
+    assert_eq!(threemf["format"], "3mf");
+    assert_eq!(threemf["part_count"], 2);
+    assert!(std::fs::read(&path).unwrap().starts_with(b"PK"));
+
+    let path = output_path("stand.model");
+    assert!(error(export(&path, None, None).await).contains("format"));
+    json(export(&path, Some(ExportFormat::Stl), None).await);
+    assert!(path.exists());
+}
+
+#[tokio::test]
+async fn export_without_printed_parts_is_an_error() {
+    let server = loaded(r#"assembly("a").payload("p", cube(5));"#).await;
+    let path = output_path("payload.stl");
+    let request = ExportModelRequest {
+        path: path.to_str().unwrap().into(),
+        ..Default::default()
+    };
+    let message = error(server.export_model(Parameters(request)).await);
+    assert!(message.contains("include_payloads"));
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn initial_script_is_loaded() {
+    let server = server(None);
+    let path = example_path("meshing_gears.js");
+    server.load_initial_script(Path::new(&path)).await.unwrap();
+    let state = json(server.get_state(defaults()).await);
+    assert_eq!(state["assembly"]["name"], "meshing_gears");
+    let missing = server.load_initial_script(Path::new("missing.js")).await;
+    assert!(missing.is_err());
+}
+
+#[test]
+fn server_future_can_run_on_any_runtime_thread() {
+    fn assert_send<T: Send>(_: T) {}
+    assert_send(serve_stdio(McpConfig::default()));
+}

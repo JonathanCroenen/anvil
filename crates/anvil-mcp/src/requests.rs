@@ -1,0 +1,149 @@
+//! Arguments of the MCP tools. The field docs become the descriptions in the tools' JSON schemas.
+
+use anvil_core::{ExportFormat, ParamOverrides, SimTestDef};
+use anvil_render::SectionPlane;
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetScriptRequest {
+    /// Complete JavaScript source of the design, ending with an `assembly()` chain.
+    pub script: String,
+    /// Values for the script's `param()` calls by name. Parameters left out use their defaults.
+    pub params: Option<ParamOverrides>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LoadScriptFileRequest {
+    /// Path of a `.js` CAD script on this machine.
+    pub path: String,
+    /// Values for the script's `param()` calls by name. Parameters left out use their defaults.
+    pub params: Option<ParamOverrides>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateParamsRequest {
+    /// New parameter values by name, in the units declared by the script.
+    pub params: ParamOverrides,
+    /// Return all parameters that are not listed in `params` to their script defaults. By default
+    /// they keep their current values.
+    pub reset_others: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetStateRequest {
+    /// Adopt the script and parameters currently open in the GUI, replacing the ones loaded here.
+    /// This also happens when nothing is loaded here yet.
+    pub pull_from_gui: Option<bool>,
+}
+
+/// Camera position in world millimeters.
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CustomCamera {
+    /// Position of the camera `[x, y, z]` in mm.
+    pub eye: [f32; 3],
+    /// Point the camera looks at `[x, y, z]` in mm.
+    pub target: [f32; 3],
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RenderViewsRequest {
+    /// Any of `iso`, `front`, `back`, `left`, `right`, `top` and `bottom`. Defaults to iso, front,
+    /// right and top, unless `custom_camera` is given.
+    pub views: Option<Vec<String>>,
+    /// Extra view from an explicit camera position, for close-ups and unusual angles.
+    pub custom_camera: Option<CustomCamera>,
+    /// Combine several views into one labeled image (default true). False returns one full-size
+    /// image per view.
+    pub contact_sheet: Option<bool>,
+    /// Width of each returned image in pixels (default 1024).
+    pub width: Option<u32>,
+    /// Height of each returned image in pixels. The default gives every view an aspect ratio of
+    /// 4:3.
+    pub height: Option<u32>,
+    /// Cut the assembly open to show its inside. Everything beyond the plane, on the side `axis`
+    /// points to, is removed, so look from that side.
+    pub section_plane: Option<SectionPlane>,
+    /// Move parts apart along their `explode_dir`: 0 is assembled (default), 1 is far apart.
+    pub explode_factor: Option<f32>,
+    /// Show the build plate grid of 10 mm squares (default true).
+    pub show_grid: Option<bool>,
+    /// Show payload parts, which are simulated but not printed (default true).
+    pub show_payloads: Option<bool>,
+    /// Color faces that need print support from yellow to red (default false). These faces point
+    /// down, so include the `bottom` view or a low custom camera.
+    pub overhang_heatmap: Option<bool>,
+    /// Largest printable overhang for the heatmap, in degrees from vertical (default 45).
+    pub overhang_angle_deg: Option<f32>,
+    /// Name of a part to emphasize.
+    pub highlight_part: Option<String>,
+    /// Also write the PNG to this path. With several images, the view name is added to the file
+    /// name.
+    pub save_to_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MeasureRequest {
+    /// First part of a distance measurement. Leave out both parts to check every pair.
+    pub part_a: Option<String>,
+    /// Second part of a distance measurement.
+    pub part_b: Option<String>,
+    /// Gaps smaller than this many mm are reported as `tight` (default 0.2).
+    pub min_clearance_mm: Option<f32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AnalyzePrintabilityRequest {
+    /// Nozzle diameter in mm (default 0.4).
+    pub nozzle_mm: Option<f32>,
+    /// Largest printable overhang in degrees from vertical (default 45).
+    pub overhang_angle_deg: Option<f32>,
+    /// Print volume `[x, y, z]` in mm (default 220 x 220 x 220).
+    pub bed_size_mm: Option<[f32; 3]>,
+    /// Smallest acceptable gap between printed parts in mm (default 0.2).
+    pub min_clearance_mm: Option<f32>,
+    /// Attach an image of the overhangs seen from below (default true).
+    pub render_heatmap: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunSimulationRequest {
+    /// Name of a `.test()` of the script. Defaults to its first test, or to a plain gravity drop
+    /// when it has none.
+    pub test_name: Option<String>,
+    /// Test to run in place of the script's tests.
+    pub override_test: Option<SimTestDef>,
+    /// Attach an image with evenly spaced moments of the simulation (default true).
+    pub render_keyframes: Option<bool>,
+    /// Number of moments to show, from 1 to 8 (default 4). The first and last are always included,
+    /// and 1 shows only the last.
+    pub keyframe_count: Option<usize>,
+    /// View of the keyframes: `iso` (default), `front`, `back`, `left`, `right`, `top` or `bottom`.
+    pub view: Option<String>,
+    /// Width of the keyframe image in pixels (default 1024).
+    pub width: Option<u32>,
+    /// Height of the keyframe image in pixels. The default gives every keyframe an aspect ratio of
+    /// 4:3.
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExportModelRequest {
+    /// File to write. Missing directories are created.
+    pub path: String,
+    /// `stl` merges all parts into one mesh. `3mf` keeps parts, names and colors separate. Defaults
+    /// to the extension of `path`.
+    pub format: Option<ExportFormat>,
+    /// Include payload parts, which are not meant to be printed (default false).
+    pub include_payloads: Option<bool>,
+}

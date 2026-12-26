@@ -1,0 +1,178 @@
+//! Speaks JSON-RPC to the server over an in-memory stream, as an MCP client would over stdio.
+
+mod common;
+
+use common::*;
+use rmcp::ServiceExt;
+use rmcp::model::CallToolResult;
+use serde_json::{Value, json};
+use tokio::io::{
+    AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf, split,
+};
+use tokio::task::JoinHandle;
+
+struct Client {
+    lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
+    writer: WriteHalf<DuplexStream>,
+    next_id: u64,
+    session: JoinHandle<()>,
+}
+
+impl Client {
+    /// Connects to a new server and completes the handshake.
+    async fn connect() -> (Self, Value) {
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let session = tokio::spawn(async move {
+            let service = server(None).serve(split(theirs)).await.unwrap();
+            service.waiting().await.unwrap();
+        });
+        let (reader, writer) = split(ours);
+        let mut client = Self {
+            lines: BufReader::new(reader).lines(),
+            writer,
+            next_id: 1,
+            session,
+        };
+        let params = json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "test", "version": "0" },
+        });
+        let info = client.request("initialize", params).await;
+        let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        client.send(initialized).await;
+        (client, info["result"].clone())
+    }
+
+    async fn send(&mut self, message: Value) {
+        let line = format!("{message}\n");
+        self.writer.write_all(line.as_bytes()).await.unwrap();
+    }
+
+    /// Sends a request and returns the whole response message.
+    async fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        self.send(request).await;
+        loop {
+            let line = self.lines.next_line().await.unwrap();
+            let message: Value = serde_json::from_str(&line.expect("a response")).unwrap();
+            if message["id"] == id {
+                return message;
+            }
+        }
+    }
+
+    async fn call(&mut self, tool: &str, arguments: Value) -> CallToolResult {
+        let params = json!({ "name": tool, "arguments": arguments });
+        let mut response = self.request("tools/call", params).await;
+        assert!(response.get("error").is_none(), "{response}");
+        serde_json::from_value(response["result"].take()).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn handshake_introduces_the_server() {
+    let (client, info) = Client::connect().await;
+    assert_eq!(info["serverInfo"]["name"], "anvil");
+    assert!(info["capabilities"]["tools"].is_object());
+    let instructions = info["instructions"].as_str().unwrap();
+    assert!(instructions.contains("get_api_reference"));
+
+    // Closing the stream ends the session.
+    let Client {
+        writer,
+        lines,
+        session,
+        ..
+    } = client;
+    drop(lines.into_inner().into_inner().unsplit(writer));
+    session.await.unwrap();
+}
+
+#[tokio::test]
+async fn every_tool_is_listed_with_a_schema() {
+    let (mut client, _) = Client::connect().await;
+    let response = client.request("tools/list", json!({})).await;
+    let tools = response["result"]["tools"].as_array().unwrap();
+    let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    let expected = [
+        "analyze_printability",
+        "clear_annotations",
+        "export_model",
+        "get_api_reference",
+        "get_state",
+        "load_script_file",
+        "measure",
+        "render_views",
+        "run_simulation",
+        "set_script",
+        "update_params",
+    ];
+    assert_eq!(names, expected);
+    for tool in tools {
+        assert!(tool["description"].as_str().unwrap().len() > 40, "{tool}");
+        assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
+        let properties = tool["inputSchema"]["properties"].as_object();
+        for (name, schema) in properties.into_iter().flatten() {
+            assert!(schema["description"].is_string(), "{} {name}", tool["name"]);
+        }
+    }
+    let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
+    assert_eq!(
+        tool("set_script")["inputSchema"]["required"],
+        json!(["script"])
+    );
+    assert!(
+        tool("render_views")["inputSchema"]
+            .get("required")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn tools_are_called_with_plain_json() {
+    let (mut client, _) = Client::connect().await;
+    let result = client
+        .call(
+            "set_script",
+            json!({ "script": PLATE, "params": { "width": 60 } }),
+        )
+        .await;
+    let (design, _) = unpack_content(&result);
+    assert_eq!(design["parts"][0]["stats"]["size_mm"][0], 60.0);
+
+    let arguments = json!({
+        "views": ["iso", "bottom"],
+        "width": 400,
+        "section_plane": { "axis": [1, 0, 0], "offset_mm": 0 },
+    });
+    let result = client.call("render_views", arguments).await;
+    let (_, images) = unpack_content(&result);
+    assert_eq!(images[0].size, [400, 150]);
+
+    let arguments = json!({
+        "override_test": { "name": "quick", "duration_s": 0.1 },
+        "render_keyframes": false,
+    });
+    let (sim, _) = unpack_content(&client.call("run_simulation", arguments).await);
+    assert_eq!(sim["test_name"], "quick");
+}
+
+#[tokio::test]
+async fn mistakes_come_back_as_tool_errors() {
+    let (mut client, _) = Client::connect().await;
+    for (tool, arguments, hint) in [
+        ("measure", json!({}), "set_script"),
+        ("set_script", json!({ "script": "nope()" }), "nope"),
+        ("set_script", json!({ "code": PLATE }), "code"),
+        ("render_views", json!({ "views": "iso" }), "sequence"),
+    ] {
+        let result = client.call(tool, arguments).await;
+        assert_eq!(result.is_error, Some(true));
+        let text = &result.content[0].as_text().unwrap().text;
+        assert!(text.contains(hint), "{text}");
+    }
+}

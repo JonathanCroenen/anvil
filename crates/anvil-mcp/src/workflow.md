@@ -1,0 +1,25 @@
+# Working with Anvil
+
+Anvil turns a JavaScript script into watertight, printable parts, then lets you look at them,
+measure them, check them for 3D printing, simulate them and export them. The server holds one design
+at a time, and every tool works on that design.
+
+1. `set_script` evaluates a complete script and makes it the current design. An error leaves the
+   previous design in place and names the script line. `load_script_file` does the same for a file.
+2. `render_views` shows the design. Look at every new shape before you rely on it. Use
+   `section_plane` for internal features, `explode_factor` for assemblies and `custom_camera` for
+   close-ups.
+3. `measure` gives exact gaps, overlaps, sizes and masses. `analyze_printability` checks overhangs,
+   wall thickness, bed fit and clearances, and shows the overhangs from below.
+4. `run_simulation` runs a `.test()` of the script, or an `override_test`, and reports tipping,
+   motion and collisions with images of key moments.
+5. `export_model` writes `.3mf` (separate named, colored parts) or `.stl` (one merged mesh).
+
+Declare every dimension worth tuning with `param()`. `update_params` then changes it without
+resending the script.
+
+If the user has the Anvil window open, changes appear there live and results say
+`"bridge_synced": true`. The user can click on the model to leave notes: `get_state` returns them as
+`annotations`, each with a part, a point in mm and a text. Read them when the user refers to
+something in the window, and use `clear_annotations` once they are dealt with. `get_state` with
+`pull_from_gui` adopts edits that the user made in the window.

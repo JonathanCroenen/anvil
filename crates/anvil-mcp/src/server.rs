@@ -1,0 +1,781 @@
+//! The MCP server: shared design state and the tools that work on it.
+
+use crate::McpConfig;
+use crate::bridge::{BridgeClient, BridgeError};
+use crate::images::{self, KeyframePlan, KeyframeSheet, RenderedImage, ViewPlan};
+use crate::requests::*;
+use crate::summary;
+use anvil_core::{
+    Annotation, Assembly, BridgeCommand, ExportFormat, ParamOverrides, SimResult, SimTestDef,
+};
+use anvil_render::OffscreenRenderer;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{
+    CallToolResult, ContentBlock, Implementation, IntoContents, ServerCapabilities, ServerConfig,
+};
+use rmcp::{ServerHandler, tool, tool_handler, tool_router};
+use serde_json::{Map, Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+const WORKFLOW: &str = include_str!("workflow.md");
+
+const INSTRUCTIONS: &str = "\
+Anvil is a parametric 3D CAD, physics and 3D-printing studio. You write a JavaScript script that \
+builds solids with a CSG kernel, and Anvil renders, measures, print-checks, simulates and exports \
+the result. All lengths are millimeters and Z is up.
+
+Call get_api_reference before you write your first script. The scripting API is specific to Anvil, \
+and guessing it fails.
+
+Then iterate: set_script -> render_views -> measure / analyze_printability -> run_simulation -> \
+export_model. Look at a render after every change of shape. Use update_params to tune dimensions \
+declared with param().
+
+If the user has the Anvil window open, your changes show up there live. get_state returns the notes \
+they pinned to the model.";
+
+const NO_DESIGN: &str = "no design is loaded: call set_script or load_script_file first, or \
+                         get_state to adopt the one open in the GUI";
+
+/// Failure of a tool call, sent to the agent as an error result with the full cause.
+#[derive(Debug)]
+pub struct ToolError(anyhow::Error);
+
+impl<E: Into<anyhow::Error>> From<E> for ToolError {
+    fn from(error: E) -> Self {
+        Self(error.into())
+    }
+}
+
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl IntoContents for ToolError {
+    fn into_contents(self) -> Vec<ContentBlock> {
+        vec![ContentBlock::text(self.to_string())]
+    }
+}
+
+pub type ToolResult = Result<CallToolResult, ToolError>;
+
+/// A script with the assembly it evaluates to.
+struct Design {
+    script: String,
+    params: ParamOverrides,
+    assembly: Arc<Assembly>,
+}
+
+impl Design {
+    async fn evaluate(script: String, params: ParamOverrides) -> Result<Self> {
+        blocking(move || {
+            let assembly = Arc::new(anvil_cad::evaluate_script(&script, &params)?);
+            Ok(Self {
+                script,
+                params,
+                assembly,
+            })
+        })
+        .await
+    }
+
+    fn set_script_command(&self) -> BridgeCommand {
+        BridgeCommand::SetScript {
+            script: self.script.clone(),
+            params: self.params.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    design: Option<Design>,
+    /// Pins last seen in the GUI.
+    annotations: Vec<Annotation>,
+    /// Latest simulation of the current design.
+    last_sim: Option<Arc<SimResult>>,
+}
+
+impl State {
+    fn replace_design(&mut self, design: Design) -> &Design {
+        self.last_sim = None;
+        self.design.insert(design)
+    }
+}
+
+/// MCP server over one shared design. Clones share their state.
+///
+/// Tools that change the design hold the state lock until the GUI is up to date, so the changes of
+/// concurrent calls never interleave.
+#[derive(Clone)]
+pub struct AnvilMcpServer {
+    state: Arc<Mutex<State>>,
+    bridge: BridgeClient,
+    /// Opens the GPU on the first render.
+    renderer: Arc<OffscreenRenderer>,
+    tool_router: ToolRouter<Self>,
+}
+
+impl AnvilMcpServer {
+    /// Server without a design. [`McpConfig::initial_script_path`] is loaded by
+    /// [`crate::serve_stdio`], or with [`Self::load_initial_script`].
+    pub fn new(config: &McpConfig) -> Self {
+        Self {
+            state: Arc::default(),
+            bridge: BridgeClient::new(config.bridge_port),
+            renderer: Arc::new(OffscreenRenderer::new()),
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    /// Loads a script without showing it in the GUI, where the user may be working on something
+    /// else.
+    pub async fn load_initial_script(&self, path: &Path) -> Result<()> {
+        let script = read_script(path).await?;
+        let design = Design::evaluate(script, ParamOverrides::new()).await?;
+        self.state.lock().await.replace_design(design);
+        Ok(())
+    }
+
+    async fn assembly(&self) -> Result<Arc<Assembly>> {
+        let state = self.state.lock().await;
+        let design = state.design.as_ref().context(NO_DESIGN)?;
+        Ok(design.assembly.clone())
+    }
+
+    /// Makes `script` the current design here and in the GUI.
+    async fn install_script(&self, script: String, params: ParamOverrides) -> ToolResult {
+        let mut state = self.state.lock().await;
+        let design = Design::evaluate(script, params).await?;
+        let design = state.replace_design(design);
+        let synced = self.bridge.send(design.set_script_command()).await;
+        design_result(design, synced, Vec::new())
+    }
+}
+
+#[tool_router]
+impl AnvilMcpServer {
+    /// Returns the scripting API reference and a workflow guide.
+    #[tool(
+        description = "Read this before writing a script. Returns the complete reference of the \
+                       JavaScript CAD API (parameters, 2D profiles, solids, gears, assemblies, \
+                       joints, physics tests) with an example, and a guide to the other tools.",
+        annotations(
+            title = "Get API reference",
+            read_only_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn get_api_reference(&self) -> ToolResult {
+        let reference = anvil_cad::scripting_api_reference();
+        let text = format!("{WORKFLOW}\n{reference}");
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    }
+
+    /// Evaluates a script and makes it the current design.
+    #[tool(
+        description = "Evaluate a complete CAD script and make it the current design. Returns its \
+                       parameters, parts with size, mass and watertightness, joints and tests. If \
+                       the script fails, the error names the script line and the previous design \
+                       stays loaded. The design also appears in the Anvil window when one is open \
+                       (`bridge_synced`).",
+        annotations(
+            title = "Set script",
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn set_script(
+        &self,
+        Parameters(request): Parameters<SetScriptRequest>,
+    ) -> ToolResult {
+        self.install_script(request.script, request.params.unwrap_or_default())
+            .await
+    }
+
+    /// Reads a script from disk and makes it the current design.
+    #[tool(
+        description = "Read a CAD script from a file and make it the current design. Otherwise the \
+                       same as set_script.",
+        annotations(
+            title = "Load script file",
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn load_script_file(
+        &self,
+        Parameters(request): Parameters<LoadScriptFileRequest>,
+    ) -> ToolResult {
+        let script = read_script(&images::absolute_path(&request.path)?).await?;
+        self.install_script(script, request.params.unwrap_or_default())
+            .await
+    }
+
+    /// Changes parameter values of the current design.
+    #[tool(
+        description = "Change values of the current script's param() parameters and rebuild the \
+                       design. Parameters that are not listed keep their values, including changes \
+                       the user made in the Anvil window, unless `reset_others` is true. Values \
+                       outside a parameter's range are limited to it. Returns the same summary as \
+                       set_script.",
+        annotations(
+            title = "Update parameters",
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn update_params(
+        &self,
+        Parameters(request): Parameters<UpdateParamsRequest>,
+    ) -> ToolResult {
+        let reset_others = request.reset_others.unwrap_or(false);
+        let mut state = self.state.lock().await;
+        let gui = self.bridge.send(BridgeCommand::GetState).await;
+        let gui_state = gui.as_ref().ok().and_then(Option::as_ref);
+
+        let script = match (&state.design, gui_state) {
+            (Some(design), _) => design.script.clone(),
+            (None, Some(gui)) if !gui.script.trim().is_empty() => gui.script.clone(),
+            _ => return Err(anyhow!(NO_DESIGN).into()),
+        };
+        let open_in_gui = gui_state.filter(|gui| gui.script == script);
+        let current = match (open_in_gui, &state.design) {
+            (Some(gui), _) => gui.params.clone(),
+            (None, Some(design)) => design.params.clone(),
+            (None, None) => ParamOverrides::new(),
+        };
+        let mut warnings = Vec::new();
+        if let (false, Some(design)) = (reset_others, &state.design)
+            && !summary::overrides_match(&design.assembly, &current)
+        {
+            warnings.push(format!(
+                "the user changed parameters in the GUI, so this update builds on {}",
+                summary::tidy(json!(current))
+            ));
+        }
+
+        let mut params = if reset_others {
+            ParamOverrides::new()
+        } else {
+            current
+        };
+        params.extend(request.params.clone());
+        let design = Design::evaluate(script, params).await?;
+        ensure_known_params(&design.assembly, &request.params)?;
+
+        // UpdateParams needs the same script on both sides and cannot remove overrides.
+        let command = if open_in_gui.is_some() && !reset_others {
+            BridgeCommand::UpdateParams {
+                params: design.params.clone(),
+            }
+        } else {
+            design.set_script_command()
+        };
+        let synced = match gui {
+            Err(error) if error.rejection().is_none() => Err(error),
+            _ => self.bridge.send(command).await,
+        };
+        design_result(state.replace_design(design), synced, warnings)
+    }
+
+    /// Returns the design, the user's annotations and the latest simulation.
+    #[tool(
+        description = "Get the current script, parameters, assembly summary and latest simulation \
+                       result, plus the annotations that the user pinned to the model in the Anvil \
+                       window. `gui_differs` tells that the window shows another script or other \
+                       parameter values than the design loaded here: set `pull_from_gui` to adopt \
+                       them.",
+        annotations(
+            title = "Get state",
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn get_state(&self, Parameters(request): Parameters<GetStateRequest>) -> ToolResult {
+        let mut state = self.state.lock().await;
+        let gui = self.bridge.send(BridgeCommand::GetState).await;
+        let connected = is_connected(&gui);
+        let mut fields = Map::new();
+        if let Ok(Some(gui)) = gui {
+            state.annotations = gui.annotations;
+            let same = state.design.as_ref().is_some_and(|d| {
+                d.script == gui.script && summary::overrides_match(&d.assembly, &gui.params)
+            });
+            let wanted = request.pull_from_gui.unwrap_or(false) || state.design.is_none();
+            if !same && !gui.script.trim().is_empty() {
+                if wanted {
+                    match Design::evaluate(gui.script.clone(), gui.params).await {
+                        Ok(design) => {
+                            state.replace_design(design);
+                        }
+                        Err(error) => {
+                            fields.insert("pull_error".into(), format!("{error:#}").into());
+                            fields.insert("gui_script".into(), gui.script.into());
+                        }
+                    }
+                } else {
+                    fields.insert("gui_differs".into(), true.into());
+                }
+            }
+        }
+
+        let design = state.design.as_ref();
+        let assembly = design.map(|d| summary::assembly(&d.assembly));
+        let last_sim = state.last_sim.as_deref().map(summary::simulation);
+        fields.extend([
+            ("gui_connected".into(), connected.into()),
+            ("script".into(), json!(design.map(|d| &d.script))),
+            ("params".into(), json!(design.map(|d| &d.params))),
+            ("assembly".into(), json!(assembly)),
+            ("annotations".into(), json!(state.annotations)),
+            ("last_simulation".into(), json!(last_sim)),
+        ]);
+        Ok(success(fields, []))
+    }
+
+    /// Removes the user's annotations.
+    #[tool(
+        description = "Remove all annotations that the user pinned to the model, here and in the \
+                       Anvil window. Do this once they have been dealt with.",
+        annotations(
+            title = "Clear annotations",
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn clear_annotations(&self) -> ToolResult {
+        let mut state = self.state.lock().await;
+        let synced = self.bridge.send(BridgeCommand::ClearAnnotations).await;
+        let cleared = std::mem::take(&mut state.annotations).len();
+        let mut fields = Map::from_iter([("cleared".to_string(), json!(cleared))]);
+        insert_sync(&mut fields, synced);
+        Ok(success(fields, []))
+    }
+
+    /// Renders the design to PNG images.
+    #[tool(
+        description = "Render the current design. Without arguments, returns one image with \
+                       labeled iso, front, right and top views. Supports explicit cameras, section \
+                       cuts, exploded views, part highlighting and an overhang heatmap.",
+        annotations(
+            title = "Render views",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn render_views(
+        &self,
+        Parameters(request): Parameters<RenderViewsRequest>,
+    ) -> ToolResult {
+        let plan = ViewPlan::new(request)?;
+        let assembly = self.assembly().await?;
+        let renderer = self.renderer.clone();
+        let images = blocking(move || plan.render(&renderer, &assembly)).await?;
+        let described: Vec<Value> = images.iter().map(describe_image).collect();
+        let fields = Map::from_iter([("images".to_string(), json!(described))]);
+        Ok(success(fields, images.into_iter().map(|image| image.png)))
+    }
+
+    /// Measures distances, sizes and masses.
+    #[tool(
+        description = "Measure the current design. With `part_a` and `part_b`, returns the exact \
+                       distance between them. Without, returns the distance between every pair of \
+                       parts, the overall size and the printed mass. Distances are in mm; negative \
+                       ones are overlaps. Always includes bounds, size, volume, mass and center of \
+                       mass of the parts involved.",
+        annotations(title = "Measure", read_only_hint = true, open_world_hint = false)
+    )]
+    pub async fn measure(&self, Parameters(request): Parameters<MeasureRequest>) -> ToolResult {
+        let min_clearance = min_clearance(request.min_clearance_mm)?;
+        let pair = match (request.part_a, request.part_b) {
+            (Some(a), Some(b)) => Some((a, b)),
+            (None, None) => None,
+            _ => {
+                let error = anyhow!(
+                    "give both part_a and part_b to measure between two parts, or neither to \
+                     check all of them"
+                );
+                return Err(error.into());
+            }
+        };
+        let assembly = self.assembly().await?;
+        let fields = blocking(move || match pair {
+            Some((a, b)) => measure_pair(&assembly, &a, &b, min_clearance),
+            None => Ok(measure_all(&assembly, min_clearance)),
+        })
+        .await?;
+        Ok(success(fields, []))
+    }
+
+    /// Checks the design for 3D printing.
+    #[tool(
+        description = "Check every printed part of the current design for FDM printing: overhangs, \
+                       wall thickness, bed contact, floating pieces, bed fit, filament mass and \
+                       clearances between parts, with concrete warnings. Attaches a view from \
+                       below in which faces that need support are colored yellow to red.",
+        annotations(
+            title = "Analyze printability",
+            read_only_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn analyze_printability(
+        &self,
+        Parameters(request): Parameters<AnalyzePrintabilityRequest>,
+    ) -> ToolResult {
+        let nozzle = positive("nozzle_mm", request.nozzle_mm.unwrap_or(0.4))?;
+        let overhang_angle = images::overhang_angle(request.overhang_angle_deg)?;
+        let bed_size = request.bed_size_mm.unwrap_or([220.0; 3]);
+        for side in bed_size {
+            positive("bed_size_mm", side)?;
+        }
+        let min_clearance = min_clearance(request.min_clearance_mm)?;
+        let with_heatmap = request.render_heatmap.unwrap_or(true);
+
+        let assembly = self.assembly().await?;
+        let renderer = self.renderer.clone();
+        let (report, heatmap) = blocking(move || {
+            let report = anvil_sim::analyze_printability(
+                &assembly,
+                nozzle,
+                overhang_angle,
+                bed_size,
+                min_clearance,
+            );
+            let heatmap = with_heatmap
+                .then(|| images::overhang_heatmap(&renderer, &assembly, overhang_angle));
+            Ok((report, heatmap))
+        })
+        .await?;
+
+        let Value::Object(mut fields) = serde_json::to_value(report)? else {
+            return Err(anyhow!("the report is not a JSON object").into());
+        };
+        let mut image = None;
+        match heatmap {
+            Some(Ok(png)) => {
+                let views = json!(["diagonally from below", "bottom"]);
+                fields.insert("heatmap_views".into(), views);
+                image = Some(png);
+            }
+            Some(Err(error)) => {
+                fields.insert("heatmap_error".into(), format!("{error:#}").into());
+            }
+            None => {}
+        }
+        Ok(success(fields, image))
+    }
+
+    /// Runs a physics test.
+    #[tool(
+        description = "Run a rigid-body physics test on the current design: gravity, pushes, \
+                       motors, gears and joints. Reports whether it passed, how far each part \
+                       moved, tilted and turned, the force at which it tips over, and collisions \
+                       or too small gaps between moving parts. Attaches an image of evenly spaced \
+                       moments. The result also plays in the Anvil window when one is open.",
+        annotations(
+            title = "Run simulation",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn run_simulation(
+        &self,
+        Parameters(request): Parameters<RunSimulationRequest>,
+    ) -> ToolResult {
+        let keyframes = request
+            .render_keyframes
+            .unwrap_or(true)
+            .then(|| KeyframePlan::new(&request))
+            .transpose()?;
+        let assembly = self.assembly().await?;
+        let (test_name, override_test) = (request.test_name, request.override_test);
+        let result = {
+            let assembly = assembly.clone();
+            blocking(move || simulate(&assembly, test_name.as_deref(), override_test)).await?
+        };
+        let result = Arc::new(result);
+        let mut fields = summary::simulation(&result);
+
+        // The design may have been replaced while the simulation ran.
+        let mut state = self.state.lock().await;
+        let current = state.design.as_ref();
+        if current.is_some_and(|d| Arc::ptr_eq(&d.assembly, &assembly)) {
+            state.last_sim = Some(result.clone());
+            let command = BridgeCommand::SetSimResult {
+                result: SimResult::clone(&result),
+            };
+            insert_sync(&mut fields, self.bridge.send(command).await);
+        } else {
+            fields.insert("bridge_synced".into(), false.into());
+            let warning = "the design was replaced during this simulation";
+            fields.insert("warnings".into(), json!([warning]));
+        }
+        drop(state);
+
+        let mut image = None;
+        if let Some(plan) = keyframes
+            && !result.keyframes.is_empty()
+        {
+            let renderer = self.renderer.clone();
+            let sheet =
+                blocking(move || plan.render(&renderer, &assembly, &result.keyframes)).await;
+            match sheet {
+                Ok(KeyframeSheet { png, times_s }) => {
+                    fields.insert("keyframe_times_shown_s".into(), json!(times_s));
+                    image = Some(png);
+                }
+                Err(error) => {
+                    fields.insert("keyframe_error".into(), format!("{error:#}").into());
+                }
+            }
+        }
+        Ok(success(fields, image))
+    }
+
+    /// Writes the design to a mesh file.
+    #[tool(
+        description = "Export the current design for slicing, as .3mf (keeps parts, names and \
+                       colors) or .stl (one merged mesh). An existing file is overwritten.",
+        annotations(
+            title = "Export model",
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn export_model(
+        &self,
+        Parameters(request): Parameters<ExportModelRequest>,
+    ) -> ToolResult {
+        let path = images::absolute_path(&request.path)?;
+        let format = match request.format {
+            Some(format) => format,
+            None => format_of(&path)?,
+        };
+        let include_payloads = request.include_payloads.unwrap_or(false);
+        let assembly = self.assembly().await?;
+        let fields = blocking(move || export(&assembly, path, format, include_payloads)).await?;
+        Ok(success(fields, []))
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for AnvilMcpServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(
+                Implementation::new("anvil", env!("CARGO_PKG_VERSION")).with_title("Anvil CAD"),
+            )
+            .with_instructions(INSTRUCTIONS)
+    }
+}
+
+/// Runs CPU or GPU work off the async threads. A panic in it becomes an error.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .context("internal error")?
+}
+
+async fn read_script(path: &Path) -> Result<String> {
+    tokio::fs::read_to_string(path)
+        .await
+        .with_context(|| format!("could not read the script {}", path.display()))
+}
+
+/// Result with `fields` as JSON text, followed by PNG images.
+fn success(
+    fields: Map<String, Value>,
+    images: impl IntoIterator<Item = Vec<u8>>,
+) -> CallToolResult {
+    let text = summary::tidy(Value::Object(fields)).to_string();
+    let images = images
+        .into_iter()
+        .map(|png| ContentBlock::image(BASE64_STANDARD.encode(png), "image/png"));
+    CallToolResult::success(
+        [ContentBlock::text(text)]
+            .into_iter()
+            .chain(images)
+            .collect(),
+    )
+}
+
+fn is_connected<T>(answer: &Result<T, BridgeError>) -> bool {
+    answer
+        .as_ref()
+        .map_or_else(|error| error.rejection().is_some(), |_| true)
+}
+
+/// Records whether the GUI took over a change, and why it did not if it said so.
+fn insert_sync<T>(fields: &mut Map<String, Value>, synced: Result<T, BridgeError>) {
+    fields.insert("bridge_synced".into(), synced.is_ok().into());
+    if let Some(message) = synced.as_ref().err().and_then(BridgeError::rejection) {
+        fields.insert("bridge_error".into(), message.into());
+    }
+}
+
+fn design_result<T>(
+    design: &Design,
+    synced: Result<T, BridgeError>,
+    mut warnings: Vec<String>,
+) -> ToolResult {
+    let mut fields = summary::assembly(&design.assembly);
+    insert_sync(&mut fields, synced);
+    warnings.extend(summary::override_warnings(&design.assembly, &design.params));
+    if !warnings.is_empty() {
+        fields.insert("warnings".into(), json!(warnings));
+    }
+    Ok(success(fields, []))
+}
+
+fn ensure_known_params(assembly: &Assembly, requested: &ParamOverrides) -> Result<()> {
+    let known: Vec<&str> = assembly.params.iter().map(|p| p.name.as_str()).collect();
+    let unknown: Vec<&str> = requested
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !known.contains(name))
+        .collect();
+    ensure!(
+        unknown.is_empty(),
+        "the script has no parameter {unknown:?}, it has {known:?}; nothing was changed"
+    );
+    Ok(())
+}
+
+fn describe_image(image: &RenderedImage) -> Value {
+    let mut description = json!({
+        "views": image.views,
+        "width": image.size[0],
+        "height": image.size[1],
+    });
+    if let Some(path) = &image.saved_to {
+        description["saved_to"] = path.display().to_string().into();
+    }
+    description
+}
+
+fn measure_pair(
+    assembly: &Assembly,
+    a: &str,
+    b: &str,
+    min_clearance: f32,
+) -> Result<Map<String, Value>> {
+    let mut pair = anvil_sim::measure_between_parts(assembly, a, b)?;
+    // The measurement rates gaps against a clearance of its own.
+    if pair.status != "intersecting" {
+        let tight = pair.signed_distance_mm < min_clearance;
+        pair.status = if tight { "tight" } else { "ok" }.into();
+    }
+    let parts: Vec<Value> = [a, b]
+        .iter()
+        .filter_map(|name| assembly.part_by_name(name))
+        .map(summary::part_stats)
+        .collect();
+    Ok(Map::from_iter([
+        ("min_clearance_mm".to_string(), json!(min_clearance)),
+        ("clearance".to_string(), json!(pair)),
+        ("parts".to_string(), json!(parts)),
+    ]))
+}
+
+fn measure_all(assembly: &Assembly, min_clearance: f32) -> Map<String, Value> {
+    let clearances = anvil_sim::check_clearances(assembly, min_clearance);
+    let mass: f32 = assembly.printable_parts().map(|p| p.stats.mass_g).sum();
+    let parts: Vec<Value> = assembly.parts.iter().map(summary::part_stats).collect();
+    let bounds = summary::bounds(&assembly.bounds());
+    let printable_bounds = summary::bounds(&assembly.printable_bounds());
+    Map::from_iter([
+        ("min_clearance_mm".to_string(), json!(min_clearance)),
+        ("clearances".to_string(), json!(clearances)),
+        ("bounds_mm".to_string(), bounds),
+        ("printable_bounds_mm".to_string(), printable_bounds),
+        ("total_printable_mass_g".to_string(), json!(mass)),
+        ("parts".to_string(), json!(parts)),
+    ])
+}
+
+fn simulate(
+    assembly: &Assembly,
+    test_name: Option<&str>,
+    override_test: Option<SimTestDef>,
+) -> Result<SimResult> {
+    anvil_sim::run_simulation(assembly, test_name, override_test)
+}
+
+fn export(
+    assembly: &Assembly,
+    path: PathBuf,
+    format: ExportFormat,
+    include_payloads: bool,
+) -> Result<Map<String, Value>> {
+    let parts: Vec<_> = assembly
+        .parts
+        .iter()
+        .filter(|p| include_payloads || !p.is_payload)
+        .collect();
+    ensure!(
+        !parts.is_empty(),
+        "there is nothing to export: all parts are payloads, which include_payloads would add"
+    );
+    let bytes = anvil_core::export_assembly(assembly, &path, format, include_payloads)?;
+    Ok(Map::from_iter([
+        ("path".to_string(), path.display().to_string().into()),
+        ("format".to_string(), json!(format)),
+        ("bytes_written".to_string(), json!(bytes)),
+        ("part_count".to_string(), json!(parts.len())),
+        (
+            "all_watertight".to_string(),
+            parts.iter().all(|p| p.stats.watertight).into(),
+        ),
+    ]))
+}
+
+fn format_of(path: &Path) -> Result<ExportFormat> {
+    let extension = path.extension().unwrap_or_default().to_string_lossy();
+    match extension.to_ascii_lowercase().as_str() {
+        "stl" => Ok(ExportFormat::Stl),
+        "3mf" => Ok(ExportFormat::ThreeMf),
+        _ => bail!(
+            "cannot tell the format of {}: use a .stl or .3mf extension, or set format",
+            path.display()
+        ),
+    }
+}
+
+fn min_clearance(value: Option<f32>) -> Result<f32> {
+    let value = value.unwrap_or(0.2);
+    ensure!(
+        value.is_finite() && value >= 0.0,
+        "min_clearance_mm must be at least 0, got {value}"
+    );
+    Ok(value)
+}
+
+fn positive(name: &str, value: f32) -> Result<f32> {
+    ensure!(
+        value.is_finite() && value > 0.0,
+        "{name} must be greater than 0, got {value}"
+    );
+    Ok(value)
+}
