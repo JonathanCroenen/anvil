@@ -92,6 +92,68 @@ impl AnvilApp {
                     studio_card(ui, |ui| {
                         draw_stress_report(ui, &run.analysis.report);
                     });
+
+                    // Per-part visibility overrides so users can ghost or hide specific parts
+                    let analyzed_part = run.inputs.part.clone();
+                    let other_parts: Vec<String> = self
+                        .assembly
+                        .parts
+                        .iter()
+                        .filter(|p| p.name != analyzed_part)
+                        .map(|p| p.name.clone())
+                        .collect();
+                    if !other_parts.is_empty() {
+                        ui.add_space(10.0);
+                        section_label(ui, "Surrounding Parts");
+                        ui.add_space(4.0);
+                        let mut changed = false;
+                        studio_card(ui, |ui| {
+                            for name in &other_parts {
+                                let cur = self
+                                    .render_options
+                                    .part_opacity_overrides
+                                    .as_ref()
+                                    .and_then(|m| m.get(name).copied())
+                                    .unwrap_or(1.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(name).small());
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .selectable_label(cur <= 0.01, "Hide")
+                                                .clicked()
+                                            {
+                                                self.stress_part_opacity.insert(name.clone(), 0.0);
+                                                changed = true;
+                                            }
+                                            if ui
+                                                .selectable_label(
+                                                    cur > 0.01 && cur < 0.9,
+                                                    "Ghost",
+                                                )
+                                                .clicked()
+                                            {
+                                                self.stress_part_opacity
+                                                    .insert(name.clone(), 0.16);
+                                                changed = true;
+                                            }
+                                            if ui
+                                                .selectable_label(cur >= 0.9, "Solid")
+                                                .clicked()
+                                            {
+                                                self.stress_part_opacity.insert(name.clone(), 1.0);
+                                                changed = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                        });
+                        if changed {
+                            self.sync_stress_heatmap();
+                        }
+                    }
                 }
             });
     }

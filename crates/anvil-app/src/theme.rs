@@ -7,7 +7,7 @@ pub const BG_TOPBAR: Color32 = Color32::from_rgb(15, 19, 27);
 pub const BG_DRAWER: Color32 = Color32::from_rgb(19, 24, 34);
 pub const BG_CARD: Color32 = Color32::from_rgb(26, 33, 46);
 pub const BG_INPUT: Color32 = Color32::from_rgb(14, 18, 25);
-pub const BG_FLOATING: Color32 = Color32::from_rgba_premultiplied(15, 19, 27, 232);
+pub const BG_FLOATING: Color32 = Color32::from_rgba_premultiplied(14, 18, 25, 236);
 pub const BG_PILL: Color32 = Color32::from_rgb(31, 40, 56);
 pub const BG_PILL_HOVER: Color32 = Color32::from_rgb(42, 54, 74);
 
@@ -15,19 +15,19 @@ pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(38, 48, 66);
 pub const BORDER_STRONG: Color32 = Color32::from_rgb(56, 70, 96);
 
 pub const ACCENT: Color32 = Color32::from_rgb(59, 130, 246);
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(96, 165, 250);
-pub const ACCENT_SURFACE: Color32 = Color32::from_rgba_premultiplied(37, 99, 235, 52);
+pub const ACCENT_HOVER: Color32 = Color32::from_rgb(125, 182, 255);
+pub const ACCENT_SURFACE: Color32 = Color32::from_rgb(22, 41, 70);
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 241, 248);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(168, 180, 198);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(120, 134, 156);
 
-pub const GREEN: Color32 = Color32::from_rgb(52, 211, 153);
-pub const GREEN_SURFACE: Color32 = Color32::from_rgba_premultiplied(16, 185, 129, 36);
+pub const GREEN: Color32 = Color32::from_rgb(74, 222, 128);
+pub const GREEN_SURFACE: Color32 = Color32::from_rgb(17, 46, 36);
 pub const AMBER: Color32 = Color32::from_rgb(251, 191, 36);
-pub const AMBER_SURFACE: Color32 = Color32::from_rgba_premultiplied(245, 158, 11, 36);
+pub const AMBER_SURFACE: Color32 = Color32::from_rgb(54, 39, 16);
 pub const RED: Color32 = Color32::from_rgb(248, 113, 113);
-pub const RED_SURFACE: Color32 = Color32::from_rgba_premultiplied(239, 68, 68, 40);
+pub const RED_SURFACE: Color32 = Color32::from_rgb(58, 22, 26);
 
 /// Applies Anvil's custom dark CAD studio theme, typography hierarchy, and spacing to `egui`.
 pub fn apply_studio_theme(ctx: &egui::Context) {

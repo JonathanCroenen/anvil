@@ -433,6 +433,7 @@ fn rounded_box_sdf(p: vec2<f32>, half_size: vec2<f32>, r: f32) -> f32 {
 
 @fragment
 fn fs_grid(in: GridVarying) -> @location(0) vec4<f32> {
+    let from_above = to_eye(vec3<f32>(in.plate, frame.grid.x)).z > 0.0;
     let footprint = fwidth(in.plate);
     let scale = frame.viewport.z / 1.5;
 
@@ -442,6 +443,15 @@ fn fs_grid(in: GridVarying) -> @location(0) vec4<f32> {
         let rel = in.plate - frame.grid.zw;
         let sdf = rounded_box_sdf(rel, half_bed, 4.0);
         let px = max(length(footprint), 1e-4);
+        if (!from_above) {
+            // One-sided floor: transparent from below except a faint bed perimeter outline
+            // so underside overhang heatmaps remain completely unobstructed.
+            let outline = 1.0 - smoothstep(0.6 * px, 2.2 * px, abs(sdf));
+            if (outline < 0.02) {
+                discard;
+            }
+            return vec4<f32>(srgb(vec3<f32>(0.42, 0.52, 0.68)), outline * 0.28);
+        }
         if (sdf > px * 10.0) {
             discard;
         }
@@ -473,8 +483,11 @@ fn fs_grid(in: GridVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(srgb(col), 0.98);
     }
 
-    // 2. Grounded matte studio workbench tabletop for live physics
+    // 2. Grounded matte studio workbench tabletop for live physics (one-sided: transparent from below)
     if (frame.stage.x >= 1.5) {
+        if (!from_above) {
+            discard;
+        }
         let half_table = frame.stage.yz;
         let rel = in.plate - frame.grid.zw;
         let sdf = rounded_box_sdf(rel, half_table, 12.0);
@@ -495,12 +508,13 @@ fn fs_grid(in: GridVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(srgb(col), 0.96);
     }
 
-    // 3. Default infinite StudioGrid CAD plane
+    // 3. Default infinite StudioGrid CAD plane (subtle faint lines from below so undersides stay clear)
     let minor = grid_line(in.plate, footprint, 10.0, 1.0 * scale) * 0.30;
     let major = grid_line(in.plate, footprint, 50.0, 1.5 * scale) * 0.62;
     let radius = length(in.plate - frame.grid.zw) / frame.grid.y;
     let fade = 1.0 - smoothstep(0.45, 1.0, radius);
-    return vec4<f32>(srgb(vec3<f32>(0.40, 0.46, 0.54)), max(minor, major) * fade);
+    let side_scale = select(0.22, 1.0, from_above);
+    return vec4<f32>(srgb(vec3<f32>(0.40, 0.46, 0.54)), max(minor, major) * fade * side_scale);
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -492,6 +492,38 @@ pub struct BomItem {
     pub notes: Option<String>,
 }
 
+/// Camera framing for an assembly step (preset name, yaw/pitch angles, or explicit eye/target).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StepCameraView {
+    Preset { name: String },
+    Angles { yaw_deg: f32, pitch_deg: f32 },
+    LookAt { eye: [f32; 3], target: [f32; 3] },
+}
+
+/// Per-part animated pose & rotation choreography within a single assembly step.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct StepPartMotion {
+    /// Starting world offset (mm) relative to `initial_pose` before easing to `to_offset_mm`.
+    #[serde(default)]
+    pub from_offset_mm: Option<[f32; 3]>,
+    /// Ending world offset (mm) relative to `initial_pose` (default `[0, 0, 0]`).
+    #[serde(default)]
+    pub to_offset_mm: Option<[f32; 3]>,
+    /// Starting local Euler rotation offset in degrees `[rx, ry, rz]` around `pivot_mm` (or part center).
+    #[serde(default)]
+    pub from_rot_deg: Option<[f32; 3]>,
+    /// Ending local Euler rotation offset in degrees `[rx, ry, rz]` (default `[0, 0, 0]`).
+    #[serde(default)]
+    pub to_rot_deg: Option<[f32; 3]>,
+    /// Optional world-space pivot point (mm) for rotation (defaults to part center).
+    #[serde(default)]
+    pub pivot_mm: Option<[f32; 3]>,
+    /// Optional opacity override (`0.0..=1.0`) for this part during this step.
+    #[serde(default)]
+    pub opacity: Option<f32>,
+}
+
 /// One step in the assembly build instructions.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AssemblyStep {
@@ -504,6 +536,18 @@ pub struct AssemblyStep {
     /// Optional slide-in approach direction (in world coordinates) for animated assembly views.
     #[serde(default)]
     pub slide_dir: Option<[f32; 3]>,
+    /// Optional slide-in distance (mm); defaults to an assembly-proportional distance.
+    #[serde(default)]
+    pub slide_mm: Option<f32>,
+    /// Optional starting Euler rotation offset (deg) for active parts as they slide & rotate in.
+    #[serde(default)]
+    pub rot_start_deg: Option<[f32; 3]>,
+    /// Optional camera view framing so Assembly mode rotates to the best angle for this step.
+    #[serde(default)]
+    pub view: Option<StepCameraView>,
+    /// Optional per-part choreography (rotate/move active or installed parts relative to each other).
+    #[serde(default)]
+    pub part_motion: BTreeMap<String, StepPartMotion>,
 }
 
 /// Curated structural stress load case authored by a script or agent.
@@ -513,6 +557,12 @@ pub struct StressCaseDef {
     #[serde(default)]
     pub description: Option<String>,
     pub load: LoadCase,
+    /// Optional parts to ghost (`~0.16` opacity) so internal stress regions stay visible.
+    #[serde(default)]
+    pub ghost_parts: Vec<String>,
+    /// Optional parts to hide completely (`0.0` opacity) during this stress view.
+    #[serde(default)]
+    pub hide_parts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -615,6 +665,10 @@ impl Assembly {
                     parts: vec![part.name.clone()],
                     hardware: Vec::new(),
                     slide_dir: part.explode_dir,
+                    slide_mm: None,
+                    rot_start_deg: None,
+                    view: None,
+                    part_motion: BTreeMap::new(),
                 }
             })
             .collect()

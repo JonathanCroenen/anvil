@@ -304,6 +304,15 @@ pub struct Opts<'js> {
 }
 
 impl<'js> Opts<'js> {
+    pub fn from_value(
+        ctx: &Ctx<'js>,
+        label: String,
+        value: Option<Value<'js>>,
+        keys: &[&str],
+    ) -> Result<Self> {
+        Self::new(ctx, label, value, keys)
+    }
+
     fn new(
         ctx: &Ctx<'js>,
         label: String,

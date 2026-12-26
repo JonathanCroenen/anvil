@@ -175,6 +175,11 @@ pub struct AnalyzeStressRequest {
     /// Fixed support region: `auto` (default, joint anchor or bed contact), `bed_contact`,
     /// `min_x`, `max_x`, `min_y`, `max_y`, `min_z`, or `max_z`.
     pub support: Option<SupportMode>,
+    /// Optional parts to render translucent in the live GUI Stress view so internal stress regions
+    /// stay visible.
+    pub ghost_parts: Option<Vec<String>>,
+    /// Optional parts to hide in the live GUI Stress view.
+    pub hide_parts: Option<Vec<String>>,
     /// Attach a 2-view FEA stress heatmap PNG (default true).
     pub render_heatmap: Option<bool>,
     /// Primary view for the stress heatmap: `iso` (default), `front`, `back`, `left`, `right`,

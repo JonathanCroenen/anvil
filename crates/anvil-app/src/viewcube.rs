@@ -198,17 +198,15 @@ pub fn draw_viewcube(
         return ViewCubeAction::None;
     }
 
-    let margin = 14.0;
-    let anchor = Pos2::new(
-        viewport_rect.right() - margin - CUBE_WIDGET_SIZE,
-        viewport_rect.top() + margin,
-    );
+    let margin = 16.0;
+    let anchor = Pos2::new(viewport_rect.right() - margin, viewport_rect.top() + margin);
 
     let mut action = ViewCubeAction::None;
 
     egui::Area::new(egui::Id::unique("anvil_viewcube_overlay"))
         .order(egui::Order::Foreground)
         .fade_in(false)
+        .pivot(Align2::RIGHT_TOP)
         .fixed_pos(anchor)
         .interactable(true)
         .show(ctx, |ui| {
@@ -236,12 +234,12 @@ pub fn draw_viewcube(
                 painter.circle_filled(
                     center,
                     CUBE_WIDGET_SIZE * 0.48,
-                    Color32::from_rgba_premultiplied(15, 19, 27, 175),
+                    Color32::from_rgba_unmultiplied(15, 19, 27, 195),
                 );
                 painter.circle_stroke(
                     center,
                     CUBE_WIDGET_SIZE * 0.48,
-                    Stroke::new(1.0, Color32::from_rgba_premultiplied(64, 78, 102, 130)),
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(74, 90, 118, 160)),
                 );
 
                 // Draw X/Y/Z axis triad emanating from (-1, -1, -1) corner behind/around the cube

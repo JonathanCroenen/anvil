@@ -7,8 +7,9 @@ use crate::runtime::HostRef;
 use anvil_core::{
     Assembly, AssemblyStep, BomItem, ColliderHint, JointDef, JointKind, LoadCase, Material,
     MotionExpectation, ParamDef, ParamOverrides, Part, PartStats, Pose, PushDef, SimTestDef,
-    StressCaseDef, SupportMode,
+    StepCameraView, StepPartMotion, StressCaseDef, SupportMode,
 };
+use std::collections::BTreeMap;
 use anyhow::{Result as AnyResult, bail, ensure};
 use glam::DQuat;
 use rquickjs::class::{JsClass, Readable, Trace, Tracer};
@@ -64,11 +65,11 @@ pub const ASSEMBLY_METHODS: &[Entry] = &[
     ("test(name, opts?)", add_test),
     ("bom(name, qty, { spec?, notes? }?)", add_bom),
     (
-        "step(title, { parts, instruction, hardware?, slide_dir? })",
+        "step(title, { parts, instruction, hardware?, slide_dir?, slide_mm?, rot_start_deg?, view?, part_motion? })",
         add_step,
     ),
     (
-        "stress(name, { part, force_n, point_mm?, support?, description? })",
+        "stress(name, { part, force_n, point_mm?, support?, description?, ghost_parts?, hide_parts? })",
         add_stress,
     ),
 ];
@@ -516,9 +517,96 @@ fn add_bom<'js>(a: &Args<'js>) -> Result<Value<'js>> {
     Ok(a.this.clone())
 }
 
+fn parse_step_view<'js>(a: &Args<'js>, o: &Opts<'js>) -> Result<Option<StepCameraView>> {
+    let Some(val) = o.get("view")? else {
+        return Ok(None);
+    };
+    if let Some(s) = val.as_string() {
+        let name = s.to_string()?.trim().to_ascii_lowercase();
+        let valid = ["iso", "isometric", "front", "back", "rear", "left", "right", "side", "top", "bottom"];
+        if !valid.contains(&name.as_str()) {
+            return Err(o.error(format!(
+                "`view` preset {name:?} is unknown; expected iso, front, back, left, right, top or bottom"
+            )));
+        }
+        return Ok(Some(StepCameraView::Preset { name }));
+    }
+    let vo = Opts::from_value(
+        &a.ctx,
+        "step.view".into(),
+        Some(val),
+        &["yaw_deg", "pitch_deg", "eye", "target"],
+    )?;
+    if let (Some(yaw_deg), Some(pitch_deg)) = (f32_opt(&vo, "yaw_deg")?, f32_opt(&vo, "pitch_deg")?)
+    {
+        return Ok(Some(StepCameraView::Angles { yaw_deg, pitch_deg }));
+    }
+    if let (Some(eye), Some(target)) = (f32_vec(&vo, "eye")?, f32_vec(&vo, "target")?) {
+        return Ok(Some(StepCameraView::LookAt { eye, target }));
+    }
+    Err(vo.error("`view` must be a preset string, `{ yaw_deg, pitch_deg }`, or `{ eye, target }`"))
+}
+
+fn parse_step_part_motion<'js>(
+    a: &Args<'js>,
+    o: &Opts<'js>,
+) -> Result<BTreeMap<String, StepPartMotion>> {
+    let Some(val) = o.get("part_motion")? else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(obj) = val.into_object() else {
+        return Err(o.error("`part_motion` must be an object mapping part names to motion options"));
+    };
+    let mut map = BTreeMap::new();
+    let motion_keys = &[
+        "from_offset_mm",
+        "to_offset_mm",
+        "from_rot_deg",
+        "to_rot_deg",
+        "pivot_mm",
+        "opacity",
+    ];
+    for entry in obj.props::<String, Value>() {
+        let (part_name, motion_val) = entry?;
+        if part_name.trim().is_empty() {
+            return Err(o.error("`part_motion` keys must be non-empty part names"));
+        }
+        let mo = Opts::from_value(
+            &a.ctx,
+            format!("part_motion[{part_name:?}]"),
+            Some(motion_val),
+            motion_keys,
+        )?;
+        let opacity = mo
+            .number_in("opacity", 0.0..=1.0, "between 0 and 1")?
+            .map(|v| v as f32);
+        map.insert(
+            part_name,
+            StepPartMotion {
+                from_offset_mm: f32_vec(&mo, "from_offset_mm")?,
+                to_offset_mm: f32_vec(&mo, "to_offset_mm")?,
+                from_rot_deg: f32_vec(&mo, "from_rot_deg")?,
+                to_rot_deg: f32_vec(&mo, "to_rot_deg")?,
+                pivot_mm: f32_vec(&mo, "pivot_mm")?,
+                opacity,
+            },
+        );
+    }
+    Ok(map)
+}
+
 fn add_step<'js>(a: &Args<'js>) -> Result<Value<'js>> {
     let title = a.string(0, "title")?;
-    let keys = &["parts", "instruction", "hardware", "slide_dir"];
+    let keys = &[
+        "parts",
+        "instruction",
+        "hardware",
+        "slide_dir",
+        "slide_mm",
+        "rot_start_deg",
+        "view",
+        "part_motion",
+    ];
     let o = a.opts(1, &format!("step({title:?})"), keys)?;
     if title.trim().is_empty() {
         return Err(o.error("`title` must not be empty"));
@@ -540,12 +628,20 @@ fn add_step<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         }
     }
     let slide_dir = f32_vec(&o, "slide_dir")?;
+    let slide_mm = f32_non_neg(&o, "slide_mm")?;
+    let rot_start_deg = f32_vec(&o, "rot_start_deg")?;
+    let view = parse_step_view(a, &o)?;
+    let part_motion = parse_step_part_motion(a, &o)?;
     let step = AssemblyStep {
         title,
         instruction,
         parts,
         hardware,
         slide_dir,
+        slide_mm,
+        rot_start_deg,
+        view,
+        part_motion,
     };
     a.host.assembly.borrow_mut().build_steps.push(step);
     Ok(a.this.clone())
@@ -553,7 +649,15 @@ fn add_step<'js>(a: &Args<'js>) -> Result<Value<'js>> {
 
 fn add_stress<'js>(a: &Args<'js>) -> Result<Value<'js>> {
     let name = a.string(0, "name")?;
-    let keys = &["part", "force_n", "point_mm", "support", "description"];
+    let keys = &[
+        "part",
+        "force_n",
+        "point_mm",
+        "support",
+        "description",
+        "ghost_parts",
+        "hide_parts",
+    ];
     let o = a.opts(1, &format!("stress({name:?})"), keys)?;
     if name.trim().is_empty() {
         return Err(o.error("`name` must not be empty"));
@@ -569,6 +673,8 @@ fn add_stress<'js>(a: &Args<'js>) -> Result<Value<'js>> {
     let point_mm = f32_vec(&o, "point_mm")?;
     let support: SupportMode = o.choice("support")?.unwrap_or_default();
     let description = o.string("description")?;
+    let ghost_parts = o.strings("ghost_parts")?.unwrap_or_default();
+    let hide_parts = o.strings("hide_parts")?.unwrap_or_default();
     let case = StressCaseDef {
         name,
         description,
@@ -578,6 +684,8 @@ fn add_stress<'js>(a: &Args<'js>) -> Result<Value<'js>> {
             point_mm,
             support,
         },
+        ghost_parts,
+        hide_parts,
     };
     let mut assembly = a.host.assembly.borrow_mut();
     if assembly.stress_cases.iter().any(|c| c.name == case.name) {
@@ -636,9 +744,18 @@ pub fn finish(mut assembly: Assembly, overrides: &ParamOverrides) -> AnyResult<A
         for part_name in &step.parts {
             require_part(format!("step({:?})", step.title), "part", part_name)?;
         }
+        for part_name in step.part_motion.keys() {
+            require_part(format!("step({:?})", step.title), "part_motion part", part_name)?;
+        }
     }
     for case in &assembly.stress_cases {
         require_part(format!("stress({:?})", case.name), "part", &case.load.part)?;
+        for p in &case.ghost_parts {
+            require_part(format!("stress({:?})", case.name), "ghost_parts", p)?;
+        }
+        for p in &case.hide_parts {
+            require_part(format!("stress({:?})", case.name), "hide_parts", p)?;
+        }
     }
 
     let teeth = |name: &str| {

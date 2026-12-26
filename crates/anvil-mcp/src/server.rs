@@ -728,9 +728,13 @@ impl AnvilMcpServer {
         let [fx, fy, fz] = analysis.report.force_n;
         let mag = (fx * fx + fy * fy + fz * fz).sqrt();
         let label = format!("{} ({mag:.1} N)", analysis.report.part);
+        let ghost_parts = request.ghost_parts.unwrap_or_default();
+        let hide_parts = request.hide_parts.unwrap_or_default();
         let command = BridgeCommand::SetStressResult {
             label: Some(label),
             analysis,
+            ghost_parts,
+            hide_parts,
             expected_design_hash: Some(design_hash),
         };
         insert_sync(&mut fields, self.bridge.send(command).await);

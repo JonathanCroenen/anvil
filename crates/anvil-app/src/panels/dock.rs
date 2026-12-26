@@ -4,7 +4,7 @@
 //! stays front-and-center and secondary details stay tucked inside the collapsible drawer.
 
 use super::{FileDialogState, SectionAxis, safe_stem};
-use crate::app::{AnvilApp, WorkspaceMode};
+use crate::app::{AnvilApp, StressContextStyle, WorkspaceMode};
 use crate::overlay::ViewportTool;
 use crate::strength::{Safety, format_safety_factor};
 use crate::theme::{
@@ -116,9 +116,16 @@ impl AnvilApp {
                                 .show_value(false)
                                 .max_decimals(1),
                         )
-                        .on_hover_text(format!("Section offset: {:.1} mm", self.section_offset))
+                        .on_hover_text(format!("Section offset: {:.1} mm (or drag the 3D handle)", self.section_offset))
                         .changed()
                     {
+                        self.sync_section_plane();
+                    }
+                    if dock_toggle(ui, self.section_flip, "Flip")
+                        .on_hover_text("Flip which side of the section plane is kept")
+                        .clicked()
+                    {
+                        self.section_flip = !self.section_flip;
                         self.sync_section_plane();
                     }
                 }
@@ -367,12 +374,12 @@ impl AnvilApp {
                     if self.active_tool == ViewportTool::Poke {
                         ui.add(
                             egui::DragValue::new(&mut self.poke_force_n)
-                                .range(0.5..=50.0)
-                                .speed(0.25)
+                                .range(0.01..=f32::MAX)
+                                .speed(0.5)
                                 .max_decimals(1)
                                 .suffix(" N"),
                         )
-                        .on_hover_text("Impulse force magnitude");
+                        .on_hover_text("Impulse force magnitude (drag or click to type any value)");
                     }
 
                     if self.has_motorized_joints() {
@@ -546,6 +553,32 @@ impl AnvilApp {
                 if dock_toggle(ui, self.show_stress_heatmap, "Heatmap").clicked() {
                     self.show_stress_heatmap = !self.show_stress_heatmap;
                     self.sync_stress_heatmap();
+                }
+
+                if self.assembly.parts.len() > 1 {
+                    dock_divider(ui);
+                    for style in [
+                        StressContextStyle::Solid,
+                        StressContextStyle::Ghost,
+                        StressContextStyle::Isolate,
+                    ] {
+                        if dock_toggle(ui, self.stress_context_style == style, style.label())
+                            .on_hover_text(match style {
+                                StressContextStyle::Solid => "Show surrounding parts solid",
+                                StressContextStyle::Ghost => {
+                                    "Make surrounding parts translucent so internal stress stays visible"
+                                }
+                                StressContextStyle::Isolate => {
+                                    "Hide surrounding parts to isolate the stressed part"
+                                }
+                            })
+                            .clicked()
+                        {
+                            self.stress_context_style = style;
+                            self.stress_part_opacity.clear();
+                            self.sync_stress_heatmap();
+                        }
+                    }
                 }
 
                 if dock_toggle(ui, self.drawer_open, "Custom Load...")

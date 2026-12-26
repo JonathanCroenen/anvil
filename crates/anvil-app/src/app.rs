@@ -1,21 +1,24 @@
 //! Native `eframe` + `wgpu` CAD studio application with dedicated workspace modes
 //! (`CAD`, `Print`, `Physics`, `Stress`, `Assembly`) and an interactive 3D ViewCube.
 
-use crate::bridge::{BridgeServer, BridgeSharedState, is_different_design, lock_state};
+use crate::bridge::{
+    AgentStressEntry, BridgeServer, BridgeSharedState, is_different_design, lock_state,
+};
 use crate::cli::{OpenArgs, write_file};
 use crate::examples::{BUILT_IN_EXAMPLES, BuiltInExample, default_example};
 use crate::overlay::{OverlayData, ViewportTool, draw_viewport_overlay};
 use crate::panels::{CadDrawerTab, FileDialogState, SectionAxis};
 use crate::placement::Placement;
+use crate::section_gizmo::{SectionDrag, draw_section_gizmo};
 use crate::theme::apply_studio_theme;
 use crate::viewcube::{CameraTransition, ViewCubeAction, draw_viewcube, preset_yaw_pitch};
 use anvil_core::{
     Annotation, Assembly, ContactMode, DEFAULT_PRINT_SPACING_MM, ExportFormat, ExportLayout,
-    ParamOverrides, Pose, PrintabilityReport, SimResult, SimTestDef, StressAnalysis, SupportMode,
+    ParamOverrides, Pose, PrintabilityReport, SimResult, SimTestDef, SupportMode,
 };
 use anvil_render::{
-    OrbitCamera, PickHit, RenderOptions, SceneStage, SectionPlane, ViewPreset, ViewportRenderer,
-    show_viewport, visible_bounds,
+    OrbitCamera, PickHit, RenderOptions, SceneStage, SectionPlane, ViewPreset, ViewportCallback,
+    ViewportRenderer, show_viewport, visible_bounds,
 };
 use anvil_sim::LiveSim;
 use anyhow::{Context, Result};
@@ -35,6 +38,7 @@ mod tests;
 
 use grab::ActiveGrab;
 use history::History;
+pub(crate) use stress::StressContextStyle;
 use stress::StressRun;
 
 const STATUS_DURATION: Duration = Duration::from_secs(5);
@@ -179,6 +183,8 @@ pub struct AnvilApp {
     pub(crate) section_enabled: bool,
     pub(crate) section_axis: SectionAxis,
     pub(crate) section_offset: f32,
+    pub(crate) section_flip: bool,
+    pub(crate) section_drag: Option<SectionDrag>,
 
     // MCP bridge state
     pub(crate) shared: Arc<Mutex<BridgeSharedState>>,
@@ -220,12 +226,14 @@ pub struct AnvilApp {
     pub(crate) print_report: Option<(PrintabilityReport, PrintInputs)>,
 
     // Stress mode state
-    pub(crate) agent_stress_results: Vec<(String, StressAnalysis)>,
+    pub(crate) agent_stress_results: Vec<AgentStressEntry>,
     pub(crate) selected_stress_idx: usize,
     pub(crate) stress_part_choice: Option<String>,
     pub(crate) stress_force_n: [f32; 3],
     pub(crate) stress_support: SupportMode,
     pub(crate) show_stress_heatmap: bool,
+    pub(crate) stress_context_style: StressContextStyle,
+    pub(crate) stress_part_opacity: BTreeMap<String, f32>,
     pub(crate) stress_run: Option<StressRun>,
     pub(crate) stress_error: Option<String>,
 
@@ -394,6 +402,8 @@ impl AnvilApp {
             section_enabled: false,
             section_axis: SectionAxis::Z,
             section_offset: initial_offset,
+            section_flip: false,
+            section_drag: None,
 
             shared: bundle.shared,
             _bridge_server: bundle.bridge_server,
@@ -435,6 +445,8 @@ impl AnvilApp {
             stress_force_n: [0.0, -10.0, 0.0],
             stress_support: SupportMode::Auto,
             show_stress_heatmap: true,
+            stress_context_style: StressContextStyle::Ghost,
+            stress_part_opacity: BTreeMap::new(),
             stress_run: None,
             stress_error: None,
 
@@ -704,10 +716,13 @@ impl AnvilApp {
     pub(crate) fn sync_section_plane(&mut self) {
         self.render_options.section_plane = if self.section_enabled && self.mode == WorkspaceMode::Cad
         {
-            Some(SectionPlane::new(
-                self.section_axis.unit_vec(),
-                self.section_offset,
-            ))
+            let axis = self.section_axis.unit_vec();
+            let (normal, offset) = if self.section_flip {
+                ([-axis[0], -axis[1], -axis[2]], -self.section_offset)
+            } else {
+                (axis, self.section_offset)
+            };
+            Some(SectionPlane::new(normal, offset))
         } else {
             None
         };
@@ -1004,7 +1019,7 @@ impl AnvilApp {
         let mut new_design: Option<(String, ParamOverrides, Arc<Assembly>)> = None;
         let mut new_annotations: Option<Vec<Annotation>> = None;
         let mut new_sim: Option<Option<SimResult>> = None;
-        let mut new_stress: Option<Vec<(String, StressAnalysis)>> = None;
+        let mut new_stress: Option<Vec<AgentStressEntry>> = None;
 
         {
             let st = lock_state(&self.shared);
@@ -1503,11 +1518,18 @@ impl AnvilApp {
             return;
         };
         let live = Placement::new(&self.assembly, Some(&sim.current_poses()), 0.0);
+        // Normal pokes gently nudge light parts without launching them; deliberately large user
+        // forces scale the speed cap upward so heavy impulses feel proportionally stronger.
+        let speed_cap = if self.poke_force_n <= 50.0 {
+            POKE_SPEED_M_S
+        } else {
+            POKE_SPEED_M_S * (self.poke_force_n / 50.0).sqrt().min(15.0)
+        };
         self.active_poke = Some(ActivePoke {
             part: name.clone(),
             local_point: to_local.transform_point3(designed_point),
             force_n: live.place_dir(name, designed_dir) * self.poke_force_n,
-            remaining_s: (POKE_SPEED_M_S * mass_kg / self.poke_force_n).min(POKE_DURATION_S),
+            remaining_s: (speed_cap * mass_kg / self.poke_force_n.max(1e-3)).min(POKE_DURATION_S),
         });
         self.live_playing = true;
         let msg = format!("Applied {:.1} N impulse to `{name}`", self.poke_force_n);
@@ -1609,13 +1631,52 @@ impl AnvilApp {
                 show_viewport(ui, &self.assembly, &mut self.camera, &self.render_options);
             viewport_rect = view.response.rect;
 
-            self.update_grab(ui, &mut view, prev_camera);
-            if self.camera != prev_camera && view.response.dragged() {
-                self.camera_transition = None;
-                self.active_view_label = "Orbit".into();
+            // Interactive 3D section plane handle in CAD mode intercepts drag before orbit
+            let mut section_gizmo_active = false;
+            if self.mode == WorkspaceMode::Cad && self.section_enabled {
+                let range = self.section_offset_range();
+                let gizmo = draw_section_gizmo(
+                    ui,
+                    viewport_rect,
+                    &prev_camera,
+                    &self.assembly.bounds(),
+                    self.section_axis,
+                    self.section_offset,
+                    self.section_flip,
+                    range,
+                    &mut self.section_drag,
+                );
+                if let Some(new_offset) = gizmo.new_offset {
+                    self.section_offset = new_offset;
+                    self.sync_section_plane();
+                }
+                if gizmo.dragging {
+                    section_gizmo_active = true;
+                    if self.camera != prev_camera {
+                        self.camera = prev_camera;
+                        let scene = ViewportCallback::new(
+                            view.response.id,
+                            Arc::clone(&self.assembly),
+                            self.camera,
+                            self.render_options.clone(),
+                        );
+                        ui.painter().add(scene.into_shape(viewport_rect));
+                    }
+                    ctx.request_repaint();
+                }
+            } else {
+                self.section_drag = None;
             }
 
-            if view.response.clicked() {
+            if !section_gizmo_active {
+                self.update_grab(ui, &mut view, prev_camera);
+                if self.camera != prev_camera && view.response.dragged() {
+                    self.camera_transition = None;
+                    self.active_view_label = "Orbit".into();
+                }
+            }
+
+            if view.response.clicked() && !section_gizmo_active {
                 let hit = view.pick(&self.assembly, &self.render_options);
                 let ray_dir = view.pointer_ray.map(|(_, d)| d);
                 self.handle_viewport_click(&ctx, hit, ray_dir);

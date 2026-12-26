@@ -15,6 +15,15 @@ use std::time::Instant;
 /// Evaluations of an `UpdateParams` command before it gives up on a design that keeps changing.
 const UPDATE_ATTEMPTS: usize = 3;
 
+/// A curated stress result pushed by an MCP agent (with optional ghosted/hidden context parts).
+#[derive(Debug, Clone)]
+pub struct AgentStressEntry {
+    pub label: String,
+    pub analysis: StressAnalysis,
+    pub ghost_parts: Vec<String>,
+    pub hide_parts: Vec<String>,
+}
+
 /// State shared between the GUI and the background localhost HTTP bridge threads.
 pub struct BridgeSharedState {
     pub script: String,
@@ -23,7 +32,7 @@ pub struct BridgeSharedState {
     pub annotations: Vec<Annotation>,
     pub sim_result: Option<SimResult>,
     /// Curated stress analyses pushed by MCP agents for the current design.
-    pub stress_results: Vec<(String, StressAnalysis)>,
+    pub stress_results: Vec<AgentStressEntry>,
     /// Incremented whenever script, params, or assembly change.
     pub assembly_rev: u64,
     /// Incremented whenever annotations change.
@@ -81,11 +90,15 @@ impl BridgeSharedState {
         self.sim_rev = self.sim_rev.wrapping_add(1);
     }
 
-    pub fn push_stress_result(&mut self, label: String, analysis: StressAnalysis) {
-        if let Some(existing) = self.stress_results.iter_mut().find(|(l, _)| l == &label) {
-            existing.1 = analysis;
+    pub fn push_stress_result(&mut self, entry: AgentStressEntry) {
+        if let Some(existing) = self
+            .stress_results
+            .iter_mut()
+            .find(|e| e.label == entry.label)
+        {
+            *existing = entry;
         } else {
-            self.stress_results.push((label, analysis));
+            self.stress_results.push(entry);
         }
         self.stress_rev = self.stress_rev.wrapping_add(1);
     }
@@ -258,8 +271,17 @@ pub fn handle_command(
         BridgeCommand::SetStressResult {
             label,
             analysis,
+            ghost_parts,
+            hide_parts,
             expected_design_hash,
-        } => set_stress_result(shared, label, analysis, expected_design_hash.as_deref()),
+        } => set_stress_result(
+            shared,
+            label,
+            analysis,
+            ghost_parts,
+            hide_parts,
+            expected_design_hash.as_deref(),
+        ),
         BridgeCommand::ClearAnnotations => {
             let mut state = lock_state(shared);
             state.edit_annotations(Vec::clear);
@@ -370,6 +392,8 @@ fn set_stress_result(
     shared: &Mutex<BridgeSharedState>,
     label: Option<String>,
     analysis: StressAnalysis,
+    ghost_parts: Vec<String>,
+    hide_parts: Vec<String>,
     expected_design_hash: Option<&str>,
 ) -> Result<&'static str> {
     let mut state = lock_state(shared);
@@ -387,7 +411,12 @@ fn set_stress_result(
         ));
     }
     let name = label.unwrap_or_else(|| format!("{} stress", analysis.report.part));
-    state.push_stress_result(name, analysis);
+    state.push_stress_result(AgentStressEntry {
+        label: name,
+        analysis,
+        ghost_parts,
+        hide_parts,
+    });
     state.record_mcp_event("SetStressResult");
     Ok("stress result loaded")
 }

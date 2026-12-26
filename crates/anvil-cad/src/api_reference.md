@@ -189,17 +189,23 @@ is simulated but not printed, such as a phone. Options:
 materials and returns the assembly for chaining. `name` must be non-empty and `qty` must be a
 positive integer (`>= 1`).
 
-`.step(title, { parts, instruction, hardware?, slide_dir? })` adds one step to the assembly build
-guide and returns the assembly for chaining. `title` and `instruction` must be non-empty, `parts`
-is an array of non-empty part names (every named part must exist in the assembly), optional
-`hardware` lists hardware descriptions, and optional `slide_dir: [x, y, z]` sets the insertion
-approach direction for animated assembly views.
+`.step(title, { parts, instruction, hardware?, slide_dir?, slide_mm?, rot_start_deg?, view?, part_motion? })`
+adds one choreographed step to the assembly build guide and returns the assembly for chaining.
+`title` and `instruction` must be non-empty, `parts` names the parts installed in this step,
+optional `hardware` lists hardware items, optional `slide_dir: [x, y, z]` + `slide_mm` set the
+slide-in path, optional `rot_start_deg: [rx, ry, rz]` smoothly rotates active parts into alignment
+as they slide in, optional `view` (`"iso"`, `"back"`, `{ yaw_deg, pitch_deg }`, or `{ eye, target }`)
+rotates the camera to the best viewing angle for the step, and optional
+`part_motion: { [part]: { from_offset_mm?, to_offset_mm?, from_rot_deg?, to_rot_deg?, pivot_mm?, opacity? } }`
+choreographs relative rotations/positions of multiple parts (e.g. angling a hinge into a slot or
+laying a housing flat to expose the back).
 
-`.stress(name, { part, force_n, point_mm?, support?, description? })` declares a curated
-structural stress load case for the Stress view and returns the assembly for chaining. `force_n`
-is a non-zero `[fx, fy, fz]` vector in Newtons, optional `point_mm` overrides the load point in
-world mm, and `support` defaults to `"auto"` (`"bed_contact"`, `"min_x"`, `"max_x"`, `"min_y"`,
-`"max_y"`, `"min_z"`, `"max_z"`).
+`.stress(name, { part, force_n, point_mm?, support?, description?, ghost_parts?, hide_parts? })`
+declares a curated structural stress load case for the Stress view and returns the assembly for
+chaining. `force_n` is a non-zero `[fx, fy, fz]` vector in Newtons, optional `point_mm` overrides
+the load point in world mm, `support` defaults to `"auto"` (`"bed_contact"`, `"min_x"`, `"max_x"`,
+`"min_y"`, `"max_y"`, `"min_z"`, `"max_z"`), and optional `ghost_parts` / `hide_parts` make
+surrounding parts translucent or hidden so internal stress hotspots stay visible.
 
 ## Example
 

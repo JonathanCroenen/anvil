@@ -110,3 +110,47 @@ fn assembly_drawer_lists_printed_parts_and_hardware() {
     assert!(gui.shows_text("ISO 4762"));
     assert!(gui.shows_text("stainless"));
 }
+
+#[test]
+fn assembly_choreography_rotates_camera_and_parts_relative_to_each_other() {
+    let script = r#"
+        assembly("hinged")
+          .part("base", box(60, 40, 4))
+          .part("flap", box(30, 20, 4).translate(15, 10, 4))
+          .step("Place base", {
+            parts: ["base"],
+            instruction: "Lay base flat.",
+            view: "top",
+          })
+          .step("Angle flap into slot", {
+            parts: ["flap"],
+            instruction: "Tilt flap -40 deg to engage hinge, then seat.",
+            view: { yaw_deg: 135, pitch_deg: 25 },
+            slide_dir: [0, 0, 1],
+            slide_mm: 30,
+            rot_start_deg: [-40, 0, 0],
+            part_motion: {
+              base: { to_rot_deg: [20, 0, 0], opacity: 0.5 }
+            }
+          });
+    "#;
+    let mut gui = in_assembly(script);
+    assert!(gui.app.camera_transition.is_some(), "step 1 rotates camera to top view");
+
+    gui.app.select_build_step(1);
+    assert!(gui.app.camera_transition.is_some(), "step 2 rotates camera to custom yaw/pitch");
+    // At t = 0, flap is tilted by -40 deg and lifted by 30 mm.
+    let start_poses = gui.app.render_options.pose_overrides.as_ref().unwrap();
+    let flap_start = start_poses["flap"];
+    assert!((flap_start.rotation[0]).abs() > 0.25, "expected tilted flap at t=0: {flap_start:?}");
+    assert!(flap_start.position[2] > 20.0, "expected lifted flap at t=0: {flap_start:?}");
+
+    // At t = 1, flap settles to initial_pose while base has rotated +20 deg with 0.5 opacity.
+    gui.app.assembly_anim_t = 1.0;
+    gui.app.sync_build_preview();
+    let end_poses = gui.app.render_options.pose_overrides.as_ref().unwrap();
+    let base_end = end_poses["base"];
+    assert!((base_end.rotation[0]).abs() > 0.1, "expected base rotated by +20 deg: {base_end:?}");
+    let ops = gui.app.render_options.part_opacity_overrides.as_ref().unwrap();
+    assert!((ops["base"] - 0.5).abs() < 1e-3);
+}

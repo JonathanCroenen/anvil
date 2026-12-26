@@ -8,6 +8,7 @@ mod http;
 mod overlay;
 mod panels;
 mod placement;
+mod section_gizmo;
 mod strength;
 mod theme;
 mod viewcube;

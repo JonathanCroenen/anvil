@@ -1,10 +1,35 @@
-//! Curated & custom structural stress analysis for Stress mode.
+//! Curated & custom structural stress analysis for Stress mode, with per-part ghosting & isolation
+//! so internal high-stress regions (like hinge knuckles) stay clearly visible inside assemblies.
 
 use super::{AnvilApp, WorkspaceMode};
 use crate::overlay::StressOverlay;
 use anvil_core::{LoadCase, StressAnalysis, SupportMode};
 use glam::Vec3;
 use std::collections::BTreeMap;
+
+const GHOST_OPACITY: f32 = 0.16;
+
+/// How surrounding (non-analyzed) parts are rendered in Stress mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StressContextStyle {
+    /// Non-analyzed parts rendered at full opacity (unless the load case ghosts/hides them).
+    Solid,
+    /// Non-analyzed parts rendered translucent (`16%`) so internal hotspots are clearly visible.
+    #[default]
+    Ghost,
+    /// Non-analyzed parts hidden (`0%`) so only the stressed part is shown.
+    Isolate,
+}
+
+impl StressContextStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Solid => "Solid",
+            Self::Ghost => "Ghost",
+            Self::Isolate => "Isolate",
+        }
+    }
+}
 
 /// Everything a custom stress analysis depends on.
 #[derive(Debug, Clone, PartialEq)]
@@ -13,7 +38,6 @@ pub struct StressInputs {
     pub force_n: [f32; 3],
     pub point_mm: Option<[f32; 3]>,
     pub support: SupportMode,
-    /// [`AnvilApp::design_gen`] of the analyzed design.
     pub design_gen: u64,
 }
 
@@ -23,6 +47,8 @@ pub struct StressRun {
     pub label: String,
     pub description: Option<String>,
     pub from_agent: bool,
+    pub ghost_parts: Vec<String>,
+    pub hide_parts: Vec<String>,
     pub analysis: StressAnalysis,
     pub inputs: StressInputs,
 }
@@ -33,6 +59,8 @@ pub struct CuratedStressItem {
     pub label: String,
     pub description: Option<String>,
     pub from_agent: bool,
+    pub ghost_parts: Vec<String>,
+    pub hide_parts: Vec<String>,
     pub load: LoadCase,
     pub precomputed: Option<StressAnalysis>,
 }
@@ -58,24 +86,23 @@ impl AnvilApp {
         })
     }
 
-    /// Returns all curated stress views available for the current design:
-    /// 1. Any live analyses pushed by an MCP agent via `analyze_stress`,
-    /// 2. Any script-authored `.stress(...)` cases,
-    /// 3. A smart automatic default load case if neither exists.
+    /// Returns all curated stress views available for the current design.
     pub(crate) fn curated_stress_items(&self) -> Vec<CuratedStressItem> {
         let mut items = Vec::new();
-        for (label, analysis) in &self.agent_stress_results {
+        for entry in &self.agent_stress_results {
             items.push(CuratedStressItem {
-                label: label.clone(),
+                label: entry.label.clone(),
                 description: Some("Prepared by MCP agent".into()),
                 from_agent: true,
+                ghost_parts: entry.ghost_parts.clone(),
+                hide_parts: entry.hide_parts.clone(),
                 load: LoadCase {
-                    part: analysis.report.part.clone(),
-                    force_n: analysis.report.force_n,
-                    point_mm: Some(analysis.report.load_point_mm),
+                    part: entry.analysis.report.part.clone(),
+                    force_n: entry.analysis.report.force_n,
+                    point_mm: Some(entry.analysis.report.load_point_mm),
                     support: SupportMode::Auto,
                 },
-                precomputed: Some(analysis.clone()),
+                precomputed: Some(entry.analysis.clone()),
             });
         }
         for case in &self.assembly.stress_cases {
@@ -83,6 +110,8 @@ impl AnvilApp {
                 label: humanize_case_name(&case.name),
                 description: case.description.clone(),
                 from_agent: false,
+                ghost_parts: case.ghost_parts.clone(),
+                hide_parts: case.hide_parts.clone(),
                 load: case.load.clone(),
                 precomputed: None,
             });
@@ -96,6 +125,8 @@ impl AnvilApp {
                     "Automatic 10 N bending load check on `{part}` with auto support"
                 )),
                 from_agent: false,
+                ghost_parts: Vec::new(),
+                hide_parts: Vec::new(),
                 load: LoadCase {
                     part: part.to_owned(),
                     force_n: [0.0, -10.0, 0.0],
@@ -139,6 +170,7 @@ impl AnvilApp {
         self.stress_force_n = item.load.force_n;
         self.stress_support = item.load.support;
         self.show_stress_heatmap = true;
+        self.stress_part_opacity.clear();
 
         let inputs = StressInputs {
             part: item.load.part.clone(),
@@ -152,6 +184,8 @@ impl AnvilApp {
                 label: item.label,
                 description: item.description,
                 from_agent: item.from_agent,
+                ghost_parts: item.ghost_parts,
+                hide_parts: item.hide_parts,
                 analysis,
                 inputs,
             });
@@ -163,6 +197,8 @@ impl AnvilApp {
                         label: item.label,
                         description: item.description,
                         from_agent: item.from_agent,
+                        ghost_parts: item.ghost_parts,
+                        hide_parts: item.hide_parts,
                         analysis,
                         inputs,
                     });
@@ -195,6 +231,8 @@ impl AnvilApp {
                     label: format!("Custom: {} ({mag:.1} N)", inputs.part),
                     description: None,
                     from_agent: false,
+                    ghost_parts: Vec::new(),
+                    hide_parts: Vec::new(),
                     analysis,
                     inputs,
                 });
@@ -208,18 +246,22 @@ impl AnvilApp {
         self.sync_stress_heatmap();
     }
 
-    /// Whether the design changed since the active stress run was computed.
     pub(crate) fn stress_outdated(&self) -> bool {
         self.stress_run
             .as_ref()
             .is_some_and(|run| run.inputs.design_gen != self.design_gen)
     }
 
-    /// Colors the analyzed part while in Stress mode and the heatmap is enabled.
+    /// Colors the analyzed part and applies surrounding-part ghosting/isolation in Stress mode.
     pub(crate) fn sync_stress_heatmap(&mut self) {
-        let active = (self.mode == WorkspaceMode::Stress)
-            .then_some(self.stress_run.as_ref())
-            .flatten()
+        if self.mode != WorkspaceMode::Stress {
+            self.render_options.stress_heatmap = None;
+            self.render_options.stress_fields = None;
+            return;
+        }
+        let active = self
+            .stress_run
+            .as_ref()
             .filter(|run| self.show_stress_heatmap && run.inputs.design_gen == self.design_gen);
 
         self.render_options.stress_heatmap = active.map(|run| {
@@ -232,6 +274,42 @@ impl AnvilApp {
                 .clone()
                 .map(|field| BTreeMap::from([(run.inputs.part.clone(), field)]))
         });
+
+        // Compute per-part opacity overrides so internal high-stress parts are clearly visible!
+        if let Some(run) = self
+            .stress_run
+            .as_ref()
+            .filter(|r| r.inputs.design_gen == self.design_gen)
+        {
+            let mut opacities = BTreeMap::new();
+            let mut any_non_default = false;
+            for part in &self.assembly.parts {
+                if part.name == run.inputs.part {
+                    opacities.insert(part.name.clone(), 1.0);
+                    continue;
+                }
+                let opacity = if let Some(&custom) = self.stress_part_opacity.get(&part.name) {
+                    custom
+                } else if run.hide_parts.contains(&part.name) {
+                    0.0
+                } else if run.ghost_parts.contains(&part.name) {
+                    GHOST_OPACITY
+                } else {
+                    match self.stress_context_style {
+                        StressContextStyle::Solid => 1.0,
+                        StressContextStyle::Ghost => GHOST_OPACITY,
+                        StressContextStyle::Isolate => 0.0,
+                    }
+                };
+                if opacity < 0.99 {
+                    any_non_default = true;
+                }
+                opacities.insert(part.name.clone(), opacity);
+            }
+            self.render_options.part_opacity_overrides = any_non_default.then_some(opacities);
+        } else {
+            self.render_options.part_opacity_overrides = None;
+        }
     }
 
     /// 3D force vector & support markers for the current Stress mode view.
@@ -259,6 +337,7 @@ impl AnvilApp {
             self.stress_part_choice = None;
             self.selected_stress_idx = 0;
             self.agent_stress_results.clear();
+            self.stress_part_opacity.clear();
         }
         if self.mode == WorkspaceMode::Stress {
             self.ensure_curated_stress_ready();

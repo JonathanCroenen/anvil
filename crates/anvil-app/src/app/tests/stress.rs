@@ -64,12 +64,36 @@ fn mcp_agent_stress_push_switches_to_stress_mode_and_shows_agent_case() {
     gui.mcp(BridgeCommand::SetStressResult {
         label: Some("Agent Block Check".into()),
         analysis,
+        ghost_parts: vec![],
+        hide_parts: vec!["pole".into()],
         expected_design_hash: None,
     });
     gui.frame();
     assert_eq!(gui.app.mode, WorkspaceMode::Stress);
     assert_heatmap_of(&gui, "block");
     assert!(gui.shows_text("Agent Block Check"));
+    // Agent-requested hide_parts hides `pole` cleanly while keeping `block` opaque.
+    let ops = gui.app.render_options.part_opacity_overrides.as_ref().unwrap();
+    assert_eq!(ops["block"], 1.0);
+    assert_eq!(ops["pole"], 0.0);
+}
+
+#[test]
+fn stress_mode_ghosts_and_isolates_surrounding_parts() {
+    let mut gui = in_stress(POLE_JS);
+    // Default is Ghost so internal stress points inside an assembly remain visible.
+    assert_eq!(gui.app.stress_context_style, StressContextStyle::Ghost);
+    let ops = gui.app.render_options.part_opacity_overrides.as_ref().unwrap();
+    assert_eq!(ops["pole"], 1.0);
+    assert!(ops["block"] > 0.0 && ops["block"] < 0.3);
+
+    gui.click_text("Isolate");
+    let ops = gui.app.render_options.part_opacity_overrides.as_ref().unwrap();
+    assert_eq!(ops["pole"], 1.0);
+    assert_eq!(ops["block"], 0.0);
+
+    gui.click_text("Solid");
+    assert!(gui.app.render_options.part_opacity_overrides.is_none());
 }
 
 #[test]

@@ -68,6 +68,12 @@ pub enum BridgeCommand {
         #[serde(default)]
         label: Option<String>,
         analysis: StressAnalysis,
+        /// Optional parts to render translucent so internal stress hot-spots stay visible.
+        #[serde(default)]
+        ghost_parts: Vec<String>,
+        /// Optional parts to hide completely during this stress view.
+        #[serde(default)]
+        hide_parts: Vec<String>,
         /// Optional design fingerprint guard so stress results are never applied to a
         /// different design open in the GUI.
         #[serde(default)]
