@@ -221,6 +221,7 @@ impl AnvilApp {
         let warn_count = report.warnings.len()
             + report.parts.iter().map(|p| p.warnings.len()).sum::<usize>();
 
+        let mut open_print_drawer = false;
         egui::Area::new(egui::Id::unique("anvil_print_badge"))
             .order(egui::Order::Foreground)
             .fade_in(false)
@@ -237,8 +238,13 @@ impl AnvilApp {
                                 GREEN,
                                 GREEN_SURFACE,
                             );
-                        } else {
-                            status_pill(ui, "EXCEEDS BED", RED, RED_SURFACE);
+                        } else if status_pill(ui, "EXCEEDS BED", RED, RED_SURFACE)
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Click to open Print Details")
+                            .clicked()
+                        {
+                            open_print_drawer = true;
                         }
                         ui.label(
                             RichText::new(format!("{filament:.1} g"))
@@ -250,18 +256,34 @@ impl AnvilApp {
                             RichText::new(format!("Max overhang {max_oh:.1}%"))
                                 .size(11.5)
                                 .color(if max_oh > 5.0 { AMBER } else { TEXT_SECONDARY }),
-                        );
-                        if warn_count > 0 {
-                            status_pill(
+                        )
+                        .on_hover_text(format!(
+                            "Percent of surface area steeper than {:.0}° from vertical",
+                            self.print_overhang_deg
+                        ));
+                        if warn_count > 0
+                            && status_pill(
                                 ui,
-                                &format!("{warn_count} note{}", if warn_count == 1 { "" } else { "s" }),
+                                &format!(
+                                    "{warn_count} note{}",
+                                    if warn_count == 1 { "" } else { "s" }
+                                ),
                                 AMBER,
                                 AMBER_SURFACE,
-                            );
+                            )
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Click to inspect printability notes")
+                            .clicked()
+                        {
+                            open_print_drawer = true;
                         }
                     });
                 });
             });
+        if open_print_drawer {
+            self.drawer_open = true;
+        }
     }
 
     fn draw_print_dock(&mut self, ui: &mut egui::Ui) {
@@ -449,11 +471,26 @@ impl AnvilApp {
     // -----------------------------------------------------------------------------------------
 
     fn draw_stress_floating_card(&mut self, ctx: &egui::Context, viewport_rect: Rect) {
+        let pos = Pos2::new(viewport_rect.left() + 14.0, viewport_rect.top() + 14.0);
         let Some(run) = &self.stress_run else {
+            if let Some(err) = &self.stress_error {
+                egui::Area::new(egui::Id::unique("anvil_stress_legend_card"))
+                    .order(egui::Order::Foreground)
+                    .fade_in(false)
+                    .fixed_pos(pos)
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        floating_card_frame().show(ui, |ui| {
+                            ui.set_max_width(310.0);
+                            status_pill(ui, "Stress Error", RED, RED_SURFACE);
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(err).size(11.5).color(RED));
+                        });
+                    });
+            }
             return;
         };
         let report = &run.analysis.report;
-        let pos = Pos2::new(viewport_rect.left() + 14.0, viewport_rect.top() + 14.0);
 
         egui::Area::new(egui::Id::unique("anvil_stress_legend_card"))
             .order(egui::Order::Foreground)

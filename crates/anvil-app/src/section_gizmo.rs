@@ -13,6 +13,9 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stro
 use glam::Vec3;
 
 const HANDLE_HIT_RADIUS_PX: f32 = 16.0;
+/// Minimum projected screen travel per mm before allowing a 3D handle drag (avoids wild jumps
+/// when viewing nearly head-on along the section axis).
+const MIN_SCREEN_PX_PER_MM: f32 = 0.15;
 
 /// Persistent drag state for the 3D section plane handle.
 #[derive(Debug, Clone, Copy)]
@@ -39,6 +42,7 @@ pub struct SectionGizmoResult {
 pub fn draw_section_gizmo(
     ui: &egui::Ui,
     viewport_rect: Rect,
+    viewport_hovered: bool,
     camera: &OrbitCamera,
     bounds: &Aabb3,
     axis: SectionAxis,
@@ -84,13 +88,16 @@ pub fn draw_section_gizmo(
 
     let handle_screen = project_world_to_screen(handle_pos_3d, vp, viewport_rect);
     let base_screen = project_world_to_screen(handle_base_3d, vp, viewport_rect);
-    let hovered = handle_screen.is_some_and(|hs| {
-        pointer_pos.is_some_and(|p| p.distance(hs) <= HANDLE_HIT_RADIUS_PX)
-    }) || base_screen.is_some_and(|bs| {
-        pointer_pos.is_some_and(|p| p.distance(bs) <= HANDLE_HIT_RADIUS_PX * 0.8)
-    });
+    let pointer_in_viewport =
+        viewport_hovered && pointer_pos.is_some_and(|p| viewport_rect.contains(p));
+    let hovered = pointer_in_viewport
+        && (handle_screen.is_some_and(|hs| {
+            pointer_pos.is_some_and(|p| p.distance(hs) <= HANDLE_HIT_RADIUS_PX)
+        }) || base_screen.is_some_and(|bs| {
+            pointer_pos.is_some_and(|p| p.distance(bs) <= HANDLE_HIT_RADIUS_PX * 0.8)
+        }));
 
-    // Begin drag on primary press over the 3D handle.
+    // Begin drag on primary press over the 3D handle (only when no floating UI covers it).
     if primary_pressed
         && hovered
         && let (Some(pointer), Some(p0), Some(p1)) = (
@@ -100,7 +107,7 @@ pub fn draw_section_gizmo(
         )
     {
         let per_mm = (p1 - p0) / 10.0;
-        if per_mm.length_sq() > 1e-6 {
+        if per_mm.length() >= MIN_SCREEN_PX_PER_MM {
             *drag_state = Some(SectionDrag {
                 start_offset_mm: offset_mm,
                 start_pointer: pointer,
@@ -176,8 +183,12 @@ pub fn draw_section_gizmo(
         );
 
         // Floating live offset readout pill next to the handle
-        let sign = if flipped { "-" } else { "+" };
-        let label = format!("{sign}{} = {:.1} mm", axis.label(), new_offset.unwrap_or(offset_mm));
+        let value = new_offset.unwrap_or(offset_mm);
+        let label = if flipped {
+            format!("{} = {value:.1} mm (flipped)", axis.label())
+        } else {
+            format!("{} = {value:.1} mm", axis.label())
+        };
         let galley = painter.layout_no_wrap(label, FontId::proportional(11.0), TEXT_PRIMARY);
         let pad = Vec2::new(7.0, 3.0);
         let pill_rect =

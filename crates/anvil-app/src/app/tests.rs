@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::bridge::handle_command;
-use crate::examples::MESHING_GEARS_JS;
+use crate::examples::{MESHING_GEARS_JS, PHONE_STAND_JS};
 use anvil_core::{BridgeCommand, BridgeResponse, PartMotionSummary, Pose, PushDef, SimKeyframe};
 use anvil_render::pick_visible_surface;
 use eframe::egui::{Color32, Pos2, Shape};
@@ -611,11 +611,20 @@ fn design_changes_discard_the_running_simulation() {
 #[test]
 fn finished_simulation_is_shown() {
     let mut gui = Gui::new(OFF_GRID_JS);
+    gui.click_text("Physics");
     let ctx = gui.ctx.clone();
     gui.app.start_background_sim_test(&ctx);
     gui.wait_for_sim();
     assert_eq!(gui.app.sim_result.as_ref().unwrap().test_name, "t");
     assert_eq!(gui.app.pose_source, PoseSource::Keyframe);
+
+    // A background test finishing after leaving Physics mode must not overwrite the active mode's poses.
+    gui.click_text("Print");
+    assert_eq!(gui.app.pose_source, PoseSource::PrintBed);
+    gui.app.start_background_sim_test(&ctx);
+    gui.wait_for_sim();
+    assert_eq!(gui.app.mode, WorkspaceMode::Print);
+    assert_eq!(gui.app.pose_source, PoseSource::PrintBed);
 }
 
 #[test]
@@ -918,6 +927,7 @@ fn finished_scripted_pushes_do_not_restart_for_a_poke() {
 fn live_simulation_stops_keyframe_playback() {
     let playing = || {
         let mut gui = Gui::new(PLATE_JS);
+        gui.click_text("Physics");
         gui.app.play_live_sim();
         let poses = [Pose::default(), Pose::default()];
         gui.app.load_sim_result(Some(sim_result("body", &poses)));
@@ -1130,10 +1140,16 @@ fn built_in_examples_open_and_draw_across_all_modes() {
 
 #[test]
 fn physics_mode_opens_ready_on_tabletop_with_freehand_gears() {
+    // Grounded tests (like phone stand) show the Tabletop stage at the test's ground plane.
+    let mut stand = Gui::new(PHONE_STAND_JS);
+    stand.click_text("Physics");
+    assert!(matches!(stand.app.render_options.stage, SceneStage::Tabletop { .. }));
+
+    // Floating tests with ground_plane: false (like meshing gears) hide the tabletop.
     let mut gui = Gui::new(MESHING_GEARS_JS);
     gui.click_text("Physics");
     assert_eq!(gui.app.mode, WorkspaceMode::Physics);
-    assert!(matches!(gui.app.render_options.stage, SceneStage::Tabletop { .. }));
+    assert_eq!(gui.app.render_options.stage, SceneStage::StudioGrid);
     assert_eq!(gui.app.active_tool, ViewportTool::Grab);
     assert!(!gui.app.live_motors_enabled, "freehand by default so user controls gears");
     assert!(gui.app.live_playing && gui.app.live_sim.is_some());

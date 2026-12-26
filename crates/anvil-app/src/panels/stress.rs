@@ -172,6 +172,9 @@ impl AnvilApp {
                         for part in &assembly.parts {
                             let is_selected = part.name == selected;
                             if ui.selectable_label(is_selected, &part.name).clicked() {
+                                if !is_selected {
+                                    self.stress_point_mm = None;
+                                }
                                 self.stress_part_choice = Some(part.name.clone());
                             }
                         }
@@ -206,6 +209,26 @@ impl AnvilApp {
                         }
                     });
                 ui.end_row();
+
+                if let Some([px, py, pz]) = self.stress_point_mm {
+                    ui.label(RichText::new("Load point").color(TEXT_SECONDARY));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("({px:.1}, {py:.1}, {pz:.1}) mm"))
+                                .small()
+                                .monospace()
+                                .color(TEXT_SECONDARY),
+                        );
+                        if ui
+                            .small_button("Auto")
+                            .on_hover_text("Clear explicit load point and use automatic placement")
+                            .clicked()
+                        {
+                            self.stress_point_mm = None;
+                        }
+                    });
+                    ui.end_row();
+                }
             });
     }
 }

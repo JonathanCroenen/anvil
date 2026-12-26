@@ -18,13 +18,17 @@ const AXIS_X_COLOR: Color32 = Color32::from_rgb(239, 68, 68);
 const AXIS_Y_COLOR: Color32 = Color32::from_rgb(34, 197, 94);
 const AXIS_Z_COLOR: Color32 = Color32::from_rgb(59, 130, 246);
 
-/// Smooth interpolated orientation transition triggered by clicking the ViewCube.
+/// Smooth interpolated camera transition triggered by clicking the ViewCube or an Assembly step.
 #[derive(Debug, Clone, Copy)]
 pub struct CameraTransition {
     start_yaw: f32,
     start_pitch: f32,
     target_yaw: f32,
     target_pitch: f32,
+    start_target: Option<Vec3>,
+    end_target: Option<Vec3>,
+    start_distance: Option<f32>,
+    end_distance: Option<f32>,
     elapsed_s: f32,
     duration_s: f32,
 }
@@ -36,6 +40,25 @@ impl CameraTransition {
             start_pitch: camera.pitch,
             target_yaw,
             target_pitch: target_pitch.clamp(-FRAC_PI_2, FRAC_PI_2),
+            start_target: None,
+            end_target: None,
+            start_distance: None,
+            end_distance: None,
+            elapsed_s: 0.0,
+            duration_s: TRANSITION_DURATION_S,
+        }
+    }
+
+    pub fn to_camera(from: &OrbitCamera, to: &OrbitCamera) -> Self {
+        Self {
+            start_yaw: from.yaw,
+            start_pitch: from.pitch,
+            target_yaw: to.yaw,
+            target_pitch: to.pitch.clamp(-FRAC_PI_2, FRAC_PI_2),
+            start_target: Some(from.target),
+            end_target: Some(to.target),
+            start_distance: Some(from.distance),
+            end_distance: Some(to.distance),
             elapsed_s: 0.0,
             duration_s: TRANSITION_DURATION_S,
         }
@@ -51,6 +74,12 @@ impl CameraTransition {
         camera.yaw = wrap_angle(self.start_yaw + dyaw * t);
         camera.pitch = (self.start_pitch + (self.target_pitch - self.start_pitch) * t)
             .clamp(-FRAC_PI_2, FRAC_PI_2);
+        if let (Some(a), Some(b)) = (self.start_target, self.end_target) {
+            camera.target = a.lerp(b, t);
+        }
+        if let (Some(a), Some(b)) = (self.start_distance, self.end_distance) {
+            camera.distance = a + (b - a) * t;
+        }
         raw >= 1.0
     }
 }

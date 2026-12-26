@@ -17,6 +17,8 @@ const WELD_MM: f64 = 1e-4;
 pub(crate) struct MeshVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
+    /// Geometric flat face normal in part-local space (used for exact overhang classification).
+    pub face_normal: [f32; 3],
     /// Tilt of the face away from vertical in degrees, or -1 where no support is ever needed.
     pub overhang_deg: f32,
 }
@@ -185,6 +187,7 @@ fn build_vertices(
             vertices.push(MeshVertex {
                 position: point.to_array(),
                 normal: sum.try_normalize().unwrap_or(face.normal).to_array(),
+                face_normal: face.normal.to_array(),
                 overhang_deg,
             });
         }

@@ -51,19 +51,14 @@ fn stress_mode_automatically_prepares_curated_heatmap_and_markers() {
 #[test]
 fn mcp_agent_stress_push_switches_to_stress_mode_and_shows_agent_case() {
     let mut gui = Gui::new(POLE_JS);
-    let analysis = anvil_sim::analyze_stress(
-        &gui.app.assembly,
-        &anvil_core::LoadCase {
+    gui.mcp(BridgeCommand::SetStressResult {
+        label: Some("Agent Block Check".into()),
+        load: anvil_core::LoadCase {
             part: "block".into(),
             force_n: [0.0, -25.0, 0.0],
             point_mm: None,
-            support: SupportMode::Auto,
+            support: SupportMode::MinZ,
         },
-    )
-    .unwrap();
-    gui.mcp(BridgeCommand::SetStressResult {
-        label: Some("Agent Block Check".into()),
-        analysis,
         ghost_parts: vec![],
         hide_parts: vec!["pole".into()],
         expected_design_hash: None,
@@ -72,6 +67,7 @@ fn mcp_agent_stress_push_switches_to_stress_mode_and_shows_agent_case() {
     assert_eq!(gui.app.mode, WorkspaceMode::Stress);
     assert_heatmap_of(&gui, "block");
     assert!(gui.shows_text("Agent Block Check"));
+    assert_eq!(gui.app.stress_support, SupportMode::MinZ);
     // Agent-requested hide_parts hides `pole` cleanly while keeping `block` opaque.
     let ops = gui.app.render_options.part_opacity_overrides.as_ref().unwrap();
     assert_eq!(ops["block"], 1.0);
@@ -129,4 +125,100 @@ fn legend_runs_from_blue_to_red() {
     assert!(first.pos.x < last.pos.x);
     assert!(first.color.b() > first.color.r() && last.color.r() > last.color.b());
     assert!(gui.shows_text("0%") && gui.shows_text("100% yield"));
+}
+
+#[test]
+fn agent_stress_results_clear_when_design_changes_and_updating_earlier_label_selects_it() {
+    let mut gui = Gui::new(POLE_JS);
+    gui.mcp(BridgeCommand::SetStressResult {
+        label: Some("Case A".into()),
+        load: anvil_core::LoadCase {
+            part: "pole".into(),
+            force_n: [0.0, -10.0, 0.0],
+            point_mm: None,
+            support: SupportMode::Auto,
+        },
+        ghost_parts: vec![],
+        hide_parts: vec![],
+        expected_design_hash: None,
+    });
+    gui.frame();
+    gui.mcp(BridgeCommand::SetStressResult {
+        label: Some("Case B".into()),
+        load: anvil_core::LoadCase {
+            part: "block".into(),
+            force_n: [0.0, -20.0, 0.0],
+            point_mm: None,
+            support: SupportMode::Auto,
+        },
+        ghost_parts: vec![],
+        hide_parts: vec![],
+        expected_design_hash: None,
+    });
+    gui.frame();
+    assert_eq!(gui.app.stress_run.as_ref().unwrap().label, "Case B");
+
+    // Re-pushing Case A must select Case A, not stay on Case B.
+    gui.mcp(BridgeCommand::SetStressResult {
+        label: Some("Case A".into()),
+        load: anvil_core::LoadCase {
+            part: "pole".into(),
+            force_n: [0.0, -15.0, 0.0],
+            point_mm: None,
+            support: SupportMode::BedContact,
+        },
+        ghost_parts: vec![],
+        hide_parts: vec![],
+        expected_design_hash: None,
+    });
+    gui.frame();
+    assert_eq!(gui.app.stress_run.as_ref().unwrap().label, "Case A");
+    assert_eq!(gui.app.stress_support, SupportMode::BedContact);
+
+    // Editing a parameter clears stale agent stress results and recomputes the current design.
+    let mut params = anvil_core::ParamOverrides::new();
+    params.insert("h".into(), 140.0);
+    gui.mcp(BridgeCommand::UpdateParams {
+        params,
+        expected_script_hash: None,
+    });
+    gui.frame();
+    assert!(gui.app.agent_stress_results.is_empty());
+    assert!(!gui.app.stress_run.as_ref().unwrap().from_agent);
+}
+
+#[test]
+fn cad_settings_and_drawer_survive_param_edits_and_print_notes_pill_opens_drawer() {
+    let mut gui = Gui::new(POLE_JS);
+    gui.app.render_options.explode_factor = 0.6;
+    gui.app.render_options.show_payloads = false;
+    gui.app.render_options.show_grid = false;
+    let mut params = anvil_core::ParamOverrides::new();
+    params.insert("h".into(), 100.0);
+    gui.mcp(BridgeCommand::UpdateParams {
+        params,
+        expected_script_hash: None,
+    });
+    gui.frame();
+    assert!((gui.app.render_options.explode_factor - 0.6).abs() < 1e-4);
+    assert!(!gui.app.render_options.show_payloads);
+    assert!(!gui.app.render_options.show_grid);
+
+    // Switch to Print mode, turn Auto-Orient off so the tall pole stands upright with a note,
+    // and verify clicking the notes pill opens the Print Details drawer.
+    gui.click_text("Print");
+    assert!(!gui.app.drawer_open);
+    gui.click_text("Auto-Orient");
+    gui.click_text("1 note");
+    assert!(gui.app.drawer_open);
+
+    // Parameter edits must not auto-close the open Print drawer.
+    let mut params2 = anvil_core::ParamOverrides::new();
+    params2.insert("h".into(), 110.0);
+    gui.mcp(BridgeCommand::UpdateParams {
+        params: params2,
+        expected_script_hash: None,
+    });
+    gui.frame();
+    assert!(gui.app.drawer_open);
 }

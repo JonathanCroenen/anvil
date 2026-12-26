@@ -6,7 +6,7 @@ use anvil_core::{
     Assembly, BED_CONTACT_TOLERANCE_MM, DEFAULT_PRINT_SPACING_MM, JointKind, MeshData,
     OVERHANG_ANGLE_TOLERANCE_DEG, Part, PartPrintReport, Pose, PrintabilityReport,
 };
-use glam::{Mat4, Quat, Vec3};
+use glam::{DQuat, DVec3, Mat4, Quat};
 use rapier3d::math::{Pose as RPose, Vector};
 use rapier3d::parry::query::{Ray, RayCast};
 use rapier3d::parry::shape::Triangle;
@@ -101,10 +101,15 @@ pub fn analyze_printability_with_poses(
     } else {
         fits(layout.size(), bed_size_mm)
     };
-    if fits_bed && parts.len() > 1 && !layout_fits {
+    if fits_bed && !layout_fits {
         warnings.push(if poses.is_some() {
-            "the parts fit the bed one by one, but the packed print plate exceeds bed bounds"
-                .to_string()
+            if parts.len() > 1 {
+                "the parts fit the bed one by one, but the packed print plate exceeds bed bounds"
+                    .to_string()
+            } else {
+                "the part's current bed orientation exceeds bed bounds (enable Auto-Orient or rotate 90°)"
+                    .to_string()
+            }
         } else {
             "the parts fit the bed one by one, but not in their assembled layout".to_string()
         });
@@ -145,48 +150,148 @@ pub fn compute_optimal_print_layout(
     overhang_angle_deg: f32,
     spacing_mm: f32,
 ) -> BTreeMap<String, Pose> {
+    compute_optimal_print_layout_for_bed(assembly, overhang_angle_deg, spacing_mm, None)
+}
+
+/// Bed-aware variant of [`compute_optimal_print_layout`] that tries 90° Z rotations and shelf row
+/// widths up to `bed_xy_mm[0]` so parts fit inside the printer's actual build plate whenever
+/// possible.
+pub fn compute_optimal_print_layout_for_bed(
+    assembly: &Assembly,
+    overhang_angle_deg: f32,
+    spacing_mm: f32,
+    bed_xy_mm: Option<[f32; 2]>,
+) -> BTreeMap<String, Pose> {
     let spacing = if spacing_mm.is_finite() && spacing_mm >= 0.0 {
         spacing_mm
     } else {
         DEFAULT_PRINT_SPACING_MM
     };
-    let mut items: Vec<(&Part, Quat, [f32; 3], [f32; 3])> = assembly
+    let oriented: Vec<(&Part, Quat)> = assembly
         .printable_parts()
-        .map(|part| {
-            let best_rot = best_print_rotation(part, overhang_angle_deg);
-            let rotated = part.mesh.transformed(Mat4::from_quat(best_rot));
-            let bounds = rotated.bounds();
-            (part, best_rot, bounds.min, bounds.size())
-        })
+        .map(|part| (part, best_print_rotation(part, overhang_angle_deg)))
         .collect();
 
-    if items.is_empty() {
+    if oriented.is_empty() {
         return BTreeMap::new();
     }
 
-    // Largest footprint first for compact shelf packing.
-    items.sort_by(|a, b| {
-        b.3[1]
-            .total_cmp(&a.3[1])
-            .then_with(|| b.3[0].total_cmp(&a.3[0]))
-            .then_with(|| a.0.name.cmp(&b.0.name))
-    });
+    let bed_xy = bed_xy_mm.filter(|[bx, by]| bx.is_finite() && by.is_finite() && *bx > 0.0 && *by > 0.0);
 
-    let total_area: f32 = items
-        .iter()
-        .map(|(_, _, _, s)| (s[0] + spacing) * (s[1] + spacing))
-        .sum();
-    let max_width = items.iter().map(|(_, _, _, s)| s[0]).fold(0.0_f32, f32::max);
-    let target_row_width = total_area.sqrt().max(max_width);
+    // Try candidate packing strategies (with optional per-part 90° Z rotations and row widths) and
+    // pick the best fit for the bed.
+    let mut best_pack: Option<(f32, f32, f32, BTreeMap<String, Pose>)> = None;
+    let strategies: [(bool, Option<f32>); 4] = match bed_xy {
+        Some([bx, by]) => [
+            (false, Some(bx)),
+            (true, Some(bx)),
+            (false, Some(by)),
+            (true, Some(by)),
+        ],
+        None => [(false, None), (true, None), (false, None), (true, None)],
+    };
+    let strategy_count = if bed_xy.is_some() { 4 } else { 2 };
 
+    for &(rotate_long_y, row_limit) in &strategies[..strategy_count] {
+        let mut items: Vec<(&Part, Quat, [f32; 3], [f32; 3])> = oriented
+            .iter()
+            .map(|&(part, base_rot)| {
+                let mut rot = base_rot;
+                let mut bounds = part.mesh.transformed(Mat4::from_quat(rot)).bounds();
+                let size = bounds.size();
+                let mut want_rot90 = if rotate_long_y {
+                    size[0] > size[1] + 0.1
+                } else {
+                    size[1] > size[0] + 0.1
+                };
+                if let Some([bx, by]) = bed_xy {
+                    let fits_cur = size[0] <= bx && size[1] <= by;
+                    let fits_rot = size[1] <= bx && size[0] <= by;
+                    if !fits_cur && fits_rot {
+                        want_rot90 = true;
+                    } else if fits_cur && !fits_rot {
+                        want_rot90 = false;
+                    }
+                }
+                if want_rot90 {
+                    rot = (Quat::from_rotation_z(std::f32::consts::FRAC_PI_2) * rot).normalize();
+                    bounds = part.mesh.transformed(Mat4::from_quat(rot)).bounds();
+                }
+                (part, rot, bounds.min, bounds.size())
+            })
+            .collect();
+
+        items.sort_by(|a, b| {
+            b.3[1]
+                .total_cmp(&a.3[1])
+                .then_with(|| b.3[0].total_cmp(&a.3[0]))
+                .then_with(|| a.0.name.cmp(&b.0.name))
+        });
+
+        let total_area: f32 = items
+            .iter()
+            .map(|(_, _, _, s)| (s[0] + spacing) * (s[1] + spacing))
+            .sum();
+        let max_width = items.iter().map(|(_, _, _, s)| s[0]).fold(0.0_f32, f32::max);
+        let target_row_width = row_limit
+            .map(|lim| lim.max(max_width))
+            .unwrap_or_else(|| total_area.sqrt().max(max_width));
+
+        let (used_w, used_d, mut poses) = shelf_pack(&items, spacing, target_row_width);
+
+        let (final_w, final_d) = if let Some([bx, by]) = bed_xy
+            && !(used_w <= bx && used_d <= by)
+            && (used_d <= bx && used_w <= by)
+        {
+            // Rotate the entire plate 90° around Z so it aligns with the bed axes.
+            let q90 = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+            for pose in poses.values_mut() {
+                let p = pose.position;
+                pose.position = [-p[1], p[0], p[2]];
+                let q = Quat::from_array(pose.rotation);
+                pose.rotation = (q90 * q).normalize().to_array();
+            }
+            (used_d, used_w)
+        } else {
+            (used_w, used_d)
+        };
+
+        let overflow = match bed_xy {
+            Some([bx, by]) => (final_w - bx).max(0.0) + (final_d - by).max(0.0),
+            None => 0.0,
+        };
+        let area = final_w * final_d;
+        let max_dim = final_w.max(final_d);
+        let better = match &best_pack {
+            None => true,
+            Some((best_over, best_area, best_max, _)) => {
+                (overflow < *best_over - 1e-3)
+                    || ((overflow - *best_over).abs() <= 1e-3
+                        && (area < *best_area - 1.0
+                            || ((area - *best_area).abs() <= 1.0 && max_dim < *best_max)))
+            }
+        };
+        if better {
+            best_pack = Some((overflow, area, max_dim, poses));
+        }
+    }
+
+    best_pack.map(|(_, _, _, poses)| poses).unwrap_or_default()
+}
+
+fn shelf_pack(
+    items: &[(&Part, Quat, [f32; 3], [f32; 3])],
+    spacing: f32,
+    target_row_width: f32,
+) -> (f32, f32, BTreeMap<String, Pose>) {
     let mut placements: Vec<(&Part, Quat, [f32; 3])> = Vec::with_capacity(items.len());
     let mut cursor_x = 0.0_f32;
     let mut cursor_y = 0.0_f32;
     let mut row_depth = 0.0_f32;
     let mut used_width = 0.0_f32;
 
-    for (part, rot, min_pt, size) in items {
-        if cursor_x > 0.0 && cursor_x + size[0] > target_row_width {
+    for &(part, rot, min_pt, size) in items {
+        if cursor_x > 0.0 && cursor_x + size[0] > target_row_width + 1e-3 {
             cursor_x = 0.0;
             cursor_y += row_depth + spacing;
             row_depth = 0.0;
@@ -211,7 +316,7 @@ pub fn compute_optimal_print_layout(
             },
         );
     }
-    poses
+    (used_width, used_depth, poses)
 }
 
 fn best_print_rotation(part: &Part, overhang_angle_deg: f32) -> Quat {
@@ -229,44 +334,61 @@ fn best_print_rotation(part: &Part, overhang_angle_deg: f32) -> Quat {
         return base_rot;
     }
 
-    // Gather candidate downward normals (in world-rotated frame): current -Z, cardinal axes, and
-    // the largest planar face directions of the mesh.
-    let mut candidates: Vec<Vec3> = vec![
-        -Vec3::Z,
-        Vec3::Z,
-        -Vec3::Y,
-        Vec3::Y,
-        -Vec3::X,
-        Vec3::X,
-    ];
+    // Cluster planar faces using tight `f64` direction grouping (~0.08°) so slight authored tilts
+    // (0.5°–2.5°) are never merged into the cardinal axes and can be laid dead-flat on Z = 0.
+    const CLUSTER_COS: f64 = 0.999_999;
+    const DEDUP_COS: f64 = 0.999_999_5;
 
-    let mut clusters: Vec<(Vec3, f64)> = Vec::new();
+    let mut clusters: Vec<(DVec3, f64)> = Vec::new();
     for i in 0..welded.indices.len() {
         let tri = welded.triangle(i);
         let Some(normal) = tri.normal() else {
             continue;
         };
-        let n = Vec3::new(normal.x, normal.y, normal.z).normalize_or_zero();
+        let n = DVec3::new(f64::from(normal.x), f64::from(normal.y), f64::from(normal.z))
+            .normalize_or_zero();
         if n.length_squared() < 0.5 {
             continue;
         }
         let area = f64::from(tri.area());
-        if let Some((_, total)) = clusters.iter_mut().find(|(dir, _)| dir.dot(n) > 0.999) {
+        if let Some((sum_dir, total)) = clusters
+            .iter_mut()
+            .find(|(sum_dir, _)| sum_dir.normalize_or_zero().dot(n) > CLUSTER_COS)
+        {
+            *sum_dir += n * area;
             *total += area;
         } else {
-            clusters.push((n, area));
+            clusters.push((n * area, area));
         }
     }
     clusters.sort_by(|a, b| b.1.total_cmp(&a.1));
-    for (dir, _) in clusters.into_iter().take(10) {
-        if !candidates.iter().any(|c| c.dot(dir) > 0.999) {
-            candidates.push(dir);
+
+    // Prioritize exact largest planar face normals BEFORE cardinal axes so a slightly tilted large
+    // face gets an exact candidate instead of being absorbed by `-Z`.
+    let mut candidates: Vec<DVec3> = Vec::with_capacity(18);
+    let mut push_unique = |dir: DVec3| {
+        let unit = dir.normalize_or_zero();
+        if unit.length_squared() > 0.5 && !candidates.iter().any(|c| c.dot(unit) > DEDUP_COS) {
+            candidates.push(unit);
         }
+    };
+    for (sum_dir, _) in clusters.into_iter().take(12) {
+        push_unique(sum_dir);
+    }
+    for cardinal in [
+        -DVec3::Z,
+        DVec3::Z,
+        -DVec3::Y,
+        DVec3::Y,
+        -DVec3::X,
+        DVec3::X,
+    ] {
+        push_unique(cardinal);
     }
 
     let mut best_q = base_rot;
     let mut best_cost = f64::INFINITY;
-    for (idx, down_dir) in candidates.into_iter().enumerate() {
+    for down_dir in candidates {
         let align = rotation_to_neg_z(down_dir);
         let candidate_rot = (align * base_rot).normalize();
         let mesh = part.mesh.transformed(Mat4::from_quat(candidate_rot));
@@ -275,15 +397,34 @@ fn best_print_rotation(part: &Part, overhang_angle_deg: f32) -> Quat {
         let cand_welded = WeldedMesh::new(&mesh);
         let faces = FaceAreas::new(&cand_welded, min_z, overhang_angle_deg);
         let floating = floating_shells(&cand_welded, min_z).len() as f64;
+        let height = f64::from(bounds.size()[2]);
 
-        // Strongly penalize severe overhangs & floating shells, reward flat bed contact, prefer
-        // lower Z height, and break near-ties in favor of the authored orientation.
-        let authored_bonus = if idx == 0 { -2.0 } else { 0.0 };
+        // Heavy penalty for unstable poses with almost no flat bed contact or extreme slenderness.
+        let adhesion_penalty = if faces.bed_contact < 1.0 {
+            1.0e5
+        } else {
+            let footprint = faces.bed_contact.sqrt();
+            let ratio = height / footprint;
+            let limit = f64::from(MAX_SLENDERNESS);
+            if ratio > limit {
+                5.0e3 * (ratio - limit)
+            } else {
+                0.0
+            }
+        };
+
+        // Break near-ties in favor of the authored orientation.
+        let authored_bonus = if candidate_rot.angle_between(base_rot) < 0.002 {
+            -2.0
+        } else {
+            0.0
+        };
         let cost = floating * 1.0e6
+            + adhesion_penalty
             + faces.severe * 12.0
             + faces.overhang * 2.5
             - faces.bed_contact * 0.20
-            + f64::from(bounds.size()[2]) * 0.4
+            + height * 0.4
             + authored_bonus;
         if cost < best_cost {
             best_cost = cost;
@@ -293,18 +434,19 @@ fn best_print_rotation(part: &Part, overhang_angle_deg: f32) -> Quat {
     best_q
 }
 
-fn rotation_to_neg_z(normal: Vec3) -> Quat {
+fn rotation_to_neg_z(normal: DVec3) -> Quat {
     let n = normal.normalize_or_zero();
     if n.length_squared() < 0.5 {
         return Quat::IDENTITY;
     }
-    if n.dot(-Vec3::Z) > 0.9999 {
-        Quat::IDENTITY
-    } else if n.dot(Vec3::Z) > 0.9999 {
-        Quat::from_rotation_x(std::f32::consts::PI)
+    let dq = if n.dot(-DVec3::Z) > 0.999_999_9 {
+        DQuat::IDENTITY
+    } else if n.dot(DVec3::Z) > 0.999_999_9 {
+        DQuat::from_rotation_x(std::f64::consts::PI)
     } else {
-        Quat::from_rotation_arc(n, -Vec3::Z)
-    }
+        DQuat::from_rotation_arc(n, -DVec3::Z)
+    };
+    Quat::from_xyzw(dq.x as f32, dq.y as f32, dq.z as f32, dq.w as f32).normalize()
 }
 
 /// Tells whether two parts are held together by `Fixed` joints, directly or through other parts.
@@ -924,5 +1066,61 @@ mod tests {
         );
         assert!(after.parts[0].bed_contact_area_mm2 > 3900.0);
         assert!((after.parts[0].size_mm[2] - 4.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn optimal_print_layout_flattens_slightly_tilted_plate() {
+        let mut plate = part_at("plate", box_mesh([0.0; 3], [80.0, 50.0, 4.0]), [0.0; 3]);
+        plate.initial_pose = Pose::from_pos_euler_deg([0.0; 3], [1.5, 0.0, 0.0]);
+        let scene = assembly(vec![plate], vec![]);
+        let poses = compute_optimal_print_layout_for_bed(&scene, 45.0, 6.0, Some([220.0, 220.0]));
+        let after = analyze_printability_with_poses(&scene, Some(&poses), 0.4, 45.0, BED, 0.2);
+        assert!(after.parts[0].overhang_area_mm2 < 0.5, "{:?}", after.parts[0]);
+        assert!(after.parts[0].bed_contact_area_mm2 > 3900.0, "{:?}", after.parts[0]);
+        assert!((after.parts[0].size_mm[2] - 4.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn optimal_print_layout_avoids_zero_contact_edge_pose() {
+        // A 45°-tilted cube with an overhanging window: balancing on an edge has 0 mm² contact,
+        // so auto-orient must choose a flat face with strong bed adhesion.
+        let mut cube = part_at("cube", box_mesh([0.0; 3], [40.0; 3]), [0.0; 3]);
+        cube.initial_pose = Pose::from_pos_euler_deg([0.0; 3], [45.0, 0.0, 0.0]);
+        let scene = assembly(vec![cube], vec![]);
+        let poses = compute_optimal_print_layout_for_bed(&scene, 45.0, 6.0, Some([220.0, 220.0]));
+        let after = analyze_printability_with_poses(&scene, Some(&poses), 0.4, 45.0, BED, 0.2);
+        assert!(after.parts[0].bed_contact_area_mm2 > 1500.0, "{:?}", after.parts[0]);
+        assert!(after.parts[0].overhang_area_mm2 < 0.5, "{:?}", after.parts[0]);
+    }
+
+    #[test]
+    fn bed_aware_packer_fits_plates_and_rotates_long_parts() {
+        // Two 105x150 mm plates fit side-by-side on a 220x220 bed with 6 mm spacing (216x150).
+        let scene = assembly(
+            vec![
+                part_at("a", box_mesh([0.0; 3], [105.0, 150.0, 4.0]), [0.0; 3]),
+                part_at("b", box_mesh([0.0; 3], [105.0, 150.0, 4.0]), [0.0; 3]),
+            ],
+            vec![],
+        );
+        let poses = compute_optimal_print_layout_for_bed(&scene, 45.0, 6.0, Some([220.0, 220.0]));
+        let report = analyze_printability_with_poses(&scene, Some(&poses), 0.4, 45.0, BED, 0.2);
+        assert!(report.fits_bed, "{report:?}");
+
+        // A single 100x240 mm plate fits a 250x210 mm bed once rotated 90° about Z.
+        let long_scene = assembly(
+            vec![part_at("long", box_mesh([0.0; 3], [100.0, 240.0, 4.0]), [0.0; 3])],
+            vec![],
+        );
+        let rect_bed = [250.0, 210.0, 200.0];
+        let poses = compute_optimal_print_layout_for_bed(&long_scene, 45.0, 6.0, Some([250.0, 210.0]));
+        let report = analyze_printability_with_poses(&long_scene, Some(&poses), 0.4, 45.0, rect_bed, 0.2);
+        assert!(report.fits_bed, "{report:?}");
+
+        // Without rotation (auto-orient off), an unrotated 100x240 plate reports !fits_bed WITH a warning.
+        let unrotated = anvil_core::compute_print_layout_poses(&long_scene, false, 6.0);
+        let bad = analyze_printability_with_poses(&long_scene, Some(&unrotated), 0.4, 45.0, rect_bed, 0.2);
+        assert!(!bad.fits_bed);
+        assert!(!bad.warnings.is_empty(), "expected warning when fits_bed is false");
     }
 }

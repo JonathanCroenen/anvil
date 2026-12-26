@@ -1,4 +1,4 @@
-use crate::types::{Annotation, ParamOverrides, SimResult, StressAnalysis};
+use crate::types::{Annotation, LoadCase, ParamOverrides, SimResult};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_BRIDGE_PORT: u16 = 27842;
@@ -67,7 +67,7 @@ pub enum BridgeCommand {
     SetStressResult {
         #[serde(default)]
         label: Option<String>,
-        analysis: StressAnalysis,
+        load: LoadCase,
         /// Optional parts to render translucent so internal stress hot-spots stay visible.
         #[serde(default)]
         ghost_parts: Vec<String>,

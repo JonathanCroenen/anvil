@@ -675,7 +675,8 @@ impl AnvilMcpServer {
                        a 2-view FEA stress heatmap PNG.",
         annotations(
             title = "Analyze stress",
-            read_only_hint = true,
+            read_only_hint = false,
+            destructive_hint = false,
             idempotent_hint = true,
             open_world_hint = false
         )
@@ -695,6 +696,7 @@ impl AnvilMcpServer {
             point_mm: request.point_mm,
             support: request.support.unwrap_or(SupportMode::Auto),
         };
+        let bridge_load = load.clone();
         let (assembly, design_hash) = {
             let state = self.state.read().await;
             let design = state
@@ -725,14 +727,12 @@ impl AnvilMcpServer {
         let Value::Object(mut fields) = serde_json::to_value(&analysis.report)? else {
             return Err(anyhow!("the stress report is not a JSON object").into());
         };
-        let [fx, fy, fz] = analysis.report.force_n;
-        let mag = (fx * fx + fy * fy + fz * fz).sqrt();
-        let label = format!("{} ({mag:.1} N)", analysis.report.part);
+        let label = format_stress_label(&bridge_load);
         let ghost_parts = request.ghost_parts.unwrap_or_default();
         let hide_parts = request.hide_parts.unwrap_or_default();
         let command = BridgeCommand::SetStressResult {
             label: Some(label),
-            analysis,
+            load: bridge_load,
             ghost_parts,
             hide_parts,
             expected_design_hash: Some(design_hash),
@@ -1149,4 +1149,37 @@ fn positive(name: &str, value: f32) -> Result<f32> {
         "{name} must be greater than 0, got {value}"
     );
     Ok(value)
+}
+
+fn format_stress_label(load: &LoadCase) -> String {
+    let [fx, fy, fz] = load.force_n;
+    let mag = (fx * fx + fy * fy + fz * fz).sqrt();
+    let dir = match (fx.abs() > 1e-3, fy.abs() > 1e-3, fz.abs() > 1e-3) {
+        (true, false, false) => if fx > 0.0 { "+X".into() } else { "-X".into() },
+        (false, true, false) => if fy > 0.0 { "+Y".into() } else { "-Y".into() },
+        (false, false, true) => if fz > 0.0 { "+Z".into() } else { "-Z".into() },
+        _ => format!("[{fx:.1},{fy:.1},{fz:.1}]"),
+    };
+    let mut extras = Vec::new();
+    if load.support != SupportMode::Auto {
+        let support = match load.support {
+            SupportMode::Auto => "",
+            SupportMode::BedContact => "bed",
+            SupportMode::MinX => "min_x",
+            SupportMode::MaxX => "max_x",
+            SupportMode::MinY => "min_y",
+            SupportMode::MaxY => "max_y",
+            SupportMode::MinZ => "min_z",
+            SupportMode::MaxZ => "max_z",
+        };
+        extras.push(support.to_string());
+    }
+    if let Some([x, y, z]) = load.point_mm {
+        extras.push(format!("@({x:.0},{y:.0},{z:.0})"));
+    }
+    if extras.is_empty() {
+        format!("{} ({mag:.1} N {dir})", load.part)
+    } else {
+        format!("{} ({mag:.1} N {dir}, {})", load.part, extras.join(", "))
+    }
 }

@@ -56,11 +56,12 @@ fn build_agent(connect_timeout: Duration, total_timeout: Duration) -> ureq::Agen
 
 fn command_timeout(command: &BridgeCommand) -> Duration {
     match command {
-        BridgeCommand::SetScript { .. } | BridgeCommand::UpdateParams { .. } => EVAL_TIMEOUT,
+        BridgeCommand::SetScript { .. }
+        | BridgeCommand::UpdateParams { .. }
+        | BridgeCommand::SetStressResult { .. } => EVAL_TIMEOUT,
         BridgeCommand::Ping
         | BridgeCommand::GetState
         | BridgeCommand::SetSimResult { .. }
-        | BridgeCommand::SetStressResult { .. }
         | BridgeCommand::ClearAnnotations => FAST_TIMEOUT,
     }
 }

@@ -35,9 +35,9 @@ fn samples_for(features: impl Fn(wgpu::TextureFormat) -> wgpu::TextureFormatFeat
     if multisampled { MSAA_SAMPLES } else { 1 }
 }
 
-const MESH_ATTRIBUTES: [wgpu::VertexAttribute; 3] =
-    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32];
-const STRESS_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![3 => Float32];
+const MESH_ATTRIBUTES: [wgpu::VertexAttribute; 4] =
+    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32];
+const STRESS_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![4 => Float32];
 const EDGE_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
     0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x3, 4 => Float32
 ];
@@ -620,6 +620,7 @@ impl PartStress {
             .map(|(&position, &normal)| MeshVertex {
                 position,
                 normal,
+                face_normal: normal,
                 overhang_deg: 0.0,
             })
             .collect();

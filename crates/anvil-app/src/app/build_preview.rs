@@ -52,9 +52,9 @@ impl AnvilApp {
             }
             StepCameraView::LookAt { eye, target } => {
                 let cam = OrbitCamera::from_eye_target(Vec3::from(*eye), Vec3::from(*target));
-                self.camera.target = cam.target;
-                self.camera.distance = cam.distance;
-                self.snap_camera_to(cam.yaw, cam.pitch, "Step View");
+                self.camera_transition =
+                    Some(crate::viewcube::CameraTransition::to_camera(&self.camera, &cam));
+                self.active_view_label = "Step View".to_owned();
             }
         }
     }
@@ -186,6 +186,13 @@ impl AnvilApp {
             }
         }
 
+        self.render_options.show_payloads = steps.iter().take(step_idx + 1).any(|s| {
+            s.parts.iter().chain(s.part_motion.keys()).any(|name| {
+                self.assembly
+                    .part_by_name(name)
+                    .is_some_and(|p| p.is_payload)
+            })
+        });
         self.render_options.part_opacity_overrides = Some(opacities);
         self.render_options.pose_overrides = Some(poses);
 

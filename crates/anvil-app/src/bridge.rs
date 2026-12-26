@@ -3,8 +3,8 @@
 use crate::http::{HttpServer, Limits, Request, Response};
 use anvil_core::ipc::BridgeStateSnapshot;
 use anvil_core::{
-    Annotation, Assembly, BridgeCommand, BridgeResponse, ParamOverrides, SimResult, StressAnalysis,
-    design_fingerprint, script_fingerprint,
+    Annotation, Assembly, BridgeCommand, BridgeResponse, LoadCase, ParamOverrides, SimResult,
+    StressAnalysis, design_fingerprint, script_fingerprint,
 };
 use anyhow::{Result, anyhow};
 use eframe::egui;
@@ -19,6 +19,7 @@ const UPDATE_ATTEMPTS: usize = 3;
 #[derive(Debug, Clone)]
 pub struct AgentStressEntry {
     pub label: String,
+    pub load: LoadCase,
     pub analysis: StressAnalysis,
     pub ghost_parts: Vec<String>,
     pub hide_parts: Vec<String>,
@@ -33,6 +34,8 @@ pub struct BridgeSharedState {
     pub sim_result: Option<SimResult>,
     /// Curated stress analyses pushed by MCP agents for the current design.
     pub stress_results: Vec<AgentStressEntry>,
+    /// Label of the most recently pushed/updated agent stress entry.
+    pub latest_stress_label: Option<String>,
     /// Incremented whenever script, params, or assembly change.
     pub assembly_rev: u64,
     /// Incremented whenever annotations change.
@@ -56,6 +59,7 @@ impl BridgeSharedState {
             annotations: Vec::new(),
             sim_result: None,
             stress_results: Vec::new(),
+            latest_stress_label: None,
             assembly_rev: 0,
             annotations_rev: 0,
             sim_rev: 0,
@@ -91,6 +95,7 @@ impl BridgeSharedState {
     }
 
     pub fn push_stress_result(&mut self, entry: AgentStressEntry) {
+        let label = entry.label.clone();
         if let Some(existing) = self
             .stress_results
             .iter_mut()
@@ -100,12 +105,14 @@ impl BridgeSharedState {
         } else {
             self.stress_results.push(entry);
         }
+        self.latest_stress_label = Some(label);
         self.stress_rev = self.stress_rev.wrapping_add(1);
     }
 
     pub fn clear_stress_results(&mut self) {
-        if !self.stress_results.is_empty() {
+        if !self.stress_results.is_empty() || self.latest_stress_label.is_some() {
             self.stress_results.clear();
+            self.latest_stress_label = None;
             self.stress_rev = self.stress_rev.wrapping_add(1);
         }
     }
@@ -270,14 +277,14 @@ pub fn handle_command(
         } => set_sim_result(shared, result, expected_design_hash.as_deref()),
         BridgeCommand::SetStressResult {
             label,
-            analysis,
+            load,
             ghost_parts,
             hide_parts,
             expected_design_hash,
         } => set_stress_result(
             shared,
             label,
-            analysis,
+            load,
             ghost_parts,
             hide_parts,
             expected_design_hash.as_deref(),
@@ -391,28 +398,59 @@ fn set_sim_result(
 fn set_stress_result(
     shared: &Mutex<BridgeSharedState>,
     label: Option<String>,
-    analysis: StressAnalysis,
+    load: LoadCase,
     ghost_parts: Vec<String>,
     hide_parts: Vec<String>,
     expected_design_hash: Option<&str>,
 ) -> Result<&'static str> {
-    let mut state = lock_state(shared);
-    if expected_design_hash
-        .is_some_and(|hash| hash != design_fingerprint(&state.script, &state.params))
-    {
-        return Err(anyhow!(
-            "the GUI shows another design than the one that was stress-analyzed"
-        ));
+    if !load.force_n.iter().all(|v| v.is_finite()) {
+        return Err(anyhow!("stress force vector must be finite"));
     }
-    if state.assembly.part_by_name(&analysis.report.part).is_none() {
+    if let Some(pt) = load.point_mm
+        && !pt.iter().all(|v| v.is_finite())
+    {
+        return Err(anyhow!("stress load point must be finite"));
+    }
+
+    let (assembly, snapshot_rev) = {
+        let state = lock_state(shared);
+        if expected_design_hash
+            .is_some_and(|hash| hash != design_fingerprint(&state.script, &state.params))
+        {
+            return Err(anyhow!(
+                "the GUI shows another design than the one that was stress-analyzed"
+            ));
+        }
+        if state.assembly.part_by_name(&load.part).is_none() {
+            return Err(anyhow!(
+                "the stress load refers to unknown part '{}'",
+                load.part
+            ));
+        }
+        for name in ghost_parts.iter().chain(&hide_parts) {
+            if state.assembly.part_by_name(name).is_none() {
+                return Err(anyhow!(
+                    "stress visibility override refers to unknown part '{name}'"
+                ));
+            }
+        }
+        (Arc::clone(&state.assembly), state.assembly_rev)
+    };
+
+    // Compute the full subdivided FEA field locally on the bridge worker thread so HTTP payloads
+    // stay tiny (< 1 KB) and never exceed the bridge body cap.
+    let analysis = anvil_sim::analyze_stress(&assembly, &load)?;
+
+    let mut state = lock_state(shared);
+    if state.assembly_rev != snapshot_rev {
         return Err(anyhow!(
-            "the stress result refers to unknown part '{}'",
-            analysis.report.part
+            "the design changed in the GUI while the stress case was being analyzed"
         ));
     }
     let name = label.unwrap_or_else(|| format!("{} stress", analysis.report.part));
     state.push_stress_result(AgentStressEntry {
         label: name,
+        load,
         analysis,
         ghost_parts,
         hide_parts,
@@ -975,5 +1013,70 @@ mod tests {
         let rev = lock_state(&shared).annotations_rev;
         assert_eq!(set_script(POST_JS.into()), 0);
         assert_ne!(lock_state(&shared).annotations_rev, rev);
+    }
+
+    #[test]
+    fn stress_result_round_trips_over_real_http_under_body_limit() {
+        let initial_asm =
+            Arc::new(anvil_cad::evaluate_script(PHONE_STAND_JS, &ParamOverrides::new()).unwrap());
+        let shared = Arc::new(Mutex::new(BridgeSharedState::new(
+            PHONE_STAND_JS.to_owned(),
+            ParamOverrides::new(),
+            initial_asm,
+        )));
+        let server = BridgeServer::start(0, Arc::clone(&shared)).expect("start bridge");
+        let port = server.port();
+
+        let cmd = BridgeCommand::SetStressResult {
+            label: Some("Stand Backrest (10 N)".into()),
+            load: LoadCase {
+                part: "stand".into(),
+                force_n: [0.0, 10.0, 0.0],
+                point_mm: None,
+                support: anvil_core::SupportMode::BedContact,
+            },
+            ghost_parts: vec!["phone".into()],
+            hide_parts: vec![],
+            expected_design_hash: Some(design_fingerprint(PHONE_STAND_JS, &ParamOverrides::new())),
+        };
+        let serialized = serde_json::to_string(&cmd).unwrap();
+        assert!(
+            serialized.len() < 4096,
+            "SetStressResult payload must stay tiny (<4 KB), got {} bytes",
+            serialized.len()
+        );
+        let (status, resp) = post_command(port, &cmd);
+        assert_eq!(status, 200);
+        assert!(is_ok(&resp), "expected Ok over HTTP, got {resp:?}");
+        {
+            let st = lock_state(&shared);
+            assert_eq!(st.stress_results.len(), 1);
+            assert_eq!(
+                st.latest_stress_label.as_deref(),
+                Some("Stand Backrest (10 N)")
+            );
+            assert!(st.stress_results[0].analysis.stress_field.is_some());
+            assert_eq!(
+                st.stress_results[0].load.support,
+                anvil_core::SupportMode::BedContact
+            );
+        }
+
+        // Unknown ghost_parts / hide_parts are rejected cleanly.
+        let bad = BridgeCommand::SetStressResult {
+            label: Some("Bad".into()),
+            load: LoadCase {
+                part: "stand".into(),
+                force_n: [0.0, 10.0, 0.0],
+                point_mm: None,
+                support: anvil_core::SupportMode::Auto,
+            },
+            ghost_parts: vec!["nonexistent".into()],
+            hide_parts: vec![],
+            expected_design_hash: None,
+        };
+        let (status, resp) = post_command(port, &bad);
+        assert_eq!(status, 200);
+        assert!(!is_ok(&resp));
     }
 }

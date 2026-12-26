@@ -151,7 +151,9 @@ pub fn run_live_stepper_with_motors(
     }
     let mut freehand = assembly.clone();
     for joint in &mut freehand.joints {
-        joint.motor_velocity = None;
+        if joint.motor_velocity.is_some_and(|v| v != 0.0) {
+            joint.motor_velocity = None;
+        }
     }
     LiveSim::new(&freehand, test)
 }

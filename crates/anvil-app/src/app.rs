@@ -230,6 +230,7 @@ pub struct AnvilApp {
     pub(crate) selected_stress_idx: usize,
     pub(crate) stress_part_choice: Option<String>,
     pub(crate) stress_force_n: [f32; 3],
+    pub(crate) stress_point_mm: Option<[f32; 3]>,
     pub(crate) stress_support: SupportMode,
     pub(crate) show_stress_heatmap: bool,
     pub(crate) stress_context_style: StressContextStyle,
@@ -443,6 +444,7 @@ impl AnvilApp {
             selected_stress_idx: 0,
             stress_part_choice: None,
             stress_force_n: [0.0, -10.0, 0.0],
+            stress_point_mm: None,
             stress_support: SupportMode::Auto,
             show_stress_heatmap: true,
             stress_context_style: StressContextStyle::Ghost,
@@ -505,11 +507,11 @@ impl AnvilApp {
         }
 
         self.mode = next_mode;
-        self.apply_mode_stage(true);
+        self.apply_mode_stage(true, true);
     }
 
     /// Applies the visual stage, poses, overlays, and tools for the current [`WorkspaceMode`].
-    pub(crate) fn apply_mode_stage(&mut self, refit_camera: bool) {
+    pub(crate) fn apply_mode_stage(&mut self, refit_camera: bool, entering_mode: bool) {
         // Reset mode-exclusive overrides cleanly.
         self.render_options.show_gizmo = false;
         self.render_options.stress_heatmap = None;
@@ -517,21 +519,26 @@ impl AnvilApp {
         self.render_options.part_opacity_overrides = None;
         self.assembly_guides.clear();
 
+        let mut preserve_step_camera = false;
         match self.mode {
             WorkspaceMode::Cad => {
                 self.render_options.stage = SceneStage::StudioGrid;
-                self.render_options.show_grid = self.cad_show_grid;
-                self.render_options.show_payloads = self.cad_show_payloads;
-                self.render_options.explode_factor = self.cad_explode_factor;
+                if entering_mode {
+                    self.render_options.show_grid = self.cad_show_grid;
+                    self.render_options.show_payloads = self.cad_show_payloads;
+                    self.render_options.explode_factor = self.cad_explode_factor;
+                    self.active_tool = self.cad_tool;
+                }
                 self.render_options.overhang_heatmap = false;
                 self.render_options.pose_overrides = None;
                 self.pose_source = PoseSource::Design;
                 self.sync_section_plane();
-                self.active_tool = self.cad_tool;
                 self.sync_build_preview();
             }
             WorkspaceMode::Print => {
-                self.drawer_open = false;
+                if entering_mode {
+                    self.drawer_open = false;
+                }
                 self.render_options.stage = SceneStage::PrintBed {
                     size_mm: [self.print_bed_mm[0], self.print_bed_mm[1]],
                 };
@@ -549,9 +556,10 @@ impl AnvilApp {
                 return;
             }
             WorkspaceMode::Physics => {
-                self.drawer_open = false;
-                let table_z = self.physics_table_z();
-                self.render_options.stage = SceneStage::Tabletop { z_mm: table_z };
+                if entering_mode {
+                    self.drawer_open = false;
+                }
+                self.sync_physics_stage();
                 self.render_options.show_grid = true;
                 self.render_options.show_payloads = true;
                 self.render_options.explode_factor = 0.0;
@@ -571,7 +579,9 @@ impl AnvilApp {
                 }
             }
             WorkspaceMode::Stress => {
-                self.drawer_open = false;
+                if entering_mode {
+                    self.drawer_open = false;
+                }
                 self.render_options.stage = SceneStage::StudioGrid;
                 self.render_options.show_grid = true;
                 self.render_options.show_payloads = false;
@@ -584,7 +594,9 @@ impl AnvilApp {
                 self.ensure_curated_stress_ready();
             }
             WorkspaceMode::Assembly => {
-                self.drawer_open = false;
+                if entering_mode {
+                    self.drawer_open = false;
+                }
                 self.render_options.stage = SceneStage::StudioGrid;
                 self.render_options.show_grid = true;
                 self.render_options.show_payloads = false;
@@ -594,12 +606,30 @@ impl AnvilApp {
                 self.pose_source = PoseSource::AssemblyAnim;
                 self.active_tool = ViewportTool::Inspect;
                 self.select_build_step(self.build_step);
+                let steps = self.assembly.effective_build_steps();
+                preserve_step_camera = steps
+                    .get(self.build_step)
+                    .is_some_and(|s| matches!(s.view, Some(anvil_core::StepCameraView::LookAt { .. })));
             }
         }
 
-        if refit_camera {
+        if refit_camera && !preserve_step_camera {
             self.fit_camera();
         }
+    }
+
+    fn sync_physics_stage(&mut self) {
+        if self.mode != WorkspaceMode::Physics {
+            return;
+        }
+        let test = self.current_sim_test();
+        self.render_options.stage = if test.ground_plane {
+            SceneStage::Tabletop {
+                z_mm: self.physics_table_z(),
+            }
+        } else {
+            SceneStage::StudioGrid
+        };
     }
 
     fn physics_table_z(&self) -> f32 {
@@ -620,7 +650,7 @@ impl AnvilApp {
         self.assembly
             .joints
             .iter()
-            .any(|j| j.motor_velocity.is_some())
+            .any(|j| j.motor_velocity.is_some_and(|v| v != 0.0))
     }
 
     pub(crate) fn set_live_motors_enabled(&mut self, enabled: bool) {
@@ -644,10 +674,11 @@ impl AnvilApp {
     /// Computes optimal (or as-designed) print-bed poses and refreshes the printability report.
     pub(crate) fn refresh_print_plate(&mut self) {
         let poses = if self.print_auto_orient {
-            anvil_sim::compute_optimal_print_layout(
+            anvil_sim::compute_optimal_print_layout_for_bed(
                 &self.assembly,
                 self.print_overhang_deg,
                 DEFAULT_PRINT_SPACING_MM,
+                Some([self.print_bed_mm[0], self.print_bed_mm[1]]),
             )
         } else {
             anvil_core::compute_print_layout_poses(&self.assembly, false, DEFAULT_PRINT_SPACING_MM)
@@ -790,30 +821,40 @@ impl AnvilApp {
     ) -> Result<String, String> {
         // When exporting Print layout with Auto-Orient active, export the exact optimal print-bed
         // orientations shown in Print mode.
-        let oriented: Option<Assembly> = if layout == ExportLayout::Print && self.print_auto_orient
-        {
-            let poses = self.print_layout_poses.clone().unwrap_or_else(|| {
-                anvil_sim::compute_optimal_print_layout(
-                    &self.assembly,
-                    self.print_overhang_deg,
-                    DEFAULT_PRINT_SPACING_MM,
-                )
-            });
-            let mut copy = (*self.assembly).clone();
-            for part in &mut copy.parts {
-                if let Some(&pose) = poses.get(&part.name) {
-                    part.initial_pose = pose;
+        let oriented: Option<(Assembly, ExportLayout)> =
+            if layout == ExportLayout::Print && self.print_auto_orient {
+                let poses = self.print_layout_poses.clone().unwrap_or_else(|| {
+                    anvil_sim::compute_optimal_print_layout_for_bed(
+                        &self.assembly,
+                        self.print_overhang_deg,
+                        DEFAULT_PRINT_SPACING_MM,
+                        Some([self.print_bed_mm[0], self.print_bed_mm[1]]),
+                    )
+                });
+                let mut copy = (*self.assembly).clone();
+                if include_payloads {
+                    // Apply optimal rotations to printable parts and let the print packer arrange
+                    // all exported parts (including payloads) without overlap.
+                    for part in &mut copy.parts {
+                        if let Some(&pose) = poses.get(&part.name) {
+                            part.initial_pose.rotation = pose.rotation;
+                        }
+                    }
+                    Some((copy, ExportLayout::Print))
+                } else {
+                    for part in &mut copy.parts {
+                        if let Some(&pose) = poses.get(&part.name) {
+                            part.initial_pose = pose;
+                        }
+                    }
+                    Some((copy, ExportLayout::Assembled))
                 }
-            }
-            Some(copy)
-        } else {
-            None
-        };
-        let target_asm = oriented.as_ref().unwrap_or(&self.assembly);
-        let export_layout = if oriented.is_some() {
-            ExportLayout::Assembled
-        } else {
-            layout
+            } else {
+                None
+            };
+        let (target_asm, export_layout) = match &oriented {
+            Some((copy, layout)) => (copy, *layout),
+            None => (&*self.assembly, layout),
         };
         let bytes = anvil_core::export_assembly_with_layout(
             target_asm,
@@ -1012,14 +1053,14 @@ impl AnvilApp {
         self.last_hover_pos = None;
 
         self.section_offset = Self::default_section_offset(&self.assembly, self.section_axis);
-        self.apply_mode_stage(refit_camera || switched);
+        self.apply_mode_stage(refit_camera || switched, false);
     }
 
     fn poll_bridge_updates(&mut self) {
         let mut new_design: Option<(String, ParamOverrides, Arc<Assembly>)> = None;
         let mut new_annotations: Option<Vec<Annotation>> = None;
         let mut new_sim: Option<Option<SimResult>> = None;
-        let mut new_stress: Option<Vec<AgentStressEntry>> = None;
+        let mut new_stress: Option<(Vec<AgentStressEntry>, Option<String>)> = None;
 
         {
             let st = lock_state(&self.shared);
@@ -1044,7 +1085,7 @@ impl AnvilApp {
             }
             if st.stress_rev != self.seen_stress_rev {
                 self.seen_stress_rev = st.stress_rev;
-                new_stress = Some(st.stress_results.clone());
+                new_stress = Some((st.stress_results.clone(), st.latest_stress_label.clone()));
             }
         }
 
@@ -1073,13 +1114,16 @@ impl AnvilApp {
             }
             self.load_sim_result(sim_result);
         }
-        if let Some(stress_results) = new_stress {
+        if let Some((stress_results, latest_label)) = new_stress {
             let had_new = !stress_results.is_empty();
             self.agent_stress_results = stress_results;
             if had_new {
-                let latest = self.agent_stress_results.len() - 1;
+                let target_idx = latest_label
+                    .as_deref()
+                    .and_then(|lbl| self.agent_stress_results.iter().position(|e| e.label == lbl))
+                    .unwrap_or(self.agent_stress_results.len() - 1);
                 self.set_mode(WorkspaceMode::Stress);
-                self.select_curated_stress(latest);
+                self.select_curated_stress(target_idx);
             }
         }
     }
@@ -1257,6 +1301,7 @@ impl AnvilApp {
         self.live_playing = false;
         self.live_error = None;
         self.release_parts();
+        self.sync_physics_stage();
         if self.mode == WorkspaceMode::Physics {
             if self.start_live_sim(if self.live_motors_enabled {
                 LiveSession::Test
@@ -1341,6 +1386,9 @@ impl AnvilApp {
         self.keyframe_idx = 0;
         self.playback_playing = false;
         self.playback_time_s = 0.0;
+        if self.mode != WorkspaceMode::Physics {
+            return;
+        }
         if let Some(res) = &self.sim_result
             && let Some(first) = res.keyframes.first()
         {
@@ -1638,6 +1686,7 @@ impl AnvilApp {
                 let gizmo = draw_section_gizmo(
                     ui,
                     viewport_rect,
+                    view.response.hovered(),
                     &prev_camera,
                     &self.assembly.bounds(),
                     self.section_axis,

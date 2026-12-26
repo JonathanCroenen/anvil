@@ -80,7 +80,7 @@ impl AnvilApp {
         Some(StressInputs {
             part: self.stress_part()?.to_owned(),
             force_n: self.stress_force_n,
-            point_mm: None,
+            point_mm: self.stress_point_mm,
             support: self.stress_support,
             design_gen: self.design_gen,
         })
@@ -96,12 +96,7 @@ impl AnvilApp {
                 from_agent: true,
                 ghost_parts: entry.ghost_parts.clone(),
                 hide_parts: entry.hide_parts.clone(),
-                load: LoadCase {
-                    part: entry.analysis.report.part.clone(),
-                    force_n: entry.analysis.report.force_n,
-                    point_mm: Some(entry.analysis.report.load_point_mm),
-                    support: SupportMode::Auto,
-                },
+                load: entry.load.clone(),
                 precomputed: Some(entry.analysis.clone()),
             });
         }
@@ -168,6 +163,7 @@ impl AnvilApp {
         self.selected_stress_idx = idx;
         self.stress_part_choice = Some(item.load.part.clone());
         self.stress_force_n = item.load.force_n;
+        self.stress_point_mm = item.load.point_mm;
         self.stress_support = item.load.support;
         self.show_stress_heatmap = true;
         self.stress_part_opacity.clear();
@@ -281,6 +277,16 @@ impl AnvilApp {
             .as_ref()
             .filter(|r| r.inputs.design_gen == self.design_gen)
         {
+            let needs_payloads = self
+                .assembly
+                .part_by_name(&run.inputs.part)
+                .is_some_and(|p| p.is_payload)
+                || run.ghost_parts.iter().any(|name| {
+                    self.assembly
+                        .part_by_name(name)
+                        .is_some_and(|p| p.is_payload)
+                });
+            self.render_options.show_payloads = needs_payloads;
             let mut opacities = BTreeMap::new();
             let mut any_non_default = false;
             for part in &self.assembly.parts {
@@ -332,11 +338,14 @@ impl AnvilApp {
 
     pub(super) fn reset_stress(&mut self, switched: bool) {
         self.stress_error = None;
-        if switched {
+        self.agent_stress_results.clear();
+        if switched || self.stress_run.as_ref().is_some_and(|r| r.from_agent) {
             self.stress_run = None;
+        }
+        if switched {
             self.stress_part_choice = None;
+            self.stress_point_mm = None;
             self.selected_stress_idx = 0;
-            self.agent_stress_results.clear();
             self.stress_part_opacity.clear();
         }
         if self.mode == WorkspaceMode::Stress {

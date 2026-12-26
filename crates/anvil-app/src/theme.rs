@@ -14,13 +14,13 @@ pub const BG_PILL_HOVER: Color32 = Color32::from_rgb(42, 54, 74);
 pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(38, 48, 66);
 pub const BORDER_STRONG: Color32 = Color32::from_rgb(56, 70, 96);
 
-pub const ACCENT: Color32 = Color32::from_rgb(59, 130, 246);
+pub const ACCENT: Color32 = Color32::from_rgb(37, 99, 235);
 pub const ACCENT_HOVER: Color32 = Color32::from_rgb(125, 182, 255);
 pub const ACCENT_SURFACE: Color32 = Color32::from_rgb(22, 41, 70);
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 241, 248);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(168, 180, 198);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(120, 134, 156);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(142, 156, 178);
 
 pub const GREEN: Color32 = Color32::from_rgb(74, 222, 128);
 pub const GREEN_SURFACE: Color32 = Color32::from_rgb(17, 46, 36);

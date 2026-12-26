@@ -62,9 +62,10 @@ struct Surface {
 struct SolidIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) overhang_deg: f32,
+    @location(2) face_normal: vec3<f32>,
+    @location(3) overhang_deg: f32,
     // Severity from 0 to 1, or negative without a stress heatmap.
-    @location(3) stress: f32,
+    @location(4) stress: f32,
 };
 
 struct SolidVarying {
@@ -73,6 +74,7 @@ struct SolidVarying {
     @location(1) @interpolate(perspective, centroid) normal: vec3<f32>,
     @location(2) @interpolate(flat) overhang_deg: f32,
     @location(3) @interpolate(perspective, centroid) stress: f32,
+    @location(4) @interpolate(flat) face_normal: vec3<f32>,
 };
 
 @vertex
@@ -82,6 +84,7 @@ fn vs_solid(in: SolidIn) -> SolidVarying {
     out.clip = frame.view_proj * world;
     out.world = world.xyz;
     out.normal = (object.model * vec4<f32>(in.normal, 0.0)).xyz;
+    out.face_normal = (object.model * vec4<f32>(in.face_normal, 0.0)).xyz;
     out.overhang_deg = in.overhang_deg;
     out.stress = in.stress;
     return out;
@@ -117,6 +120,10 @@ fn surface(overhang_deg: f32, stress: f32) -> Surface {
             albedo = mix(mix(yellow, orange, min(t * 2.0, 1.0)), red, max(t * 2.0 - 1.0, 0.0));
             // These faces point down, where little light reaches.
             glow = 0.65;
+        } else if (overhang_deg > threshold - 5.0) {
+            // Subtle warm-sand tint within 5° below the threshold so near-limit slopes are readable.
+            let near = clamp((overhang_deg - (threshold - 5.0)) / 5.0, 0.0, 1.0);
+            albedo = mix(albedo, vec3<f32>(0.54, 0.49, 0.36), near * 0.42);
         }
     }
     return Surface(albedo, glow);
@@ -180,7 +187,8 @@ fn effective_overhang(baked_deg: f32, n: vec3<f32>, world: vec3<f32>) -> f32 {
 @fragment
 fn fs_solid(in: SolidVarying, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let n = normalize(select(-in.normal, in.normal, front));
-    let oh = effective_overhang(in.overhang_deg, n, in.world);
+    let flat_n = normalize(select(-in.face_normal, in.face_normal, front));
+    let oh = effective_overhang(in.overhang_deg, flat_n, in.world);
     return vec4<f32>(shade(surface(oh, in.stress), n, in.world), object.color.a);
 }
 
@@ -197,7 +205,8 @@ fn fs_solid_section(in: SolidVarying, @builtin(front_facing) front: bool) -> @lo
         discard;
     }
     let n = normalize(select(-in.normal, in.normal, front));
-    let oh = effective_overhang(in.overhang_deg, n, in.world);
+    let flat_n = normalize(select(-in.face_normal, in.face_normal, front));
+    let oh = effective_overhang(in.overhang_deg, flat_n, in.world);
     return vec4<f32>(shade(surface(oh, in.stress), n, in.world), object.color.a);
 }
 
@@ -443,14 +452,39 @@ fn fs_grid(in: GridVarying) -> @location(0) vec4<f32> {
         let rel = in.plate - frame.grid.zw;
         let sdf = rounded_box_sdf(rel, half_bed, 4.0);
         let px = max(length(footprint), 1e-4);
+        let minor = grid_line(rel, footprint, 10.0, 1.0 * scale) * 0.22;
+        let major = grid_line(rel, footprint, 50.0, 1.45 * scale) * 0.50;
+        let axis_x = 1.0 - smoothstep(0.5 * px, 1.8 * px, abs(rel.y));
+        let axis_y = 1.0 - smoothstep(0.5 * px, 1.8 * px, abs(rel.x));
+        let front_strip = (1.0 - smoothstep(2.0, 3.6, rel.y + half_bed.y))
+            * (1.0 - smoothstep(half_bed.x * 0.28, half_bed.x * 0.32, abs(rel.x)));
+        let border = 1.0 - smoothstep(0.6 * px, 2.2 * px, abs(sdf));
+
         if (!from_above) {
-            // One-sided floor: transparent from below except a faint bed perimeter outline
-            // so underside overhang heatmaps remain completely unobstructed.
-            let outline = 1.0 - smoothstep(0.6 * px, 2.2 * px, abs(sdf));
-            if (outline < 0.02) {
+            // Solid floor turns transparent from below while etched grid lines, origin axes,
+            // and the bed perimeter remain visible for spatial reference.
+            if (sdf > px * 2.5) {
                 discard;
             }
-            return vec4<f32>(srgb(vec3<f32>(0.42, 0.52, 0.68)), outline * 0.28);
+            let inside = 1.0 - smoothstep(-0.5 * px, 0.8 * px, sdf);
+            let grid_a = max(minor * 0.85, major * 0.90) * inside;
+            let ax_a = axis_x * 0.42 * inside;
+            let ay_a = axis_y * 0.42 * inside;
+            let strip_a = front_strip * 0.55 * inside;
+            let rim_a = border * 0.65;
+            let alpha = max(max(grid_a, rim_a), max(max(ax_a, ay_a), strip_a));
+            if (alpha < 0.01) {
+                discard;
+            }
+            var col = vec3<f32>(0.52, 0.60, 0.74);
+            if (ax_a >= grid_a && ax_a >= ay_a && ax_a >= rim_a && ax_a >= strip_a) {
+                col = vec3<f32>(0.80, 0.34, 0.34);
+            } else if (ay_a >= grid_a && ay_a >= rim_a && ay_a >= strip_a) {
+                col = vec3<f32>(0.28, 0.72, 0.44);
+            } else if (strip_a >= grid_a && strip_a >= rim_a) {
+                col = vec3<f32>(0.30, 0.58, 0.98);
+            }
+            return vec4<f32>(srgb(col), alpha);
         }
         if (sdf > px * 10.0) {
             discard;
@@ -462,36 +496,36 @@ fn fs_grid(in: GridVarying) -> @location(0) vec4<f32> {
         }
         let radial = length(rel / max(half_bed, vec2<f32>(1.0)));
         var col = mix(vec3<f32>(0.155, 0.185, 0.235), vec3<f32>(0.105, 0.128, 0.168), clamp(radial * 0.72, 0.0, 1.0));
-        let minor = grid_line(rel, footprint, 10.0, 1.0 * scale) * 0.22;
-        let major = grid_line(rel, footprint, 50.0, 1.45 * scale) * 0.50;
         col = mix(col, vec3<f32>(0.50, 0.58, 0.70), max(minor, major));
-
-        // Center origin crosshairs
-        let axis_x = 1.0 - smoothstep(0.5 * px, 1.8 * px, abs(rel.y));
-        let axis_y = 1.0 - smoothstep(0.5 * px, 1.8 * px, abs(rel.x));
         col = mix(col, vec3<f32>(0.78, 0.30, 0.30), axis_x * 0.38);
         col = mix(col, vec3<f32>(0.24, 0.68, 0.40), axis_y * 0.38);
-
-        // Front-of-bed accent strip along -Y edge
-        let front_strip = (1.0 - smoothstep(2.0, 3.6, rel.y + half_bed.y))
-            * (1.0 - smoothstep(half_bed.x * 0.28, half_bed.x * 0.32, abs(rel.x)));
         col = mix(col, vec3<f32>(0.23, 0.51, 0.96), front_strip * 0.85);
-
-        // Crisp plate perimeter border
-        let border = 1.0 - smoothstep(0.6 * px, 2.2 * px, abs(sdf));
         col = mix(col, vec3<f32>(0.42, 0.52, 0.68), border * 0.90);
         return vec4<f32>(srgb(col), 0.98);
     }
 
-    // 2. Grounded matte studio workbench tabletop for live physics (one-sided: transparent from below)
+    // 2. Grounded matte studio workbench tabletop for live physics
     if (frame.stage.x >= 1.5) {
-        if (!from_above) {
-            discard;
-        }
         let half_table = frame.stage.yz;
         let rel = in.plate - frame.grid.zw;
         let sdf = rounded_box_sdf(rel, half_table, 12.0);
         let px = max(length(footprint), 1e-4);
+        let subtle_grid = grid_line(rel, footprint, 50.0, 1.15 * scale);
+        let rim = 1.0 - smoothstep(0.8 * px, 2.6 * px, abs(sdf));
+
+        if (!from_above) {
+            // Solid tabletop becomes see-through from underneath while keeping the 50 mm grid
+            // lines and rounded table perimeter visible.
+            if (sdf > px * 2.6) {
+                discard;
+            }
+            let inside = 1.0 - smoothstep(-0.5 * px, 0.8 * px, sdf);
+            let alpha = max(subtle_grid * 0.32 * inside, rim * 0.52);
+            if (alpha < 0.01) {
+                discard;
+            }
+            return vec4<f32>(srgb(vec3<f32>(0.50, 0.55, 0.64)), alpha);
+        }
         if (sdf > px * 12.0) {
             discard;
         }
@@ -501,19 +535,17 @@ fn fs_grid(in: GridVarying) -> @location(0) vec4<f32> {
         }
         let radial = length(rel / max(half_table, vec2<f32>(1.0)));
         var col = mix(vec3<f32>(0.245, 0.258, 0.282), vec3<f32>(0.165, 0.178, 0.200), clamp(radial * 0.85, 0.0, 1.0));
-        let subtle_grid = grid_line(rel, footprint, 50.0, 1.0 * scale) * 0.12;
-        col = mix(col, vec3<f32>(0.48, 0.52, 0.60), subtle_grid);
-        let rim = 1.0 - smoothstep(0.8 * px, 2.6 * px, abs(sdf));
+        col = mix(col, vec3<f32>(0.48, 0.52, 0.60), subtle_grid * 0.14);
         col = mix(col, vec3<f32>(0.38, 0.42, 0.49), rim * 0.75);
         return vec4<f32>(srgb(col), 0.96);
     }
 
-    // 3. Default infinite StudioGrid CAD plane (subtle faint lines from below so undersides stay clear)
+    // 3. Default infinite StudioGrid CAD plane (subtle lines from below so undersides stay clear)
     let minor = grid_line(in.plate, footprint, 10.0, 1.0 * scale) * 0.30;
     let major = grid_line(in.plate, footprint, 50.0, 1.5 * scale) * 0.62;
     let radius = length(in.plate - frame.grid.zw) / frame.grid.y;
     let fade = 1.0 - smoothstep(0.45, 1.0, radius);
-    let side_scale = select(0.22, 1.0, from_above);
+    let side_scale = select(0.30, 1.0, from_above);
     return vec4<f32>(srgb(vec3<f32>(0.40, 0.46, 0.54)), max(minor, major) * fade * side_scale);
 }
 

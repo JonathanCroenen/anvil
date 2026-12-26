@@ -233,6 +233,7 @@ fn a_grab_ends_with_its_simulation() {
         |gui| gui.app.reset_live_sim(),
         |gui| gui.app.set_contact_mode(ContactMode::FullContact),
         |gui| {
+            gui.app.mode = WorkspaceMode::Physics;
             let result = sim_result("block", &[Pose::default()]);
             gui.app.load_sim_result(Some(result));
         },

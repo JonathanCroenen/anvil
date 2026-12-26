@@ -682,15 +682,21 @@ impl AnvilApp {
                                 .changed();
                             ui.end_row();
 
-                            ui.label(RichText::new("Overhang").color(TEXT_SECONDARY));
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut self.print_overhang_deg)
-                                        .range(15.0..=85.0)
-                                        .speed(1.0)
-                                        .suffix("°"),
-                                )
-                                .changed();
+                            ui.label(RichText::new("Max overhang").color(TEXT_SECONDARY))
+                                .on_hover_text(
+                                    "Steepest unsupported angle measured from vertical (0° = vertical wall, 90° = horizontal ceiling)",
+                                );
+                            ui.horizontal(|ui| {
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.print_overhang_deg)
+                                            .range(15.0..=85.0)
+                                            .speed(1.0)
+                                            .suffix("°"),
+                                    )
+                                    .changed();
+                                ui.label(RichText::new("from vertical").small().color(TEXT_MUTED));
+                            });
                             ui.end_row();
 
                             ui.label(RichText::new("Bed (mm)").color(TEXT_SECONDARY));
