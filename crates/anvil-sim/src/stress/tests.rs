@@ -621,3 +621,27 @@ fn unusable_loads_are_errors() {
         load("post", [1.0e-30, 0.0, 0.0], auto),
     );
 }
+
+#[test]
+fn tilted_bar_standing_on_an_edge_does_not_spike_at_the_corner() {
+    // 20 x 10 x 60 mm bar under 1 N lateral load: analytical root stress is 6 * 1 * 60 / (20 * 100)
+    // = 0.18 MPa. Tilting the bar so it stands on its bottom edge must not produce a knife-edge
+    // cross-section singularity at min Z.
+    for tilt_deg in [0.0_f32, 5.0, 20.0, 45.0, 60.0] {
+        let mut bar = part("bar", box_mesh([-10.0, -5.0, 0.0], [10.0, 5.0, 60.0]));
+        bar.initial_pose = Pose::from_pos_euler_deg([0.0; 3], [tilt_deg, 0.0, 0.0]);
+        bar.recompute_stats();
+        let analysis = analyze(bar, load("bar", [0.0, 1.0, 0.0], SupportMode::BedContact));
+        let stress = analysis.report.max_stress_mpa;
+        assert!(
+            stress < 1.0 && stress > 0.05,
+            "tilt {tilt_deg}° gave unexpected stress {stress} MPa: {:?}",
+            analysis.report
+        );
+        assert!(
+            analysis.report.safety_factor > 10.0,
+            "tilt {tilt_deg}° should not fail under 1 N: {:?}",
+            analysis.report
+        );
+    }
+}

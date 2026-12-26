@@ -988,3 +988,135 @@ assembly("gap_boundary")
         .unwrap();
     assert_eq!(ab["status"], "ok", "{ab}");
 }
+
+#[tokio::test]
+async fn analyze_stress_returns_report_and_heatmap_png() {
+    let server = loaded(PHONE_STAND).await;
+    let saved = output_path("stress_stand.png");
+    let (report, images) = unpack(
+        server
+            .analyze_stress(Parameters(AnalyzeStressRequest {
+                part: "stand".into(),
+                force_n: [0.0, 10.0, 0.0],
+                width: Some(640),
+                height: Some(320),
+                save_to_path: Some(saved.to_string_lossy().into_owned()),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(report["part"], "stand");
+    assert!(report["max_stress_mpa"].as_f64().unwrap() > 0.1, "{report}");
+    assert!(report["safety_factor"].as_f64().unwrap() > 1.0, "{report}");
+    assert!(
+        report["layer_safety_factor"].as_f64().unwrap() > 0.5,
+        "{report}"
+    );
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].size, [640, 320]);
+    assert!(saved.is_file());
+
+    // Error cases: unknown part and zero force.
+    let err = error(
+        server
+            .analyze_stress(Parameters(AnalyzeStressRequest {
+                part: "missing".into(),
+                force_n: [1.0, 0.0, 0.0],
+                render_heatmap: Some(false),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert!(err.contains("missing"), "{err}");
+
+    let err = error(
+        server
+            .analyze_stress(Parameters(AnalyzeStressRequest {
+                part: "stand".into(),
+                force_n: [0.0, 0.0, 0.0],
+                render_heatmap: Some(false),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert!(err.contains("force"), "{err}");
+}
+
+#[tokio::test]
+async fn get_build_guide_handles_auto_and_explicit_bom_steps() {
+    // Auto-generated steps on meshing_gears.js
+    let server = loaded(MESHING_GEARS).await;
+    let md_path = output_path("gears_guide.md");
+    let png_path = output_path("gears_steps.png");
+    let (guide, images) = unpack(
+        server
+            .get_build_guide(Parameters(GetBuildGuideRequest {
+                render_steps: Some(true),
+                width: Some(640),
+                height: Some(480),
+                save_markdown_to: Some(md_path.to_string_lossy().into_owned()),
+                save_image_to: Some(png_path.to_string_lossy().into_owned()),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(guide["printed_parts"].as_array().unwrap().len(), 3);
+    assert_eq!(guide["steps"].as_array().unwrap().len(), 3);
+    assert!(guide["markdown"].as_str().unwrap().contains("base_plate"));
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].size, [640, 480]);
+    assert!(md_path.is_file());
+    assert!(png_path.is_file());
+
+    // Explicit BOM + steps + props
+    let scripted = r#"
+const base = box(60, 40, 6);
+const bearing = props.bearing608().translate(0, 0, 6);
+assembly("spinner")
+  .part("base", base, { fixed: true })
+  .part("bearing_holder", cylinder(13, 8).sub(cylinder(11, 10)).translate(0, 0, 6))
+  .payload("bearing", bearing, { mass_g: 12 })
+  .bom("608ZZ Bearing", 1, { spec: "8x22x7 mm" })
+  .bom("M3x12 SHCS", 2, { spec: "ISO 4762", notes: "mounts base" })
+  .step("Prepare base", { parts: ["base"], instruction: "Place base flat on bench." })
+  .step("Press bearing collar", {
+    parts: ["bearing_holder"],
+    hardware: ["1x 608ZZ Bearing"],
+    instruction: "Press the 608ZZ bearing into the holder and glue onto the base.",
+  });
+"#;
+    let server = loaded(scripted).await;
+    let (guide, images) = unpack(
+        server
+            .get_build_guide(Parameters(GetBuildGuideRequest {
+                render_steps: Some(true),
+                width: Some(640),
+                height: Some(320),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(guide["hardware_bom"].as_array().unwrap().len(), 2);
+    assert_eq!(guide["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(guide["steps"][1]["title"], "Press bearing collar");
+    assert!(
+        guide["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("608ZZ Bearing")
+    );
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].size, [640, 320]);
+
+    // Reject non-.md markdown path.
+    let err = error(
+        server
+            .get_build_guide(Parameters(GetBuildGuideRequest {
+                render_steps: Some(false),
+                save_markdown_to: Some("guide.txt".into()),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert!(err.contains("Markdown"), "{err}");
+}

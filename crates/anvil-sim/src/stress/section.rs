@@ -130,6 +130,7 @@ impl Stress {
 #[derive(Clone, Debug)]
 pub(super) struct Section {
     pub height: f64,
+    pub area: f64,
     /// The shorter side of the rectangle with the same area and stiffness.
     pub thickness: f64,
     centroid: DVec2,
@@ -186,6 +187,7 @@ impl Section {
         ) / determinant;
         let mut section = Self {
             height,
+            area: m.area,
             thickness: (12.0 * weakest / m.area).sqrt(),
             centroid,
             min: DVec2::INFINITY,

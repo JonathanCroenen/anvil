@@ -9,13 +9,19 @@ const MAX_EVENTS: usize = 20;
 
 pub fn assembly(assembly: &Assembly) -> Map<String, Value> {
     let parts: Vec<Value> = assembly.parts.iter().map(part).collect();
-    object(without_nulls(json!({
+    let mut map = object(without_nulls(json!({
         "name": assembly.name,
         "params": assembly.params,
         "parts": parts,
         "joints": assembly.joints,
         "tests": assembly.tests,
-    })))
+        "bom_count": assembly.bom.len(),
+        "build_step_count": assembly.build_steps.len(),
+    })));
+    if !assembly.bom.is_empty() {
+        map.insert("bom".into(), without_nulls(json!(assembly.bom)));
+    }
+    map
 }
 
 fn part(part: &Part) -> Value {

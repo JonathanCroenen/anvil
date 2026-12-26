@@ -2,12 +2,15 @@
 
 use crate::McpConfig;
 use crate::bridge::{BridgeClient, BridgeError};
-use crate::images::{self, KeyframePlan, KeyframeSheet, RenderedImage, ViewPlan};
+use crate::images::{
+    self, BuildStepsPlan, BuildStepsSheet, KeyframePlan, KeyframeSheet, RenderedImage,
+    StressHeatmapPlan, ViewPlan,
+};
 use crate::requests::*;
 use crate::summary;
 use anvil_core::{
     Annotation, Assembly, BridgeCommand, DEFAULT_PRINT_SPACING_MM, ExportFormat, ExportLayout,
-    ParamOverrides, SimResult, SimTestDef,
+    LoadCase, ParamOverrides, SimResult, SimTestDef, SupportMode,
 };
 use anvil_render::OffscreenRenderer;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -39,9 +42,9 @@ the result. All lengths are millimeters and Z is up.
 Call get_api_reference before you write your first script. The scripting API is specific to Anvil, \
 and guessing it fails.
 
-Then iterate: set_script -> render_views -> measure / analyze_printability -> run_simulation -> \
-export_model. Look at a render after every change of shape. Use update_params to tune dimensions \
-declared with param().
+Then iterate: set_script -> render_views -> measure / analyze_printability / analyze_stress -> \
+run_simulation -> get_build_guide / export_model. Look at a render after every change of shape. \
+Use update_params to tune dimensions declared with param().
 
 If the user has the Anvil window open, your changes show up there live. get_state returns the notes \
 they pinned to the model.";
@@ -662,6 +665,170 @@ impl AnvilMcpServer {
         })
         .await?;
         Ok(success(fields, []))
+    }
+
+    /// Estimates structural bending/shear and FDM layer-line stress under a static load.
+    #[tool(
+        description = "Estimate structural von Mises stress and FDM Z-layer delamination risk on \
+                       one part under a static force vector (in Newtons). Reports peak MPa, XY \
+                       and layer-line safety factors, critical 3D point and warnings, and attaches \
+                       a 2-view FEA stress heatmap PNG.",
+        annotations(
+            title = "Analyze stress",
+            read_only_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn analyze_stress(
+        &self,
+        Parameters(request): Parameters<AnalyzeStressRequest>,
+    ) -> ToolResult {
+        let render_plan = request
+            .render_heatmap
+            .unwrap_or(true)
+            .then(|| StressHeatmapPlan::new(&request))
+            .transpose()?;
+        let load = LoadCase {
+            part: request.part,
+            force_n: request.force_n,
+            point_mm: request.point_mm,
+            support: request.support.unwrap_or(SupportMode::Auto),
+        };
+        let assembly = self.assembly().await?;
+        let renderer = self.renderer.clone();
+        let (report, heatmap) = blocking(move || {
+            let analysis = anvil_sim::analyze_stress(&assembly, &load)?;
+            let heatmap = render_plan.map(|plan| {
+                plan.render(
+                    &renderer,
+                    &assembly,
+                    &analysis.report.part,
+                    analysis.severity_per_triangle,
+                )
+            });
+            Ok((analysis.report, heatmap))
+        })
+        .await?;
+
+        let Value::Object(mut fields) = serde_json::to_value(report)? else {
+            return Err(anyhow!("the stress report is not a JSON object").into());
+        };
+        let mut image = None;
+        match heatmap {
+            Some(Ok(rendered)) => {
+                fields.insert("heatmap".into(), describe_image(&rendered));
+                image = Some(rendered.png);
+            }
+            Some(Err(error)) => {
+                fields.insert("heatmap_error".into(), format!("{error:#}").into());
+            }
+            None => {}
+        }
+        Ok(success(fields, image))
+    }
+
+    /// Returns the printed parts BOM, hardware BOM, assembly steps and Markdown build guide.
+    #[tool(
+        description = "Generate a Build It guide for the current design: printed parts table \
+                       (material, infill, size, mass), hardware BOM, ordered assembly steps \
+                       (using explicit asm.step() entries or auto-generated from topology), \
+                       printable Markdown, and an optional step-by-step visual assembly sheet PNG.",
+        annotations(
+            title = "Get build guide",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn get_build_guide(
+        &self,
+        Parameters(request): Parameters<GetBuildGuideRequest>,
+    ) -> ToolResult {
+        let render_plan = request
+            .render_steps
+            .unwrap_or(true)
+            .then(|| BuildStepsPlan::new(&request))
+            .transpose()?;
+        let save_md = request
+            .save_markdown_to
+            .as_deref()
+            .map(images::markdown_path)
+            .transpose()?;
+        let assembly = self.assembly().await?;
+        let renderer = self.renderer.clone();
+        let (mut fields, image) = blocking(move || {
+            let steps = assembly.effective_build_steps();
+            let markdown = assembly.build_guide_markdown();
+            if let Some(path) = &save_md {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("could not create {}", parent.display()))?;
+                }
+                std::fs::write(path, &markdown)
+                    .with_context(|| format!("could not write {}", path.display()))?;
+            }
+            let printed_parts: Vec<Value> = assembly
+                .printable_parts()
+                .map(|p| {
+                    json!({
+                        "name": p.name,
+                        "material": p.material.name,
+                        "infill": p.infill,
+                        "size_mm": p.stats.size_mm,
+                        "mass_g": p.stats.mass_g,
+                        "watertight": p.stats.watertight,
+                    })
+                })
+                .collect();
+            let total_filament_g: f32 = assembly.printable_parts().map(|p| p.stats.mass_g).sum();
+            let mut fields = Map::from_iter([
+                ("name".into(), json!(assembly.name)),
+                ("printed_parts".into(), json!(printed_parts)),
+                ("total_filament_g".into(), json!(total_filament_g)),
+                ("hardware_bom".into(), json!(assembly.bom)),
+                ("steps".into(), json!(steps)),
+                ("markdown".into(), json!(markdown)),
+            ]);
+            if let Some(path) = &save_md {
+                fields.insert("saved_markdown_to".into(), path.display().to_string().into());
+            }
+
+            let mut image = None;
+            if let Some(plan) = render_plan
+                && !steps.is_empty()
+            {
+                match plan.render(&renderer, &assembly, &steps) {
+                    Ok(BuildStepsSheet {
+                        png,
+                        size,
+                        steps_shown,
+                        saved_to,
+                    }) => {
+                        let mut sheet_info = json!({
+                            "steps_shown": steps_shown,
+                            "width": size[0],
+                            "height": size[1],
+                        });
+                        if let Some(path) = saved_to {
+                            sheet_info["saved_to"] = path.display().to_string().into();
+                        }
+                        fields.insert("steps_image".into(), sheet_info);
+                        image = Some(png);
+                    }
+                    Err(error) => {
+                        fields.insert("steps_image_error".into(), format!("{error:#}").into());
+                    }
+                }
+            }
+            Ok((fields, image))
+        })
+        .await?;
+        if fields.get("name").and_then(Value::as_str) == Some("") {
+            fields.insert("name".into(), json!("Anvil Assembly"));
+        }
+        Ok(success(fields, image))
     }
 }
 

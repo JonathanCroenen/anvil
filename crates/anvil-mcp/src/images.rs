@@ -1,10 +1,14 @@
 //! Turns tool arguments into rendered PNG images. Everything here blocks on the GPU.
 
-use crate::requests::{CustomCamera, RenderViewsRequest, RunSimulationRequest};
+use crate::requests::{
+    AnalyzeStressRequest, CustomCamera, GetBuildGuideRequest, RenderViewsRequest,
+    RunSimulationRequest,
+};
 use crate::sheet::{Frame, Grid, stitch};
-use anvil_core::{Aabb3, Assembly, DEFAULT_PRINT_SPACING_MM, SimKeyframe};
+use anvil_core::{Aabb3, Assembly, AssemblyStep, DEFAULT_PRINT_SPACING_MM, SimKeyframe};
 use anvil_render::{OffscreenRenderer, OrbitCamera, RenderOptions, ViewPreset, visible_bounds};
 use anyhow::{Context, Result, bail, ensure};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
@@ -169,6 +173,219 @@ pub fn overhang_heatmap(
         (ViewPreset::Bottom, "BOTTOM"),
     ];
     renderer.render_labeled_contact_sheet(assembly, &views, &options)
+}
+
+/// Validated rendering plan for [`AnalyzeStressRequest`].
+pub struct StressHeatmapPlan {
+    primary: ViewPreset,
+    secondary: ViewPreset,
+    orthographic: bool,
+    size: [u32; 2],
+    save_to: Option<PathBuf>,
+}
+
+impl StressHeatmapPlan {
+    pub fn new(request: &AnalyzeStressRequest) -> Result<Self> {
+        let primary: ViewPreset = request.view.as_deref().unwrap_or("iso").parse()?;
+        let secondary = if primary == ViewPreset::Right {
+            ViewPreset::Front
+        } else {
+            ViewPreset::Right
+        };
+        let grid = Grid::for_count(2);
+        let size = image_size(request.width, request.height, grid)?;
+        let save_to = request.save_to_path.as_deref().map(png_path).transpose()?;
+        Ok(Self {
+            primary,
+            secondary,
+            orthographic: request.orthographic.unwrap_or(false),
+            size,
+            save_to,
+        })
+    }
+
+    pub fn render(
+        &self,
+        renderer: &OffscreenRenderer,
+        assembly: &Assembly,
+        part_name: &str,
+        severity_per_triangle: Vec<f32>,
+    ) -> Result<RenderedImage> {
+        let show_payloads = assembly
+            .part_by_name(part_name)
+            .is_some_and(|part| part.is_payload);
+        let options = RenderOptions {
+            width: self.size[0],
+            height: self.size[1],
+            orthographic: self.orthographic,
+            show_payloads,
+            stress_heatmap: Some(BTreeMap::from([(
+                part_name.to_string(),
+                severity_per_triangle,
+            )])),
+            ..RenderOptions::default()
+        };
+        let primary_label = self.primary.name().to_ascii_uppercase();
+        let secondary_label = self.secondary.name().to_ascii_uppercase();
+        let views = [
+            (self.primary, primary_label.as_str()),
+            (self.secondary, secondary_label.as_str()),
+        ];
+        let png = renderer.render_labeled_contact_sheet(assembly, &views, &options)?;
+        let saved_to = write_png(self.save_to.as_deref(), &png)?;
+        Ok(RenderedImage {
+            views: vec![self.primary.name(), self.secondary.name()],
+            size: self.size,
+            png,
+            saved_to,
+        })
+    }
+}
+
+/// Validated rendering plan for [`GetBuildGuideRequest`].
+pub struct BuildStepsPlan {
+    view: ViewPreset,
+    orthographic: bool,
+    width: Option<u32>,
+    height: Option<u32>,
+    save_to: Option<PathBuf>,
+}
+
+pub struct BuildStepsSheet {
+    pub png: Vec<u8>,
+    pub size: [u32; 2],
+    /// 1-based step numbers shown in reading order.
+    pub steps_shown: Vec<usize>,
+    pub saved_to: Option<PathBuf>,
+}
+
+impl BuildStepsPlan {
+    pub fn new(request: &GetBuildGuideRequest) -> Result<Self> {
+        let view: ViewPreset = request.view.as_deref().unwrap_or("iso").parse()?;
+        // Validate explicit dimensions up front against a single-cell grid.
+        image_size(request.width, request.height, Grid::for_count(1))?;
+        let save_to = request.save_image_to.as_deref().map(png_path).transpose()?;
+        Ok(Self {
+            view,
+            orthographic: request.orthographic.unwrap_or(false),
+            width: request.width,
+            height: request.height,
+            save_to,
+        })
+    }
+
+    /// Renders up to 8 assembly steps into a labeled contact sheet with steady camera framing.
+    pub fn render(
+        &self,
+        renderer: &OffscreenRenderer,
+        assembly: &Assembly,
+        steps: &[AssemblyStep],
+    ) -> Result<BuildStepsSheet> {
+        let chosen_indices = spread(steps.len(), steps.len().min(*KEYFRAME_RANGE.end()));
+        let grid = Grid::for_count(chosen_indices.len());
+        let sheet_size = image_size(self.width, self.height, grid)?;
+
+        // Compute one shared camera over all printable parts so the assembly stays locked in frame.
+        let [base_w, base_h] = grid.cell_size(sheet_size);
+        let base_opts = RenderOptions {
+            view: self.view,
+            orthographic: self.orthographic,
+            show_payloads: false,
+            ..RenderOptions::default()
+        };
+        let bounds = visible_bounds(assembly, &base_opts);
+        let camera_view = if bounds.is_valid() {
+            fixed_view(&OrbitCamera::from_preset_ortho(
+                &self.view,
+                &bounds,
+                base_w as f32 / base_h as f32,
+                self.orthographic,
+            ))
+        } else {
+            self.view
+        };
+
+        let mut frames = Vec::with_capacity(chosen_indices.len());
+        for (cell_idx, &step_idx) in chosen_indices.iter().enumerate() {
+            let mut installed = BTreeSet::new();
+            for prev in &steps[..step_idx] {
+                installed.extend(prev.parts.iter().map(String::as_str));
+            }
+            let active: BTreeSet<&str> = steps[step_idx].parts.iter().map(String::as_str).collect();
+            let mut opacities = BTreeMap::new();
+            for part in &assembly.parts {
+                let alpha = if active.contains(part.name.as_str()) {
+                    1.0
+                } else if installed.contains(part.name.as_str()) {
+                    0.30
+                } else {
+                    0.0
+                };
+                opacities.insert(part.name.clone(), alpha);
+            }
+            let highlight_part = (steps[step_idx].parts.len() == 1)
+                .then(|| steps[step_idx].parts[0].clone())
+                .filter(|name| assembly.part_by_name(name).is_some());
+            let (_, [width, height]) = grid.cell_rect(sheet_size, cell_idx as u32)?;
+            let options = RenderOptions {
+                view: camera_view,
+                width,
+                height,
+                orthographic: self.orthographic,
+                show_payloads: true,
+                part_opacity_overrides: Some(opacities),
+                highlight_part,
+                ..RenderOptions::default()
+            };
+            frames.push(Frame {
+                label: format!("STEP {}", step_idx + 1),
+                png: renderer.render_png(assembly, &options)?,
+            });
+        }
+        let png = stitch(&frames, grid, sheet_size)?;
+        let saved_to = write_png(self.save_to.as_deref(), &png)?;
+        Ok(BuildStepsSheet {
+            png,
+            size: sheet_size,
+            steps_shown: chosen_indices.into_iter().map(|i| i + 1).collect(),
+            saved_to,
+        })
+    }
+}
+
+fn write_png(path: Option<&Path>, png: &[u8]) -> Result<Option<PathBuf>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    ensure!(
+        !path.is_dir(),
+        "output path is an existing directory: {}",
+        path.display()
+    );
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("could not create {}", parent.display()))?;
+    }
+    std::fs::write(path, png).with_context(|| format!("could not write {}", path.display()))?;
+    Ok(Some(path.to_path_buf()))
+}
+
+pub fn markdown_path(raw: &str) -> Result<PathBuf> {
+    let path = output_file_path(raw)?;
+    let path = match path.extension() {
+        None if !is_dotfile_without_extension(&path) => path.with_extension("md"),
+        Some(ext) if ext.eq_ignore_ascii_case("md") => path,
+        _ => bail!(
+            "build guides are written as Markdown (.md), but path is {}",
+            path.display()
+        ),
+    };
+    ensure!(
+        !path.is_dir(),
+        "output path is an existing directory: {}",
+        path.display()
+    );
+    Ok(path)
 }
 
 /// Validated keyframe options of a [`RunSimulationRequest`].

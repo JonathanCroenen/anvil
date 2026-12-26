@@ -1,23 +1,30 @@
 # Working with Anvil
 
 Anvil turns a JavaScript script into watertight, printable parts, then lets you look at them,
-measure them, check them for 3D printing, simulate them and export them. The server holds one design
-at a time, and every tool works on that design.
+measure them, check them for 3D printing, analyze structural stress, simulate them, generate build
+guides and export them. The server holds one design at a time, and every tool works on that design.
 
 1. `set_script` evaluates a complete script and makes it the current design. An error leaves the
    previous design in place and names the script line. `load_script_file` does the same for a file.
-   Part summaries include `collider_kind` — check that gears and racks keep `"compound_convex"`
-   rather than falling back to `"auto_vhacd"` when testing tooth contact.
+   Scripts can also import existing `.stl`/`.3mf` meshes via `importStl(path)` / `import3mf(path)`
+   and stage realistic reference objects via `props.phone()`, `props.bearing608()`, etc. Part
+   summaries include `collider_kind` — check that gears and racks keep `"compound_convex"` rather
+   than falling back to `"auto_vhacd"` when testing tooth contact.
 2. `render_views` shows the design. Look at every new shape before you rely on it. Use
    `orthographic: true` for distortion-free alignment checks, `section_plane` for internal features,
    `explode_factor` for assemblies and `custom_camera` for close-ups.
 3. `measure` gives exact gaps, overlaps, sizes and masses. `analyze_printability` checks overhangs,
    wall thickness, bed fit and clearances, and shows the overhangs from below (multi-part assemblies
    are laid out flat so lower parts do not hide upper undersides).
-4. `run_simulation` runs a `.test()` of the script, or an `override_test`, and reports tipping,
+4. `analyze_stress` estimates static bending/shear von Mises stress and FDM Z-layer-line peel risk
+   on a single part under a force vector, returning safety factors and a 2-view FEA stress heatmap.
+5. `run_simulation` runs a `.test()` of the script, or an `override_test`, and reports tipping,
    motion, `warnings` (such as stalled motors), `expectation_failures` and collisions with images of
    key moments. Add `expect` motion assertions in `.test()` to verify mechanisms move as intended.
-5. `export_model` writes `.3mf` (separate named, colored parts) or `.stl` (one merged mesh). Pass
+6. `get_build_guide` builds the printed parts list, hardware BOM (`asm.bom()`), ordered assembly
+   steps (`asm.step()`, or auto-generated from topology), printable Markdown and a step-by-step
+   visual assembly sheet.
+7. `export_model` writes `.3mf` (separate named, colored parts) or `.stl` (one merged mesh). Pass
    `layout: "print"` (with optional `part_spacing_mm`) to drop all parts onto `Z = 0` and pack them
    side-by-side for direct slicing.
 

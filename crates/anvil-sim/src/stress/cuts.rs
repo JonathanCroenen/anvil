@@ -79,10 +79,24 @@ impl Cuts {
                 sections.push(section);
             }
         }
-        // Beam theory does not hold within about a thickness of the load, and a plane that only cuts
-        // off the corner that is pushed would report the pressure of the push itself.
+        // Beam theory does not hold within about a thickness of a point/edge contact, where a
+        // cutting plane only shaves a knife-edge sliver off a tilted face or corner.
         let local = 0.25 * (upper - lowest);
         sections.retain(|section| upper - section.height >= section.thickness.min(local));
+        if !sections.is_empty() && !has_flat_support(surface, &sweep.heights, lower, &sections) {
+            let mut thicknesses: Vec<f64> = sections.iter().map(|s| s.thickness).collect();
+            thicknesses.sort_unstable_by(f64::total_cmp);
+            let typical = thicknesses[thicknesses.len() / 2];
+            let margin = typical.min(local);
+            let filtered: Vec<Section> = sections
+                .iter()
+                .filter(|section| section.height - lower >= margin)
+                .cloned()
+                .collect();
+            if !filtered.is_empty() {
+                sections = filtered;
+            }
+        }
         sections.reverse();
         let carries = sweep.carries;
         (!sections.is_empty()).then_some(Self {
@@ -133,6 +147,26 @@ impl Cuts {
             .near(point, down)
             .lerp(above.near(point, up), down / (down + up))
     }
+}
+
+/// Whether the mesh rests on a flat face perpendicular to the cutting normal at `lower`, as
+/// opposed to ending in a tilted edge or corner point where thin slices taper to zero area.
+fn has_flat_support(
+    surface: &Surface,
+    heights: &[f64],
+    lower: f64,
+    sections: &[Section],
+) -> bool {
+    let band = f64::from(anvil_core::BED_CONTACT_TOLERANCE_MM);
+    let mut flat_area = 0.0;
+    for tri in surface.triangles.iter().flatten() {
+        if tri.iter().all(|&v| heights[v] - lower <= band) {
+            let [a, b, c] = surface.corners(*tri);
+            flat_area += 0.5 * (b - a).cross(c - a).length();
+        }
+    }
+    let max_area = sections.iter().map(|s| s.area).fold(0.0_f64, f64::max);
+    max_area > 0.0 && flat_area >= 0.15 * max_area
 }
 
 /// The center of a triangle, moved a little into the material. A face that is parallel to the

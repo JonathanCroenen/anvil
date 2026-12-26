@@ -1,6 +1,6 @@
 //! Arguments of the MCP tools. The field docs become the descriptions in the tools' JSON schemas.
 
-use anvil_core::{ExportFormat, ExportLayout, ParamOverrides, SimTestDef};
+use anvil_core::{ExportFormat, ExportLayout, ParamOverrides, SimTestDef, SupportMode};
 use anvil_render::SectionPlane;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -160,4 +160,53 @@ pub struct ExportModelRequest {
     pub layout: Option<ExportLayout>,
     /// Gap in mm between parts when `layout` is `print` (default 6). Must be finite and at least 0.
     pub part_spacing_mm: Option<f32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AnalyzeStressRequest {
+    /// Name of the part to analyze.
+    pub part: String,
+    /// Static force vector `[fx, fy, fz]` in Newtons (world coordinates, must be non-zero).
+    pub force_n: [f32; 3],
+    /// Optional load application point `[x, y, z]` in world mm. Defaults to the end opposite the
+    /// support.
+    pub point_mm: Option<[f32; 3]>,
+    /// Fixed support region: `auto` (default, joint anchor or bed contact), `bed_contact`,
+    /// `min_x`, `max_x`, `min_y`, `max_y`, `min_z`, or `max_z`.
+    pub support: Option<SupportMode>,
+    /// Attach a 2-view FEA stress heatmap PNG (default true).
+    pub render_heatmap: Option<bool>,
+    /// Primary view for the stress heatmap: `iso` (default), `front`, `back`, `left`, `right`,
+    /// `top` or `bottom`.
+    pub view: Option<String>,
+    /// Use an orthographic (parallel) projection for the stress heatmap (default false).
+    pub orthographic: Option<bool>,
+    /// Width of the stress heatmap image in pixels (default 1024).
+    pub width: Option<u32>,
+    /// Height of the stress heatmap image in pixels (default 512 for 2 side-by-side views).
+    pub height: Option<u32>,
+    /// Also write the stress heatmap PNG to this path.
+    pub save_to_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetBuildGuideRequest {
+    /// Attach a multi-step visual assembly sheet PNG showing parts installed step-by-step
+    /// (default true).
+    pub render_steps: Option<bool>,
+    /// Camera preset for the step-by-step assembly sheet: `iso` (default), `front`, `back`,
+    /// `left`, `right`, `top` or `bottom`.
+    pub view: Option<String>,
+    /// Use an orthographic (parallel) projection for the assembly steps (default false).
+    pub orthographic: Option<bool>,
+    /// Width of the assembly step sheet in pixels (default 1024).
+    pub width: Option<u32>,
+    /// Height of the assembly step sheet in pixels. Defaults to a 4:3 cell aspect ratio.
+    pub height: Option<u32>,
+    /// Optional `.md` path to write the Markdown build guide to.
+    pub save_markdown_to: Option<String>,
+    /// Optional `.png` path to write the step-by-step assembly image to.
+    pub save_image_to: Option<String>,
 }

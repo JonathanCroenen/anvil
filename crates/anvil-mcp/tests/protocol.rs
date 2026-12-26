@@ -100,9 +100,11 @@ async fn every_tool_is_listed_with_a_schema() {
     names.sort_unstable();
     let expected = [
         "analyze_printability",
+        "analyze_stress",
         "clear_annotations",
         "export_model",
         "get_api_reference",
+        "get_build_guide",
         "get_state",
         "load_script_file",
         "measure",
@@ -169,6 +171,18 @@ async fn tools_are_called_with_plain_json() {
     });
     let (exported, _) = unpack_content(&client.call("export_model", arguments).await);
     assert_eq!(exported["layout"], "print");
+
+    let stress_args = json!({
+        "part": "plate",
+        "force_n": [0.0, 0.0, -5.0],
+        "render_heatmap": false,
+    });
+    let (stress, _) = unpack_content(&client.call("analyze_stress", stress_args).await);
+    assert_eq!(stress["part"], "plate");
+
+    let guide_args = json!({ "render_steps": false });
+    let (guide, _) = unpack_content(&client.call("get_build_guide", guide_args).await);
+    assert_eq!(guide["printed_parts"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]
