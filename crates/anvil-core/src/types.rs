@@ -391,6 +391,9 @@ pub struct MotionExpectation {
     /// Maximum cumulative rotation (deg) allowed during the test.
     #[serde(default)]
     pub max_rotation_deg: Option<f32>,
+    /// Maximum net tilt from starting orientation (deg) allowed during the test.
+    #[serde(default)]
+    pub max_tilt_deg: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -431,6 +434,13 @@ pub struct SimTestDef {
     /// Contact resolution mode (`hybrid`, `kinematic_coupled`, or `full_contact`).
     #[serde(default)]
     pub contact_mode: ContactMode,
+    /// Optional part names pinned in space strictly for this test (so parts stay free elsewhere).
+    #[serde(default)]
+    pub fixed_parts: Vec<String>,
+    /// Optional motor override for this test (`Some(false)` disables non-zero drive motors while
+    /// keeping real revolute/prismatic joints and friction detents active).
+    #[serde(default)]
+    pub motors: Option<bool>,
     /// Optional motion assertions checked against part summaries; any failure fails the test.
     #[serde(default)]
     pub expect: Vec<MotionExpectation>,
@@ -467,6 +477,8 @@ impl Default for SimTestDef {
             check_interference: true,
             min_clearance_mm: default_min_clearance(),
             contact_mode: ContactMode::Hybrid,
+            fixed_parts: Vec::new(),
+            motors: None,
             expect: Vec::new(),
         }
     }
@@ -814,6 +826,12 @@ pub struct ClearancePair {
     /// Negative => overlapping / penetrating (mm). Positive => gap (mm).
     pub signed_distance_mm: f32,
     pub status: String,
+    /// World-space closest point on `part_a` (mm), when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closest_point_a_mm: Option<[f32; 3]>,
+    /// World-space closest point on `part_b` (mm), when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closest_point_b_mm: Option<[f32; 3]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -825,7 +843,13 @@ pub struct PartPrintReport {
     pub overhang_area_mm2: f64,
     pub overhang_percent: f32,
     pub severe_overhang_percent: f32,
+    /// Area (mm²) of short horizontal spans anchored on both sides (bridgeable without supports).
+    #[serde(default)]
+    pub bridge_area_mm2: f64,
     pub min_wall_estimate_mm: Option<f32>,
+    /// World-space location (mm) where `min_wall_estimate_mm` was measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_wall_point_mm: Option<[f32; 3]>,
     pub bed_contact_area_mm2: f64,
     pub floating_parts: bool,
     pub warnings: Vec<String>,
@@ -860,6 +884,20 @@ pub enum SupportMode {
     MaxZ,
 }
 
+/// Speed vs. fidelity tradeoff for structural stress analysis (cross-section density & display
+/// mesh refinement).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StressResolution {
+    /// Quick coarse check (fewer cross-sections and coarser heatmap display mesh).
+    Fast,
+    /// Balanced accuracy and speed (default).
+    #[default]
+    Standard,
+    /// Dense cross-sections and fine uniform heatmap display mesh for detailed inspection.
+    Fine,
+}
+
 /// Single-part static load case for approximate bending/shear + FDM layer-line stress analysis.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -874,6 +912,9 @@ pub struct LoadCase {
     /// Fixed support region (defaults to `auto`: joint anchor or lowest Z face).
     #[serde(default)]
     pub support: SupportMode,
+    /// Solver & display mesh resolution (`fast`, `standard`, or `fine`).
+    #[serde(default)]
+    pub resolution: StressResolution,
 }
 
 /// Approximate structural and FDM layer-line stress report for a single part under load.

@@ -11,6 +11,7 @@ fn expecting(part: &str) -> MotionExpectation {
         max_travel_mm: None,
         min_rotation_deg: None,
         max_rotation_deg: None,
+        max_tilt_deg: None,
     }
 }
 

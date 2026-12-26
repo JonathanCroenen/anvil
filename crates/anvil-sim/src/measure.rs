@@ -82,6 +82,8 @@ fn measure(a: &(&Part, Solid), b: &(&Part, Solid), min_clearance_mm: f32) -> Cle
         part_b: b.0.name.clone(),
         signed_distance_mm: distance,
         status: status.into(),
+        closest_point_a_mm: None,
+        closest_point_b_mm: None,
     }
 }
 

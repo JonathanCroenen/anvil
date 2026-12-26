@@ -757,6 +757,7 @@ impl AnvilMcpServer {
             force_n: request.force_n,
             point_mm: request.point_mm,
             support: request.support.unwrap_or(SupportMode::Auto),
+            resolution: Default::default(),
         };
         let bridge_load = load.clone();
         let (assembly, design_hash) = {

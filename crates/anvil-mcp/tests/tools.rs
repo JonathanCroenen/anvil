@@ -885,6 +885,7 @@ async fn simulation_surfaces_expectation_failures_and_stalled_motor_warnings() {
                         max_travel_mm: None,
                         min_rotation_deg: None,
                         max_rotation_deg: None,
+                        max_tilt_deg: None,
                     }],
                     ..Default::default()
                 }),

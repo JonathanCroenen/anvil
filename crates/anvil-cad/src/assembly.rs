@@ -440,6 +440,7 @@ fn add_expectation(o: &Opts<'_>) -> Result<MotionExpectation> {
         max_travel_mm,
         min_rotation_deg,
         max_rotation_deg,
+        max_tilt_deg: None,
     })
 }
 
@@ -485,6 +486,8 @@ fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
             .unwrap_or(d.check_interference),
         min_clearance_mm: f32_non_neg(&o, "min_clearance_mm")?.unwrap_or(d.min_clearance_mm),
         contact_mode: o.choice("contact_mode")?.unwrap_or(d.contact_mode),
+        fixed_parts: Vec::new(),
+        motors: None,
         expect: expect.iter().map(add_expectation).collect::<Result<_>>()?,
         name,
     };
@@ -683,6 +686,7 @@ fn add_stress<'js>(a: &Args<'js>) -> Result<Value<'js>> {
             force_n,
             point_mm,
             support,
+            resolution: Default::default(),
         },
         ghost_parts,
         hide_parts,

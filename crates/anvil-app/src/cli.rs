@@ -649,6 +649,7 @@ pub fn run_stress(args: &StressArgs) -> Result<StressOutput> {
         force_n: args.force,
         point_mm: args.point,
         support: args.support.into(),
+        resolution: Default::default(),
     };
     let analysis = anvil_sim::analyze_stress(&assembly, &load)?;
     let heatmap_bytes = match &args.out {
@@ -1556,7 +1557,9 @@ mod tests {
                 overhang_area_mm2: 0.0,
                 overhang_percent: 0.0,
                 severe_overhang_percent: 0.0,
+                bridge_area_mm2: 0.0,
                 min_wall_estimate_mm: None,
+                min_wall_point_mm: None,
                 bed_contact_area_mm2: 100.0,
                 floating_parts: false,
                 warnings: vec!["thin walls".into()],
