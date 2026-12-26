@@ -32,6 +32,9 @@ pub enum Commands {
     /// Run a rigid-body physics simulation test on a CAD script.
     Sim(SimArgs),
     /// Analyze FDM 3D-printability (overhangs, bed fit, thin walls, clearances).
+    ///
+    /// Exits with a failure when a part exceeds the bed, has an open mesh or loose floating
+    /// geometry, or when the assembly as a whole has warnings.
     Check(CheckArgs),
     /// Export an assembly to binary STL or 3MF.
     Export(ExportArgs),
@@ -93,6 +96,10 @@ pub enum CliSectionAxis {
 }
 
 impl CliSectionAxis {
+    fn index(self) -> usize {
+        self as usize
+    }
+
     pub fn unit_vec(self) -> [f32; 3] {
         match self {
             Self::X => [1.0, 0.0, 0.0],
@@ -158,14 +165,15 @@ pub struct RenderArgs {
     #[arg(long)]
     pub heatmap: bool,
     /// Maximum unsupported overhang angle from vertical (degrees).
-    #[arg(long, default_value_t = 45.0)]
+    #[arg(long, default_value_t = 45.0, value_parser = parse_overhang_angle)]
     pub overhang_angle: f32,
     /// Section cutting plane axis.
     #[arg(long, value_enum)]
     pub section_axis: Option<CliSectionAxis>,
-    /// Section cutting plane offset along the chosen axis (mm).
-    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
-    pub section_offset: f32,
+    /// Section cutting plane offset along the chosen axis in mm (defaults to the center of the
+    /// assembly).
+    #[arg(long, requires = "section_axis", allow_hyphen_values = true, value_parser = parse_finite)]
+    pub section_offset: Option<f32>,
     /// Hide the build-plate grid and origin axes.
     #[arg(long)]
     pub no_grid: bool,
@@ -200,16 +208,16 @@ pub struct CheckArgs {
     /// Path to the `.js` CAD script.
     pub file: PathBuf,
     /// Extruder nozzle diameter in mm.
-    #[arg(long, default_value_t = 0.4)]
+    #[arg(long, default_value_t = 0.4, allow_hyphen_values = true, value_parser = parse_positive)]
     pub nozzle: f32,
     /// Maximum unsupported overhang angle from vertical (degrees).
-    #[arg(long, default_value_t = 45.0)]
+    #[arg(long, default_value_t = 45.0, allow_hyphen_values = true, value_parser = parse_overhang_angle)]
     pub overhang: f32,
     /// Print bed dimensions `X,Y,Z` in mm.
     #[arg(long, value_parser = parse_bed_size, default_value = "220,220,220")]
     pub bed: [f32; 3],
     /// Minimum desired clearance between separate parts (mm).
-    #[arg(long, default_value_t = 0.2)]
+    #[arg(long, default_value_t = 0.2, allow_hyphen_values = true, value_parser = parse_clearance)]
     pub clearance: f32,
     /// Print the full [`PrintabilityReport`] as JSON.
     #[arg(long)]
@@ -275,6 +283,32 @@ pub fn parse_bed_size(raw: &str) -> Result<[f32; 3], String> {
     Ok(dims)
 }
 
+fn parse_finite(raw: &str) -> Result<f32, String> {
+    raw.trim()
+        .parse()
+        .ok()
+        .filter(|v: &f32| v.is_finite())
+        .ok_or_else(|| format!("expected a finite number, got `{raw}`"))
+}
+
+fn parse_positive(raw: &str) -> Result<f32, String> {
+    Some(parse_finite(raw)?)
+        .filter(|&v| v > 0.0)
+        .ok_or_else(|| format!("must be greater than 0, got `{raw}`"))
+}
+
+fn parse_clearance(raw: &str) -> Result<f32, String> {
+    Some(parse_finite(raw)?)
+        .filter(|&v| v >= 0.0)
+        .ok_or_else(|| format!("must not be negative, got `{raw}`"))
+}
+
+fn parse_overhang_angle(raw: &str) -> Result<f32, String> {
+    Some(parse_finite(raw)?)
+        .filter(|v| (0.0..90.0).contains(v))
+        .ok_or_else(|| format!("must be at least 0 and below 90 degrees, got `{raw}`"))
+}
+
 pub fn build_param_overrides(pairs: &[(String, f64)]) -> ParamOverrides {
     pairs.iter().cloned().collect()
 }
@@ -283,8 +317,17 @@ pub fn load_and_evaluate(file: &Path, params: &[(String, f64)]) -> Result<Assemb
     let script = std::fs::read_to_string(file)
         .with_context(|| format!("failed reading script {}", file.display()))?;
     let overrides = build_param_overrides(params);
-    anvil_cad::evaluate_script(&script, &overrides)
-        .with_context(|| format!("failed evaluating script {}", file.display()))
+    let assembly = anvil_cad::evaluate_script(&script, &overrides)
+        .with_context(|| format!("failed evaluating script {}", file.display()))?;
+    let known: Vec<&str> = assembly.params.iter().map(|p| p.name.as_str()).collect();
+    if let Some(name) = overrides.keys().find(|name| !known.contains(&name.as_str())) {
+        bail!(
+            "{} has no parameter `{name}` (available: {})",
+            file.display(),
+            known.join(", ")
+        );
+    }
+    Ok(assembly)
 }
 
 pub fn resolve_export_format(
@@ -320,9 +363,10 @@ pub struct RenderOutputSummary {
 
 pub fn run_render(args: &RenderArgs) -> Result<RenderOutputSummary> {
     let assembly = load_and_evaluate(&args.file, &args.params)?;
-    let section_plane = args
-        .section_axis
-        .map(|axis| SectionPlane::new(axis.unit_vec(), args.section_offset));
+    let section_plane = args.section_axis.map(|axis| {
+        let center = assembly.bounds().center()[axis.index()];
+        SectionPlane::new(axis.unit_vec(), args.section_offset.unwrap_or(center))
+    });
     let view_preset = match args.view {
         CliView::Iso | CliView::Sheet => ViewPreset::Iso,
         CliView::Front => ViewPreset::Front,
@@ -400,6 +444,16 @@ pub fn run_check(args: &CheckArgs) -> Result<PrintabilityReport> {
         args.bed,
         args.clearance,
     ))
+}
+
+/// Whether `anvil check` succeeds: every part can be printed as it is, on the given bed.
+pub fn check_passes(report: &PrintabilityReport) -> bool {
+    report.fits_bed
+        && report.warnings.is_empty()
+        && report
+            .parts
+            .iter()
+            .all(|part| part.watertight && !part.floating_parts)
 }
 
 #[derive(Debug, Clone)]
@@ -635,7 +689,7 @@ mod tests {
                 assert!(args.heatmap);
                 assert_eq!(args.overhang_angle, 50.0);
                 assert_eq!(args.section_axis, Some(CliSectionAxis::Y));
-                assert_eq!(args.section_offset, -12.5);
+                assert_eq!(args.section_offset, Some(-12.5));
                 assert!(args.no_grid && args.no_payloads);
                 assert_eq!(args.params.len(), 2);
             }
@@ -733,7 +787,7 @@ mod tests {
             heatmap: false,
             overhang_angle: 45.0,
             section_axis: None,
-            section_offset: 0.0,
+            section_offset: None,
             no_grid: false,
             no_payloads: false,
             params: vec![("width".into(), 76.0)],
@@ -758,7 +812,7 @@ mod tests {
             heatmap: true,
             overhang_angle: 45.0,
             section_axis: None,
-            section_offset: 0.0,
+            section_offset: None,
             no_grid: true,
             no_payloads: true,
             params: vec![],
@@ -794,6 +848,7 @@ mod tests {
         .expect("check phone_stand");
         assert!(report.fits_bed);
         assert_eq!(report.parts.len(), 1);
+        assert!(check_passes(&report));
         assert!(!format_printability_report(&report).is_empty());
 
         // Export STL (inferred format)
@@ -858,6 +913,7 @@ mod tests {
         .expect("check meshing_gears");
         assert!(report.fits_bed);
         assert_eq!(report.parts.len(), 3);
+        assert!(check_passes(&report));
 
         let stl_path = dir.join("gears.stl");
         run_export(&ExportArgs {
@@ -895,6 +951,118 @@ mod tests {
     }
 
     #[test]
+    fn check_settings_must_be_in_range() {
+        let parse = |flag: &str, value: &str| {
+            Cli::try_parse_from(["anvil", "check", "a.js", flag, value]).is_ok()
+        };
+        for (flag, good, bad) in [
+            ("--nozzle", ["0.4", "1"], ["0", "-0.4", "NaN", "inf", "x"]),
+            ("--overhang", ["0", "89.9"], ["-1", "90", "NaN", "inf", "x"]),
+            ("--clearance", ["0", "0.3"], ["-0.1", "-1", "NaN", "inf", "x"]),
+        ] {
+            for value in good {
+                assert!(parse(flag, value), "{flag} {value}");
+            }
+            for value in bad {
+                assert!(!parse(flag, value), "{flag} {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn section_offset_needs_an_axis() {
+        let parse = |extra: &[&str]| {
+            let args = ["anvil", "render", "a.js", "--out", "a.png"];
+            Cli::try_parse_from(args.iter().chain(extra))
+        };
+        assert!(parse(&["--section-offset", "3"]).is_err());
+        assert!(parse(&["--section-axis", "x", "--section-offset", "NaN"]).is_err());
+        assert!(parse(&["--section-axis", "x", "--section-offset", "-3"]).is_ok());
+        assert!(parse(&["--section-axis", "x"]).is_ok());
+        assert!(parse(&[]).is_ok());
+    }
+
+    #[test]
+    fn section_cuts_through_the_center_by_default() {
+        let dir = temp_dir("section_default");
+        let file = dir.join("offset_box.js");
+        let script = r#"assembly("b").part("box", box(20, 20, 20).translate(100, 0, 0));"#;
+        std::fs::write(&file, script).unwrap();
+        let render = |section_offset: Option<f32>| {
+            let out = dir.join("cut.png");
+            run_render(&RenderArgs {
+                file: file.clone(),
+                out: out.clone(),
+                view: CliView::Iso,
+                width: 200,
+                height: 150,
+                explode: 0.0,
+                heatmap: false,
+                overhang_angle: 45.0,
+                section_axis: Some(CliSectionAxis::X),
+                section_offset,
+                no_grid: true,
+                no_payloads: false,
+                params: vec![],
+            })
+            .unwrap();
+            std::fs::read(out).unwrap()
+        };
+        let default = render(None);
+        assert_eq!(default, render(Some(110.0)));
+        assert_ne!(default, render(Some(0.0)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_params_are_rejected_by_name() {
+        let file = example_path("phone_stand.js");
+        let err = load_and_evaluate(&file, &[("widht".into(), 80.0)]).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("`widht`"), "{message}");
+        assert!(message.contains("width"), "{message}");
+        assert!(load_and_evaluate(&file, &[("width".into(), 80.0)]).is_ok());
+    }
+
+    #[test]
+    fn check_fails_on_anything_that_cannot_be_printed_as_is() {
+        let good = PrintabilityReport {
+            nozzle_mm: 0.4,
+            overhang_angle_deg: 45.0,
+            bed_size_mm: [220.0; 3],
+            fits_bed: true,
+            total_filament_g: 1.0,
+            parts: vec![anvil_core::PartPrintReport {
+                name: "body".into(),
+                watertight: true,
+                size_mm: [10.0; 3],
+                mass_g: 1.0,
+                overhang_area_mm2: 0.0,
+                overhang_percent: 0.0,
+                severe_overhang_percent: 0.0,
+                min_wall_estimate_mm: None,
+                bed_contact_area_mm2: 100.0,
+                floating_parts: false,
+                warnings: vec!["thin walls".into()],
+            }],
+            clearances: Vec::new(),
+            warnings: Vec::new(),
+        };
+        assert!(check_passes(&good), "advice on a part is not a failure");
+
+        let edited = |edit: fn(&mut PrintabilityReport)| {
+            let mut report = good.clone();
+            edit(&mut report);
+            check_passes(&report)
+        };
+        assert!(!edited(|r| r.fits_bed = false));
+        assert!(!edited(|r| r.warnings.push("overlap".into())));
+        assert!(!edited(|r| r.parts[0].watertight = false));
+        assert!(!edited(|r| r.parts[0].floating_parts = true));
+    }
+
+    #[test]
     fn headless_render_with_section_and_explode() {
         let dir = temp_dir("section_render");
         let file = example_path("meshing_gears.js");
@@ -910,7 +1078,7 @@ mod tests {
             heatmap: false,
             overhang_angle: 45.0,
             section_axis: Some(CliSectionAxis::Z),
-            section_offset: 8.0,
+            section_offset: Some(8.0),
             no_grid: false,
             no_payloads: false,
             params: vec![],

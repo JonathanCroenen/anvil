@@ -4,8 +4,10 @@ mod app;
 mod bridge;
 mod cli;
 mod examples;
+mod http;
 mod overlay;
 mod panels;
+mod placement;
 
 use anyhow::Result;
 use clap::Parser;
@@ -85,7 +87,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 print!("{}", cli::format_printability_report(&report));
             }
-            Ok(ExitCode::SUCCESS)
+            if cli::check_passes(&report) {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::FAILURE)
+            }
         }
         Some(Commands::Export(args)) => {
             init_tracing(false);

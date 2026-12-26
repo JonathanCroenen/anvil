@@ -2,7 +2,7 @@
 
 use crate::app::{AnvilApp, BridgeStatus, PoseSource};
 use crate::overlay::ViewportTool;
-use anvil_core::{ContactMode, ExportFormat, Part};
+use anvil_core::{ContactMode, ExportFormat, ParamOverrides, Part};
 use anvil_render::ViewPreset;
 use eframe::egui::{self, Color32, RichText, Sense, Vec2};
 use glam::Vec3;
@@ -114,7 +114,7 @@ impl AnvilApp {
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "examples/phone_stand.js".into());
-                self.dialog = Some(FileDialogState::OpenFile { path: default_path });
+                self.show_dialog(FileDialogState::OpenFile { path: default_path });
             }
             if ui.button("Save .js").clicked() {
                 let default_path = self
@@ -122,17 +122,17 @@ impl AnvilApp {
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| format!("{}.js", safe_stem(&self.assembly.name)));
-                self.dialog = Some(FileDialogState::SaveFile { path: default_path });
+                self.show_dialog(FileDialogState::SaveFile { path: default_path });
             }
             if ui.button("Export STL").clicked() {
-                self.dialog = Some(FileDialogState::Export {
+                self.show_dialog(FileDialogState::Export {
                     format: ExportFormat::Stl,
                     path: format!("{}.stl", safe_stem(&self.assembly.name)),
                     include_payloads: false,
                 });
             }
             if ui.button("Export 3MF").clicked() {
-                self.dialog = Some(FileDialogState::Export {
+                self.show_dialog(FileDialogState::Export {
                     format: ExportFormat::ThreeMf,
                     path: format!("{}.3mf", safe_stem(&self.assembly.name)),
                     include_payloads: false,
@@ -295,8 +295,7 @@ impl AnvilApp {
                     .add_enabled(!self.params.is_empty(), egui::Button::new("Reset All"))
                     .clicked()
                 {
-                    self.params.clear();
-                    self.reevaluate_with_params();
+                    self.edit_params(ParamOverrides::clear);
                 }
             });
         });
@@ -316,17 +315,13 @@ impl AnvilApp {
         }
 
         let param_defs = self.assembly.params.clone();
-        let mut changed = false;
+        let mut edits: Vec<(&str, Option<f64>)> = Vec::new();
 
         egui::ScrollArea::vertical()
             .id_salt("params_scroll")
             .show(ui, |ui| {
                 for def in &param_defs {
-                    let mut val = self
-                        .params
-                        .get(&def.name)
-                        .copied()
-                        .unwrap_or(def.value);
+                    let mut val = def.value;
                     let is_overridden = (val - def.default).abs() > 1e-9;
 
                     ui.horizontal(|ui| {
@@ -353,8 +348,7 @@ impl AnvilApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui.small_button("Reset").clicked() {
-                                        self.params.remove(&def.name);
-                                        changed = true;
+                                        edits.push((&def.name, None));
                                     }
                                 },
                             );
@@ -362,7 +356,9 @@ impl AnvilApp {
                     });
 
                     let response = if let (Some(min), Some(max)) = (def.min, def.max) {
-                        let mut slider = egui::Slider::new(&mut val, min..=max);
+                        // A value off the step grid stays as it is until the user edits it.
+                        let mut slider = egui::Slider::new(&mut val, min..=max)
+                            .clamping(egui::SliderClamping::Edits);
                         if let Some(step) = def.step
                             && step > 0.0
                         {
@@ -390,15 +386,21 @@ impl AnvilApp {
                     }
 
                     if response.changed() {
-                        self.params.insert(def.name.clone(), val);
-                        changed = true;
+                        edits.push((&def.name, Some(val)));
                     }
                     ui.add_space(4.0);
                 }
             });
 
-        if changed {
-            self.reevaluate_with_params();
+        if !edits.is_empty() {
+            self.edit_params(|params| {
+                for &(name, value) in &edits {
+                    match value {
+                        Some(value) => params.insert(name.to_owned(), value),
+                        None => params.remove(name),
+                    };
+                }
+            });
         }
     }
 
@@ -409,7 +411,7 @@ impl AnvilApp {
 
         ui.horizontal(|ui| {
             if ui.button("Evaluate (Ctrl+Enter)").clicked() || ctrl_enter {
-                self.evaluate_script_text(false);
+                self.evaluate_script_text();
             }
             if let Some(path) = &self.current_file {
                 ui.label(
@@ -641,22 +643,18 @@ impl AnvilApp {
                                     .selectable_label(self.selected_test_idx == idx, name)
                                     .clicked()
                                 {
-                                    self.selected_test_idx = idx;
-                                    if let Some(t) = self.assembly.tests.get(idx) {
-                                        self.contact_mode = t.contact_mode;
-                                    }
-                                    self.rebuild_live_sim();
+                                    self.select_test(idx);
                                 }
                             }
                         });
                 });
 
                 // ContactMode selector
-                let prev_mode = self.contact_mode;
+                let mut contact_mode = self.contact_mode();
                 ui.horizontal(|ui| {
                     ui.label("Contact:");
                     egui::ComboBox::from_id_salt("contact_mode_select")
-                        .selected_text(contact_mode_label(self.contact_mode))
+                        .selected_text(contact_mode_label(contact_mode))
                         .show_ui(ui, |ui| {
                             for mode in [
                                 ContactMode::Hybrid,
@@ -664,16 +662,14 @@ impl AnvilApp {
                                 ContactMode::FullContact,
                             ] {
                                 ui.selectable_value(
-                                    &mut self.contact_mode,
+                                    &mut contact_mode,
                                     mode,
                                     contact_mode_label(mode),
                                 );
                             }
                         });
                 });
-                if self.contact_mode != prev_mode {
-                    self.rebuild_live_sim();
-                }
+                self.set_contact_mode(contact_mode);
 
                 ui.add_space(6.0);
                 ui.separator();
@@ -685,18 +681,13 @@ impl AnvilApp {
                     if ui.button(play_label).clicked() {
                         if self.live_playing {
                             self.live_playing = false;
-                        } else if self.ensure_live_sim() {
-                            self.live_playing = true;
+                        } else {
+                            self.play_live_sim();
                             ctx.request_repaint();
                         }
                     }
-                    if ui.button("Step").clicked() && self.ensure_live_sim() {
-                        self.live_playing = false;
-                        if let Some(sim) = &mut self.live_sim {
-                            sim.step(1.0 / 60.0);
-                            self.pose_source = PoseSource::LiveSim;
-                            self.render_options.pose_overrides = Some(sim.current_poses());
-                        }
+                    if ui.button("Step").clicked() {
+                        self.step_live_sim();
                     }
                     if ui.button("Reset").clicked() {
                         self.reset_live_sim();
@@ -743,13 +734,14 @@ impl AnvilApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Full Test & Tip Sweep").strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn_text = if self.sim_running {
+                        let running = self.sim_run.is_some();
+                        let btn_text = if running {
                             "Running..."
                         } else {
                             "Run Test"
                         };
                         if ui
-                            .add_enabled(!self.sim_running, egui::Button::new(btn_text))
+                            .add_enabled(!running, egui::Button::new(btn_text))
                             .clicked()
                         {
                             self.start_background_sim_test(&ctx);
@@ -950,9 +942,20 @@ impl AnvilApp {
                     }
                 });
 
-                if let Some(report) = &self.print_report {
+                let outdated = self.print_report_outdated();
+                if let Some((report, _)) = &self.print_report {
                     ui.add_space(6.0);
                     ui.separator();
+                    if outdated {
+                        ui.label(
+                            RichText::new(
+                                "OUTDATED: the design or settings changed. Analyze again.",
+                            )
+                            .small()
+                            .strong()
+                            .color(Color32::from_rgb(251, 191, 36)),
+                        );
+                    }
 
                     let (bed_text, bed_color) = if report.fits_bed {
                         ("FITS BED", Color32::from_rgb(74, 222, 128))
@@ -1188,19 +1191,19 @@ impl AnvilApp {
             );
         }
 
+        let mut clear_all = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("Pins ({})", self.annotations.len())).strong());
             if !self.annotations.is_empty() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Clear All").clicked() {
-                        self.annotations.clear();
-                        self.sync_annotations_to_bridge();
+                        clear_all = true;
                     }
                 });
             }
         });
 
-        let mut delete_idx: Option<usize> = None;
+        let mut delete_id: Option<u64> = None;
         for (idx, ann) in self.annotations.iter().enumerate() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1214,7 +1217,7 @@ impl AnvilApp {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Delete").clicked() {
-                            delete_idx = Some(idx);
+                            delete_id = Some(ann.id);
                         }
                     });
                 });
@@ -1229,9 +1232,10 @@ impl AnvilApp {
                 );
             });
         }
-        if let Some(idx) = delete_idx {
-            self.annotations.remove(idx);
-            self.sync_annotations_to_bridge();
+        if clear_all {
+            self.sync_annotations_to_bridge(Vec::clear);
+        } else if let Some(id) = delete_id {
+            self.sync_annotations_to_bridge(|annotations| annotations.retain(|a| a.id != id));
         }
     }
 
@@ -1265,6 +1269,7 @@ impl AnvilApp {
         };
         let mut keep_open = true;
         let mut action: Option<DialogAction> = None;
+        let error = self.dialog_error.as_deref();
 
         match &mut dialog {
             FileDialogState::OpenFile { path } => {
@@ -1275,9 +1280,10 @@ impl AnvilApp {
                     .show(ctx, |ui| {
                         ui.label("Path to `.js` script:");
                         ui.add(egui::TextEdit::singleline(path).desired_width(360.0));
+                        draw_dialog_error(ui, error);
                         ui.horizontal(|ui| {
                             if ui.button("Open").clicked() {
-                                action = Some(DialogAction::Open(PathBuf::from(path.trim())));
+                                action = Some(DialogAction::Submit);
                             }
                             if ui.button("Cancel").clicked() {
                                 action = Some(DialogAction::Close);
@@ -1293,9 +1299,10 @@ impl AnvilApp {
                     .show(ctx, |ui| {
                         ui.label("Destination `.js` path:");
                         ui.add(egui::TextEdit::singleline(path).desired_width(360.0));
+                        draw_dialog_error(ui, error);
                         ui.horizontal(|ui| {
                             if ui.button("Save").clicked() {
-                                action = Some(DialogAction::Save(PathBuf::from(path.trim())));
+                                action = Some(DialogAction::Submit);
                             }
                             if ui.button("Cancel").clicked() {
                                 action = Some(DialogAction::Close);
@@ -1320,13 +1327,10 @@ impl AnvilApp {
                         ui.label("Output path:");
                         ui.add(egui::TextEdit::singleline(path).desired_width(360.0));
                         ui.checkbox(include_payloads, "Include non-printable payloads");
+                        draw_dialog_error(ui, error);
                         ui.horizontal(|ui| {
                             if ui.button("Export").clicked() {
-                                action = Some(DialogAction::Export {
-                                    path: PathBuf::from(path.trim()),
-                                    format: *format,
-                                    include_payloads: *include_payloads,
-                                });
+                                action = Some(DialogAction::Submit);
                             }
                             if ui.button("Cancel").clicked() {
                                 action = Some(DialogAction::Close);
@@ -1337,29 +1341,57 @@ impl AnvilApp {
         }
 
         match action {
-            Some(DialogAction::Open(path)) => self.open_script_file(path),
-            Some(DialogAction::Save(path)) => self.save_script_file(path),
-            Some(DialogAction::Export {
-                path,
-                format,
-                include_payloads,
-            }) => self.export_to_path(path, format, include_payloads),
-            Some(DialogAction::Close) => {}
+            Some(DialogAction::Submit) => self.submit_dialog(dialog),
             None if keep_open => self.dialog = Some(dialog),
-            None => {}
+            Some(DialogAction::Close) | None => {}
+        }
+    }
+
+    /// Performs the action of a dialog. On failure the dialog stays open with what was entered.
+    pub(crate) fn submit_dialog(&mut self, dialog: FileDialogState) {
+        let result = match &dialog {
+            FileDialogState::OpenFile { path } => self.open_script_file(&user_path(path)),
+            FileDialogState::SaveFile { path } => self.save_script_file(&user_path(path)),
+            FileDialogState::Export {
+                format,
+                path,
+                include_payloads,
+            } => self.export_to_path(&user_path(path), *format, *include_payloads),
+        };
+        match result {
+            Ok(message) => self.set_status(message, false),
+            Err(message) => {
+                self.dialog = Some(dialog);
+                self.dialog_error = Some(message);
+            }
         }
     }
 }
 
 enum DialogAction {
-    Open(PathBuf),
-    Save(PathBuf),
-    Export {
-        path: PathBuf,
-        format: ExportFormat,
-        include_payloads: bool,
-    },
+    Submit,
     Close,
+}
+
+/// The path that a user typed, with `~` for their home directory.
+fn user_path(typed: &str) -> PathBuf {
+    expand_home(typed.trim(), std::env::home_dir())
+}
+
+fn expand_home(path: &str, home: Option<PathBuf>) -> PathBuf {
+    match (path.strip_prefix('~'), home) {
+        (Some(""), Some(home)) => home,
+        (Some(rest), Some(home)) if rest.starts_with('/') => {
+            home.join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(path),
+    }
+}
+
+fn draw_dialog_error(ui: &mut egui::Ui, error: Option<&str>) {
+    if let Some(error) = error {
+        draw_error_banner(ui, error);
+    }
 }
 
 fn contact_mode_label(mode: ContactMode) -> &'static str {
@@ -1399,4 +1431,22 @@ fn draw_error_banner(ui: &mut egui::Ui, message: &str) {
                     .color(Color32::from_rgb(254, 202, 202)),
             );
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_paths_expand_the_home_directory() {
+        let home = || Some(PathBuf::from("/home/me"));
+        let expand = |path: &str| expand_home(path, home());
+        assert_eq!(expand("~/cad/a.js"), PathBuf::from("/home/me/cad/a.js"));
+        assert_eq!(expand("~//a.js"), PathBuf::from("/home/me/a.js"));
+        assert_eq!(expand("~"), PathBuf::from("/home/me"));
+        assert_eq!(expand("/tmp/~/a.js"), PathBuf::from("/tmp/~/a.js"));
+        assert_eq!(expand("a~.js"), PathBuf::from("a~.js"));
+        assert_eq!(expand("~other/a.js"), PathBuf::from("~other/a.js"));
+        assert_eq!(expand_home("~/a.js", None), PathBuf::from("~/a.js"));
+    }
 }

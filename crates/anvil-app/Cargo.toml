@@ -21,6 +21,5 @@ glam.workspace = true
 eframe.workspace = true
 tokio.workspace = true
 clap.workspace = true
-tiny_http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

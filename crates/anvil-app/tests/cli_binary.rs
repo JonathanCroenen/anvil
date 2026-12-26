@@ -105,3 +105,57 @@ fn binary_render_and_export_write_valid_artifacts() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn binary_check_fails_for_designs_that_cannot_be_printed_as_is() {
+    let dir = temp_dir("check_exit");
+    let stand = example_path("phone_stand.js");
+    let overlapping = dir.join("overlapping.js");
+    std::fs::write(
+        &overlapping,
+        r#"assembly("o").part("a", box(10, 10, 10)).part("b", box(10, 10, 10).translate(5, 0, 0));"#,
+    )
+    .unwrap();
+
+    for args in [
+        vec!["check", stand.to_str().unwrap(), "--bed", "50,50,50"],
+        vec!["check", overlapping.to_str().unwrap()],
+    ] {
+        let text = Command::new(anvil_bin()).args(&args).output().unwrap();
+        assert_eq!(text.status.code(), Some(1), "{args:?}");
+        assert!(!text.stdout.is_empty(), "the report is still printed");
+
+        let json = Command::new(anvil_bin())
+            .args(&args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(json.status.code(), Some(1), "{args:?}");
+        let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        assert!(!report["warnings"].as_array().unwrap().is_empty());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn binary_rejects_unknown_params_and_out_of_range_settings() {
+    let stand = example_path("phone_stand.js");
+    let stand = stand.to_str().unwrap();
+    for (args, reason) in [
+        (vec!["check", stand, "--param", "widht=80"], "widht"),
+        (vec!["sim", stand, "--param", "widht=80"], "widht"),
+        (vec!["check", stand, "--nozzle", "-1"], "greater than 0"),
+        (vec!["check", stand, "--overhang", "120"], "below 90"),
+        (vec!["check", stand, "--clearance", "NaN"], "finite"),
+        (
+            vec!["render", stand, "--out", "/dev/null", "--section-offset", "5"],
+            "--section-axis",
+        ),
+    ] {
+        let out = Command::new(anvil_bin()).args(&args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(stderr.contains(reason), "{args:?}: {stderr}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+}

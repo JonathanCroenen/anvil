@@ -1,16 +1,21 @@
 //! Localhost HTTP/JSON bridge server shared with `anvil mcp`.
 
+use crate::http::{HttpServer, Limits, Request, Response};
 use anvil_core::ipc::BridgeStateSnapshot;
-use anvil_core::{Annotation, Assembly, BridgeCommand, BridgeResponse, ParamOverrides, SimResult};
+use anvil_core::{
+    Annotation, Assembly, BridgeCommand, BridgeResponse, ParamOverrides, SimResult,
+    design_fingerprint, script_fingerprint,
+};
 use anyhow::{Result, anyhow};
 use eframe::egui;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread;
 use std::time::Instant;
-use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
-/// State shared between the GUI and the background localhost HTTP bridge thread.
+/// Evaluations of an `UpdateParams` command before it gives up on a design that keeps changing.
+const UPDATE_ATTEMPTS: usize = 3;
+
+/// State shared between the GUI and the background localhost HTTP bridge threads.
 pub struct BridgeSharedState {
     pub script: String,
     pub params: ParamOverrides,
@@ -50,126 +55,149 @@ impl BridgeSharedState {
         self.egui_ctx = Some(ctx);
     }
 
-    pub fn request_repaint(&self) {
+    /// Installs an evaluated design and drops the simulation result of the previous one.
+    pub fn replace_design(
+        &mut self,
+        script: String,
+        params: ParamOverrides,
+        assembly: Arc<Assembly>,
+    ) {
+        self.script = script;
+        self.params = params;
+        self.assembly = assembly;
+        self.assembly_rev = self.assembly_rev.wrapping_add(1);
+        self.set_sim_result(None);
+    }
+
+    pub fn set_sim_result(&mut self, result: Option<SimResult>) {
+        self.sim_result = result;
+        self.sim_rev = self.sim_rev.wrapping_add(1);
+    }
+
+    pub fn edit_annotations(&mut self, edit: impl FnOnce(&mut Vec<Annotation>)) {
+        edit(&mut self.annotations);
+        self.annotations_rev = self.annotations_rev.wrapping_add(1);
+    }
+
+    /// Notes a command that MCP applied and wakes the GUI to show it.
+    fn record_mcp_event(&mut self, event: &str) {
+        self.last_mcp_event = Some(event.into());
+        self.last_mcp_update = Some(Instant::now());
         if let Some(ctx) = &self.egui_ctx {
             ctx.request_repaint();
         }
     }
 }
 
+/// Whether `new` is another design rather than an edited version of `old`: it has another name, or
+/// no part in common.
+pub fn is_different_design(old: &Assembly, new: &Assembly) -> bool {
+    old.name != new.name || !new.parts.iter().any(|p| old.part_by_name(&p.name).is_some())
+}
+
 /// Background localhost HTTP server accepting commands from `anvil mcp`.
 pub struct BridgeServer {
-    port: u16,
-    shutdown: Arc<AtomicBool>,
-    server: Arc<Server>,
-    worker: Option<JoinHandle<()>>,
+    http: HttpServer,
 }
+
+/// A command and where to send its outcome.
+type Job = (BridgeCommand, mpsc::Sender<BridgeResponse>);
 
 impl BridgeServer {
     /// Starts listening on `127.0.0.1:<port>`. Passing port `0` binds an ephemeral port.
     pub fn start(port: u16, shared: Arc<Mutex<BridgeSharedState>>) -> Result<Self> {
-        let server = Server::http(("127.0.0.1", port))
-            .map_err(|err| anyhow!("failed to bind bridge on 127.0.0.1:{port}: {err}"))?;
-        let actual_port = server
-            .server_addr()
-            .to_ip()
-            .map_or(port, |addr| addr.port());
-        let server = Arc::new(server);
-        let shutdown = Arc::new(AtomicBool::new(false));
+        Self::start_with_limits(port, shared, Limits::default())
+    }
 
-        let worker_server = Arc::clone(&server);
-        let worker_shutdown = Arc::clone(&shutdown);
-        let worker = thread::Builder::new()
-            .name(format!("anvil-bridge-{actual_port}"))
-            .spawn(move || serve_loop(&worker_server, &worker_shutdown, &shared))
+    fn start_with_limits(
+        port: u16,
+        shared: Arc<Mutex<BridgeSharedState>>,
+        limits: Limits,
+    ) -> Result<Self> {
+        // Commands run one by one, in the order in which their requests were completed. The thread
+        // ends with the last sender, which the connection handler owns.
+        let (jobs, queue) = mpsc::channel::<Job>();
+        let http = HttpServer::start(port, limits, move |request| route(request, &jobs))
+            .map_err(|err| anyhow!("failed to start bridge on 127.0.0.1:{port}: {err}"))?;
+        thread::Builder::new()
+            .name(format!("anvil-bridge-{}", http.port()))
+            .spawn(move || {
+                for (cmd, reply) in queue {
+                    let _ = reply.send(handle_command(&shared, cmd));
+                }
+            })
             .map_err(|err| anyhow!("failed to spawn bridge thread: {err}"))?;
 
-        tracing::info!(port = actual_port, "bridge server listening");
-        Ok(Self {
-            port: actual_port,
-            shutdown,
-            server,
-            worker: Some(worker),
-        })
+        tracing::info!(port = http.port(), "bridge server listening");
+        Ok(Self { http })
     }
 
     pub fn port(&self) -> u16 {
-        self.port
+        self.http.port()
     }
 }
 
-impl Drop for BridgeServer {
-    fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        self.server.unblock();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+fn route(request: &mut Request<'_>, jobs: &mpsc::Sender<Job>) -> Response {
+    match (request.method(), request.path()) {
+        ("GET", "/health") => Response::json(200, r#"{"status":"ok"}"#),
+        ("POST", "/command") => receive_command(request, jobs).unwrap_or_else(|refusal| refusal),
+        (method, path) => Response::error(404, format!("unknown route {method} {path}")),
     }
 }
 
-fn serve_loop(server: &Server, shutdown: &AtomicBool, shared: &Arc<Mutex<BridgeSharedState>>) {
-    loop {
-        if shutdown.load(Ordering::Acquire) {
-            break;
-        }
-        let request = match server.recv() {
-            Ok(req) => req,
-            Err(_) => break,
+fn receive_command(
+    request: &mut Request<'_>,
+    jobs: &mpsc::Sender<Job>,
+) -> Result<Response, Response> {
+    refuse_web_pages(request)?;
+    let body = request.read_body()?;
+    let cmd: BridgeCommand = serde_json::from_slice(&body)
+        .map_err(|err| Response::error(400, format!("invalid bridge command JSON: {err}")))?;
+
+    let unavailable = || Response::error(500, "the bridge could not run the command");
+    let (reply, outcome) = mpsc::channel();
+    jobs.send((cmd, reply)).map_err(|_| unavailable())?;
+    let outcome = outcome.recv().map_err(|_| unavailable())?;
+    let body = serde_json::to_string(&outcome)
+        .map_err(|err| Response::error(500, format!("failed to serialize the response: {err}")))?;
+    Ok(Response::json(200, body))
+}
+
+/// Refuses requests that a web page in the user's browser could have sent.
+///
+/// Browsers add `Origin` to cross-origin POSTs, ask for permission before sending JSON, and name
+/// the page's own domain in `Host` when that domain is rebound to a loopback address.
+fn refuse_web_pages(request: &Request<'_>) -> Result<(), Response> {
+    if request.headers("Origin").next().is_some() {
+        return Err(Response::error(403, "requests from web pages are refused"));
+    }
+    if !request.headers("Host").all(is_loopback_host) {
+        return Err(Response::error(403, "the Host header must name this machine"));
+    }
+    let mut content_types = request.headers("Content-Type").peekable();
+    if content_types.peek().is_none() || !content_types.all(is_json) {
+        return Err(Response::error(415, "the Content-Type must be application/json"));
+    }
+    Ok(())
+}
+
+fn is_json(content_type: &str) -> bool {
+    let media_type = content_type.split(';').next().unwrap_or_default().trim();
+    media_type.eq_ignore_ascii_case("application/json")
+}
+
+/// Whether a `Host` header names a loopback host, with or without a port.
+fn is_loopback_host(host: &str) -> bool {
+    ["localhost", "127.0.0.1", "[::1]"].iter().any(|name| {
+        let (Some(start), Some(rest)) = (host.get(..name.len()), host.get(name.len()..)) else {
+            return false;
         };
-        if shutdown.load(Ordering::Acquire) {
-            let _ = respond_json(
-                request,
-                503,
-                &BridgeResponse::Error {
-                    message: "bridge shutting down".into(),
-                },
-            );
-            break;
-        }
-        handle_request(request, shared);
-    }
-}
-
-fn handle_request(mut request: Request, shared: &Arc<Mutex<BridgeSharedState>>) {
-    let url = request.url().split('?').next().unwrap_or("");
-    match (request.method(), url) {
-        (&Method::Get, "/health") => {
-            let _ = respond_raw_json(request, 200, r#"{"status":"ok"}"#.to_owned());
-        }
-        (&Method::Post, "/command") => {
-            let mut body = String::new();
-            if let Err(err) = request.as_reader().read_to_string(&mut body) {
-                let _ = respond_json(
-                    request,
-                    400,
-                    &BridgeResponse::Error {
-                        message: format!("failed to read request body: {err}"),
-                    },
-                );
-                return;
-            }
-            let cmd: BridgeCommand = match serde_json::from_str(&body) {
-                Ok(cmd) => cmd,
-                Err(err) => {
-                    let _ = respond_json(
-                        request,
-                        400,
-                        &BridgeResponse::Error {
-                            message: format!("invalid bridge command JSON: {err}"),
-                        },
-                    );
-                    return;
-                }
-            };
-            let response = handle_command(shared, cmd);
-            let _ = respond_json(request, 200, &response);
-        }
-        _ => {
-            let message = format!("unknown route {} {}", request.method(), request.url());
-            let _ = respond_json(request, 404, &BridgeResponse::Error { message });
-        }
-    }
+        let port_ok = rest.is_empty()
+            || rest
+                .strip_prefix(':')
+                .is_some_and(|port| port.parse::<u16>().is_ok());
+        start.eq_ignore_ascii_case(name) && port_ok
+    })
 }
 
 /// Processes a single [`BridgeCommand`] against the shared GUI state.
@@ -177,120 +205,143 @@ pub fn handle_command(
     shared: &Arc<Mutex<BridgeSharedState>>,
     cmd: BridgeCommand,
 ) -> BridgeResponse {
-    match cmd {
-        BridgeCommand::Ping => BridgeResponse::Ok {
-            message: Some("pong".into()),
-            state: None,
-        },
-        BridgeCommand::SetScript { script, params } => {
-            let assembly = match anvil_cad::evaluate_script(&script, &params) {
-                Ok(assembly) => Arc::new(assembly),
-                Err(err) => {
-                    return BridgeResponse::Error {
-                        message: format!("{err:#}"),
-                    };
-                }
-            };
-            let mut state = lock_state(shared);
-            state.script = script;
-            state.params = params;
-            state.assembly = assembly;
-            state.sim_result = None;
-            state.assembly_rev = state.assembly_rev.wrapping_add(1);
-            state.sim_rev = state.sim_rev.wrapping_add(1);
-            state.last_mcp_event = Some("SetScript".into());
-            state.last_mcp_update = Some(Instant::now());
-            state.request_repaint();
-            BridgeResponse::Ok {
-                message: Some("script evaluated and applied".into()),
-                state: None,
-            }
-        }
-        BridgeCommand::UpdateParams { params, .. } => {
-            let (script, mut merged_params) = {
-                let state = lock_state(shared);
-                (state.script.clone(), state.params.clone())
-            };
-            for (k, v) in params {
-                merged_params.insert(k, v);
-            }
-            let assembly = match anvil_cad::evaluate_script(&script, &merged_params) {
-                Ok(assembly) => Arc::new(assembly),
-                Err(err) => {
-                    return BridgeResponse::Error {
-                        message: format!("{err:#}"),
-                    };
-                }
-            };
-            let mut state = lock_state(shared);
-            state.params = merged_params;
-            state.assembly = assembly;
-            state.sim_result = None;
-            state.assembly_rev = state.assembly_rev.wrapping_add(1);
-            state.sim_rev = state.sim_rev.wrapping_add(1);
-            state.last_mcp_event = Some("UpdateParams".into());
-            state.last_mcp_update = Some(Instant::now());
-            state.request_repaint();
-            BridgeResponse::Ok {
-                message: Some("parameters updated".into()),
-                state: None,
-            }
-        }
+    let outcome = match cmd {
+        BridgeCommand::Ping => Ok("pong"),
+        BridgeCommand::SetScript { script, params } => set_script(shared, script, params),
+        BridgeCommand::UpdateParams {
+            params,
+            expected_script_hash,
+        } => update_params(
+            shared,
+            &params,
+            expected_script_hash.as_deref(),
+            anvil_cad::evaluate_script,
+        ),
         BridgeCommand::GetState => {
             let state = lock_state(shared);
-            let snapshot = BridgeStateSnapshot {
-                script: state.script.clone(),
-                params: state.params.clone(),
-                annotations: state.annotations.clone(),
-            };
-            BridgeResponse::Ok {
+            return BridgeResponse::Ok {
                 message: None,
-                state: Some(snapshot),
-            }
+                state: Some(BridgeStateSnapshot {
+                    script: state.script.clone(),
+                    params: state.params.clone(),
+                    annotations: state.annotations.clone(),
+                }),
+            };
         }
-        BridgeCommand::SetSimResult { result, .. } => {
-            let mut state = lock_state(shared);
-            state.sim_result = Some(result);
-            state.sim_rev = state.sim_rev.wrapping_add(1);
-            state.last_mcp_event = Some("SetSimResult".into());
-            state.last_mcp_update = Some(Instant::now());
-            state.request_repaint();
-            BridgeResponse::Ok {
-                message: Some("simulation result loaded".into()),
-                state: None,
-            }
-        }
+        BridgeCommand::SetSimResult {
+            result,
+            expected_design_hash,
+        } => set_sim_result(shared, result, expected_design_hash.as_deref()),
         BridgeCommand::ClearAnnotations => {
             let mut state = lock_state(shared);
-            state.annotations.clear();
-            state.annotations_rev = state.annotations_rev.wrapping_add(1);
-            state.last_mcp_event = Some("ClearAnnotations".into());
-            state.last_mcp_update = Some(Instant::now());
-            state.request_repaint();
-            BridgeResponse::Ok {
-                message: Some("annotations cleared".into()),
-                state: None,
-            }
+            state.edit_annotations(Vec::clear);
+            state.record_mcp_event("ClearAnnotations");
+            Ok("annotations cleared")
+        }
+    };
+    match outcome {
+        Ok(message) => BridgeResponse::Ok {
+            message: Some(message.into()),
+            state: None,
+        },
+        Err(err) => BridgeResponse::Error {
+            message: format!("{err:#}"),
+        },
+    }
+}
+
+fn set_script(
+    shared: &Mutex<BridgeSharedState>,
+    script: String,
+    params: ParamOverrides,
+) -> Result<&'static str> {
+    let assembly = Arc::new(anvil_cad::evaluate_script(&script, &params)?);
+    let mut state = lock_state(shared);
+    if is_different_design(&state.assembly, &assembly) {
+        state.edit_annotations(Vec::clear);
+    }
+    state.replace_design(script, params, assembly);
+    state.record_mcp_event("SetScript");
+    Ok("script evaluated and applied")
+}
+
+/// Merges `params` into the current overrides.
+///
+/// The script is evaluated without holding the lock, so the outcome is only applied while the
+/// design is still the one that was evaluated. A design whose parameters changed in the meantime is
+/// evaluated again with both changes.
+fn update_params(
+    shared: &Mutex<BridgeSharedState>,
+    params: &ParamOverrides,
+    expected_script_hash: Option<&str>,
+    evaluate: impl Fn(&str, &ParamOverrides) -> Result<Assembly>,
+) -> Result<&'static str> {
+    for _ in 0..UPDATE_ATTEMPTS {
+        let (script, mut merged, snapshot_rev) = {
+            let state = lock_state(shared);
+            (
+                state.script.clone(),
+                state.params.clone(),
+                state.assembly_rev,
+            )
+        };
+        if expected_script_hash.is_some_and(|hash| hash != script_fingerprint(&script)) {
+            return Err(anyhow!(
+                "the GUI shows another script than the one these parameters belong to"
+            ));
+        }
+        merged.extend(params.iter().map(|(name, &value)| (name.clone(), value)));
+        let assembly = Arc::new(evaluate(&script, &merged)?);
+
+        let mut state = lock_state(shared);
+        if state.assembly_rev == snapshot_rev {
+            state.replace_design(script, merged, assembly);
+            state.record_mcp_event("UpdateParams");
+            return Ok("parameters updated");
+        }
+        if state.script != script {
+            return Err(anyhow!(
+                "the script was replaced in the GUI while the parameters were being applied"
+            ));
         }
     }
+    Err(anyhow!(
+        "the design kept changing in the GUI while the parameters were being applied"
+    ))
 }
 
-pub fn lock_state(shared: &Arc<Mutex<BridgeSharedState>>) -> std::sync::MutexGuard<'_, BridgeSharedState> {
-    shared.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn respond_json(request: Request, status: u16, payload: &BridgeResponse) -> std::io::Result<()> {
-    let body = serde_json::to_string(payload)
-        .unwrap_or_else(|_| r#"{"status":"error","message":"serialization failed"}"#.to_owned());
-    respond_raw_json(request, status, body)
-}
-
-fn respond_raw_json(request: Request, status: u16, body: String) -> std::io::Result<()> {
-    let mut response = Response::from_string(body).with_status_code(StatusCode(status));
-    if let Ok(header) = Header::from_bytes("Content-Type", "application/json") {
-        response = response.with_header(header);
+fn set_sim_result(
+    shared: &Mutex<BridgeSharedState>,
+    result: SimResult,
+    expected_design_hash: Option<&str>,
+) -> Result<&'static str> {
+    let mut state = lock_state(shared);
+    if expected_design_hash
+        .is_some_and(|hash| hash != design_fingerprint(&state.script, &state.params))
+    {
+        return Err(anyhow!(
+            "the GUI shows another design than the one that was simulated"
+        ));
     }
-    request.respond(response)
+    let parts = &result.part_summaries;
+    if !parts.is_empty()
+        && !parts
+            .iter()
+            .any(|p| state.assembly.part_by_name(&p.name).is_some())
+    {
+        return Err(anyhow!(
+            "the simulation result has no part in common with the design in the GUI"
+        ));
+    }
+    state.set_sim_result(Some(result));
+    state.record_mcp_event("SetSimResult");
+    Ok("simulation result loaded")
+}
+
+pub fn lock_state(
+    shared: &Mutex<BridgeSharedState>,
+) -> std::sync::MutexGuard<'_, BridgeSharedState> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -301,6 +352,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::{Read, Write};
     use std::net::TcpStream;
+    use std::time::Duration;
 
     fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect bridge");
@@ -495,5 +547,346 @@ mod tests {
         assert_eq!(status, 404);
 
         drop(server);
+    }
+
+    const PLATE_JS: &str = r#"
+        const w = param("w", 20, { min: 10, max: 50 });
+        const h = param("h", 5, { min: 1, max: 9 });
+        assembly("plate").part("body", box(w, 20, h));
+    "#;
+    const POST_JS: &str = r#"
+        const w = param("w", 7, { min: 1, max: 50 });
+        assembly("post").part("pillar", box(w, w, 90));
+    "#;
+
+    fn shared_design(script: &str) -> Arc<Mutex<BridgeSharedState>> {
+        let params = ParamOverrides::new();
+        let assembly = Arc::new(anvil_cad::evaluate_script(script, &params).unwrap());
+        let state = BridgeSharedState::new(script.to_owned(), params, assembly);
+        Arc::new(Mutex::new(state))
+    }
+
+    fn overrides(values: &[(&str, f64)]) -> ParamOverrides {
+        values.iter().map(|&(k, v)| (k.to_owned(), v)).collect()
+    }
+
+    fn sim_result(parts: &[&str]) -> SimResult {
+        SimResult {
+            test_name: "t".into(),
+            duration_s: 1.0,
+            contact_mode: ContactMode::Hybrid,
+            passed: true,
+            summary: "ok".into(),
+            part_summaries: parts
+                .iter()
+                .map(|name| anvil_core::PartMotionSummary {
+                    name: (*name).into(),
+                    max_tilt_deg: 0.0,
+                    max_displacement_mm: 0.0,
+                    total_rotation_deg: 0.0,
+                    final_pose: anvil_core::Pose::default(),
+                    tipped: false,
+                })
+                .collect(),
+            tip_sweep: Vec::new(),
+            interference_events: Vec::new(),
+            min_observed_clearance_mm: None,
+            keyframes: Vec::new(),
+        }
+    }
+
+    fn is_ok(response: &BridgeResponse) -> bool {
+        matches!(response, BridgeResponse::Ok { .. })
+    }
+
+    /// The displayed assembly must be what the displayed script and parameters produce.
+    fn assert_consistent(state: &BridgeSharedState) {
+        let expected = anvil_cad::evaluate_script(&state.script, &state.params).unwrap();
+        assert_eq!(state.assembly.name, expected.name);
+        assert_eq!(
+            state.assembly.parts[0].stats.size_mm,
+            expected.parts[0].stats.size_mm
+        );
+    }
+
+    /// Sends `request` as it is and returns the status of the response.
+    fn raw_status(port: u16, request: &str) -> u16 {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response.split(' ').nth(1).unwrap().parse().unwrap()
+    }
+
+    /// Status of a Ping with the given headers instead of the usual ones.
+    fn ping_status(port: u16, headers: &[&str]) -> u16 {
+        let body = r#"{"cmd":"ping"}"#;
+        let headers: String = headers.iter().map(|h| format!("{h}\r\n")).collect();
+        let length = body.len();
+        raw_status(
+            port,
+            &format!("POST /command HTTP/1.1\r\n{headers}Content-Length: {length}\r\n\r\n{body}"),
+        )
+    }
+
+    #[test]
+    fn web_pages_cannot_send_commands() {
+        let server = BridgeServer::start(0, shared_design(PLATE_JS)).unwrap();
+        let port = server.port();
+        let json = "Content-Type: application/json";
+
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            assert_eq!(ping_status(port, &[json, &format!("Host: {host}")]), 200);
+            let with_port = format!("Host: {host}:{port}");
+            assert_eq!(ping_status(port, &[json, &with_port]), 200);
+        }
+        assert_eq!(ping_status(port, &[json]), 200, "Host is optional");
+        let charset = "content-type: Application/JSON; charset=utf-8";
+        assert_eq!(ping_status(port, &[charset]), 200);
+
+        for origin in ["https://evil.example", "http://localhost:3000", "null"] {
+            let origin = format!("Origin: {origin}");
+            assert_eq!(ping_status(port, &[json, &origin]), 403, "{origin}");
+        }
+        for host in [
+            "evil.example",
+            "evil.example:27842",
+            "localhost.evil.example",
+            "127.0.0.1.evil.example",
+            "127.0.0.1:27842.evil.example",
+            "localhost:evil",
+            "192.168.1.5",
+            "é",
+            "",
+        ] {
+            let host = format!("Host: {host}");
+            assert_eq!(ping_status(port, &[json, &host]), 403, "{host}");
+        }
+        for content_type in [
+            "text/plain",
+            "application/x-www-form-urlencoded",
+            "multipart/form-data",
+            "application/jsonp",
+            "text/plain; application/json",
+        ] {
+            let content_type = format!("Content-Type: {content_type}");
+            assert_eq!(ping_status(port, &[&content_type]), 415, "{content_type}");
+        }
+        assert_eq!(ping_status(port, &[]), 415, "missing Content-Type");
+    }
+
+    #[test]
+    fn refused_requests_do_not_run_the_command() {
+        let shared = shared_design(PLATE_JS);
+        let server = BridgeServer::start(0, Arc::clone(&shared)).unwrap();
+        let body = serde_json::to_string(&BridgeCommand::UpdateParams {
+            params: overrides(&[("w", 40.0)]),
+            expected_script_hash: None,
+        })
+        .unwrap();
+        let request = format!(
+            "POST /command HTTP/1.1\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        assert_eq!(raw_status(server.port(), &request), 403);
+        assert_eq!(lock_state(&shared).assembly_rev, 0);
+    }
+
+    #[test]
+    fn body_length_is_required_and_limited() {
+        let server = BridgeServer::start(0, shared_design(PLATE_JS)).unwrap();
+        let status = |headers: &str| {
+            let request = format!(
+                "POST /command HTTP/1.1\r\nContent-Type: application/json\r\n{headers}\r\n"
+            );
+            raw_status(server.port(), &request)
+        };
+        let started = Instant::now();
+        assert_eq!(status(""), 413);
+        assert_eq!(status("Transfer-Encoding: chunked\r\n"), 413);
+        for length in ["2097153", "9999999999999", "99999999999999999999999999"] {
+            assert_eq!(status(&format!("Content-Length: {length}\r\n")), 413);
+        }
+        assert_eq!(status("Content-Length: -1\r\n"), 400);
+        assert_eq!(status("Content-Length: 5\r\nContent-Length: 6\r\n"), 400);
+        // None of the announced bytes were sent, and the server did not wait for them.
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // A body of the maximum size is read in full.
+        let ping = r#"{"cmd":"ping"}"#;
+        let body = format!("{ping}{}", " ".repeat(2 * 1024 * 1024 - ping.len()));
+        assert_eq!(http_request(server.port(), "POST", "/command", Some(&body)).0, 200);
+    }
+
+    #[test]
+    fn stalled_client_blocks_neither_others_nor_shutdown() {
+        let server = BridgeServer::start(0, shared_design(PLATE_JS)).unwrap();
+        let port = server.port();
+        let mut stalled = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stalled
+            .write_all(
+                b"POST /command HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 5000\r\n\r\n{",
+            )
+            .unwrap();
+        let _silent = TcpStream::connect(("127.0.0.1", port)).unwrap();
+
+        let started = Instant::now();
+        let (status, response) = post_command(port, &BridgeCommand::Ping);
+        assert!(status == 200 && is_ok(&response));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let started = Instant::now();
+        drop(server);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    }
+
+    #[test]
+    fn stalled_clients_are_limited_in_number_and_time() {
+        let limits = Limits {
+            request_timeout: Duration::from_millis(600),
+            max_connections: 2,
+        };
+        let server =
+            BridgeServer::start_with_limits(0, shared_design(PLATE_JS), limits).unwrap();
+        let port = server.port();
+        let mut stalled: Vec<TcpStream> = (0..2)
+            .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
+            .collect();
+        stalled[0].write_all(b"POST /command HTT").unwrap();
+        assert_eq!(raw_status(port, ""), 503);
+
+        let mut response = String::new();
+        stalled[0].read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 408 "), "{response}");
+        drop(stalled);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // A refusal can reach the client as a reset connection instead of a response.
+        let healthy = || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let _ = stream.write_all(b"GET /health HTTP/1.1\r\n\r\n");
+            let mut response = String::new();
+            let _ = stream.read_to_string(&mut response);
+            response.starts_with("HTTP/1.1 200 ")
+        };
+        while !healthy() {
+            assert!(Instant::now() < deadline, "the server never recovered");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn update_params_checks_the_expected_script() {
+        let shared = shared_design(PLATE_JS);
+        let update = |hash: String| {
+            handle_command(
+                &shared,
+                BridgeCommand::UpdateParams {
+                    params: overrides(&[("w", 40.0)]),
+                    expected_script_hash: Some(hash),
+                },
+            )
+        };
+        assert!(!is_ok(&update(script_fingerprint(POST_JS))));
+        assert_eq!(lock_state(&shared).assembly_rev, 0);
+        assert!(lock_state(&shared).params.is_empty());
+
+        assert!(is_ok(&update(script_fingerprint(PLATE_JS))));
+        assert_eq!(lock_state(&shared).params, overrides(&[("w", 40.0)]));
+    }
+
+    /// Replaces the design as the GUI does, while an MCP command is evaluating.
+    fn gui_commits(shared: &Mutex<BridgeSharedState>, script: &str, params: ParamOverrides) {
+        let assembly = Arc::new(anvil_cad::evaluate_script(script, &params).unwrap());
+        lock_state(shared).replace_design(script.to_owned(), params, assembly);
+    }
+
+    #[test]
+    fn update_params_never_pairs_a_new_script_with_an_old_assembly() {
+        let shared = shared_design(PLATE_JS);
+        let outcome = update_params(&shared, &overrides(&[("w", 40.0)]), None, |script, params| {
+            gui_commits(&shared, POST_JS, ParamOverrides::new());
+            anvil_cad::evaluate_script(script, params)
+        });
+        assert!(outcome.is_err());
+        let state = lock_state(&shared);
+        assert_eq!(state.script, POST_JS);
+        assert!(state.params.is_empty());
+        assert_consistent(&state);
+    }
+
+    #[test]
+    fn update_params_merges_with_concurrent_gui_edits() {
+        let shared = shared_design(PLATE_JS);
+        let raced = std::cell::Cell::new(false);
+        let outcome = update_params(&shared, &overrides(&[("w", 40.0)]), None, |script, params| {
+            if !raced.replace(true) {
+                gui_commits(&shared, PLATE_JS, overrides(&[("h", 8.0)]));
+            }
+            anvil_cad::evaluate_script(script, params)
+        });
+        assert!(outcome.is_ok());
+        let state = lock_state(&shared);
+        assert_eq!(state.params, overrides(&[("h", 8.0), ("w", 40.0)]));
+        assert_consistent(&state);
+        drop(state);
+
+        // A design that never holds still is reported instead of overwritten.
+        let outcome = update_params(&shared, &overrides(&[("w", 30.0)]), None, |script, params| {
+            gui_commits(&shared, PLATE_JS, overrides(&[("h", 3.0)]));
+            anvil_cad::evaluate_script(script, params)
+        });
+        assert!(outcome.is_err());
+        assert_eq!(lock_state(&shared).params, overrides(&[("h", 3.0)]));
+    }
+
+    #[test]
+    fn sim_results_of_other_designs_are_rejected() {
+        let shared = shared_design(PLATE_JS);
+        let load = |parts: &[&str], hash: Option<String>| {
+            is_ok(&handle_command(
+                &shared,
+                BridgeCommand::SetSimResult {
+                    result: sim_result(parts),
+                    expected_design_hash: hash,
+                },
+            ))
+        };
+        let design = |values| Some(design_fingerprint(PLATE_JS, &overrides(values)));
+        assert!(!load(&["body"], design(&[("w", 40.0)])));
+        assert!(!load(&["pillar", "lid"], None));
+        assert!(!load(&["pillar"], design(&[])));
+        assert!(lock_state(&shared).sim_result.is_none());
+        assert_eq!(lock_state(&shared).sim_rev, 0);
+
+        assert!(load(&["body"], design(&[])));
+        assert!(load(&["body", "lid"], None));
+        assert!(load(&[], None), "a result without parts cannot be compared");
+    }
+
+    #[test]
+    fn annotations_survive_edits_but_not_another_design() {
+        let shared = shared_design(PLATE_JS);
+        let pin = Annotation {
+            id: 1,
+            part: Some("body".into()),
+            point_mm: [0.0; 3],
+            normal: [0.0, 0.0, 1.0],
+            text: "here".into(),
+        };
+        lock_state(&shared).edit_annotations(|a| a.push(pin));
+        let set_script = |script: String| {
+            let params = ParamOverrides::new();
+            assert!(is_ok(&handle_command(
+                &shared,
+                BridgeCommand::SetScript { script, params },
+            )));
+            lock_state(&shared).annotations.len()
+        };
+        assert_eq!(set_script(PLATE_JS.replace("20, h", "25, h")), 1);
+        let rev = lock_state(&shared).annotations_rev;
+        assert_eq!(set_script(POST_JS.into()), 0);
+        assert_ne!(lock_state(&shared).annotations_rev, rev);
     }
 }

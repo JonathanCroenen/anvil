@@ -1,9 +1,13 @@
 //! 2D viewport overlays projected from 3D world coordinates (pins, measurements, HUD).
 
+use crate::placement::Placement;
 use anvil_core::{Annotation, Assembly};
 use anvil_render::{OrbitCamera, PickHit};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke, Vec2};
 use glam::{Mat4, Vec3};
+
+/// Longest annotation text shown in full next to its pin, in characters.
+const MAX_PREVIEW_CHARS: usize = 28;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewportTool {
@@ -40,6 +44,8 @@ pub struct OverlayData<'a> {
     pub tool: ViewportTool,
     pub active_view_label: &'a str,
     pub assembly: &'a Assembly,
+    /// Where the parts are drawn. Hits and annotations refer to their designed pose.
+    pub placement: &'a Placement,
     pub inspect_hit: Option<&'a PickHit>,
     pub measure_a: Option<&'a PickHit>,
     pub measure_b: Option<&'a PickHit>,
@@ -74,11 +80,21 @@ pub fn project_world_to_screen(world: Vec3, view_proj: Mat4, rect: Rect) -> Opti
 pub fn draw_viewport_overlay(ui: &egui::Ui, data: &OverlayData<'_>) {
     let painter = ui.painter_at(data.rect);
     let vp = data.camera.view_proj(data.rect.aspect_ratio());
+    let project_hit = |hit: &PickHit| {
+        let p = data
+            .placement
+            .place_point(&hit.part_name, Vec3::from(hit.point_mm));
+        project_world_to_screen(p, vp, data.rect)
+    };
 
     // 1. Inspect marker + surface normal tick
     if let Some(hit) = data.inspect_hit {
-        let p = Vec3::from(hit.point_mm);
-        let n = Vec3::from(hit.normal).normalize_or_zero();
+        let part = &hit.part_name;
+        let p = data.placement.place_point(part, Vec3::from(hit.point_mm));
+        let n = data
+            .placement
+            .place_dir(part, Vec3::from(hit.normal))
+            .normalize_or_zero();
         if let Some(screen_p) = project_world_to_screen(p, vp, data.rect) {
             let cyan = Color32::from_rgb(56, 189, 248);
             painter.circle_stroke(screen_p, 6.0, Stroke::new(2.0, cyan));
@@ -92,12 +108,8 @@ pub fn draw_viewport_overlay(ui: &egui::Ui, data: &OverlayData<'_>) {
 
     // 2. Measure A -- B line + distance pill
     let amber = Color32::from_rgb(251, 191, 36);
-    let screen_a = data
-        .measure_a
-        .and_then(|hit| project_world_to_screen(Vec3::from(hit.point_mm), vp, data.rect));
-    let screen_b = data
-        .measure_b
-        .and_then(|hit| project_world_to_screen(Vec3::from(hit.point_mm), vp, data.rect));
+    let screen_a = data.measure_a.and_then(project_hit);
+    let screen_b = data.measure_b.and_then(project_hit);
 
     if let (Some(sa), Some(sb), Some(ha), Some(hb)) =
         (screen_a, screen_b, data.measure_a, data.measure_b)
@@ -123,7 +135,7 @@ pub fn draw_viewport_overlay(ui: &egui::Ui, data: &OverlayData<'_>) {
 
     // 3. Pending annotation candidate pin
     if let Some(hit) = data.pending_annotation
-        && let Some(pos) = project_world_to_screen(Vec3::from(hit.point_mm), vp, data.rect)
+        && let Some(pos) = project_hit(hit)
     {
         let emerald = Color32::from_rgb(52, 211, 153);
         painter.circle_stroke(pos, 10.0, Stroke::new(2.0, emerald));
@@ -133,7 +145,11 @@ pub fn draw_viewport_overlay(ui: &egui::Ui, data: &OverlayData<'_>) {
     // 4. Saved annotation pins
     let pointer = ui.ctx().pointer_hover_pos();
     for (idx, ann) in data.annotations.iter().enumerate() {
-        let Some(pos) = project_world_to_screen(Vec3::from(ann.point_mm), vp, data.rect) else {
+        let designed = Vec3::from(ann.point_mm);
+        let point = ann.part.as_deref().map_or(designed, |part| {
+            data.placement.place_point(part, designed)
+        });
+        let Some(pos) = project_world_to_screen(point, vp, data.rect) else {
             continue;
         };
         let label = format!("{}", idx + 1);
@@ -142,10 +158,10 @@ pub fn draw_viewport_overlay(ui: &egui::Ui, data: &OverlayData<'_>) {
 
         let hovered = pointer.is_some_and(|p| p.distance(pos) <= 14.0);
         if hovered || data.annotations.len() <= 5 {
-            let preview = if ann.text.len() > 28 && !hovered {
-                format!("{}...", &ann.text[..25])
-            } else {
+            let preview = if hovered {
                 ann.text.clone()
+            } else {
+                preview_text(&ann.text)
             };
             draw_pill_label(
                 &painter,
@@ -160,6 +176,15 @@ pub fn draw_viewport_overlay(ui: &egui::Ui, data: &OverlayData<'_>) {
 
     // 5. Bottom-left subtle HUD
     draw_hud(&painter, data);
+}
+
+/// Shortens a long annotation to its first characters.
+fn preview_text(text: &str) -> String {
+    if text.chars().count() <= MAX_PREVIEW_CHARS {
+        return text.to_owned();
+    }
+    let start: String = text.chars().take(MAX_PREVIEW_CHARS - 3).collect();
+    format!("{start}...")
 }
 
 fn draw_pin_badge(painter: &egui::Painter, pos: Pos2, text: &str, fill: Color32, fg: Color32) {
@@ -274,6 +299,19 @@ fn draw_hud(painter: &egui::Painter, data: &OverlayData<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previews_cut_long_text_between_characters() {
+        // Byte 25 is in the middle of a character.
+        let long = "é°–…".repeat(10);
+        assert!(!long.is_char_boundary(25));
+        assert_eq!(preview_text(&long), format!("{}é...", "é°–…".repeat(6)));
+
+        let short = "é°–…".repeat(7);
+        assert_eq!(short.chars().count(), MAX_PREVIEW_CHARS);
+        assert!(short.len() > MAX_PREVIEW_CHARS);
+        assert_eq!(preview_text(&short), short);
+    }
 
     #[test]
     fn projects_camera_target_to_viewport_center() {
