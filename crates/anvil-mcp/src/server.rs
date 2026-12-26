@@ -6,7 +6,8 @@ use crate::images::{self, KeyframePlan, KeyframeSheet, RenderedImage, ViewPlan};
 use crate::requests::*;
 use crate::summary;
 use anvil_core::{
-    Annotation, Assembly, BridgeCommand, ExportFormat, ParamOverrides, SimResult, SimTestDef,
+    Annotation, Assembly, BridgeCommand, DEFAULT_PRINT_SPACING_MM, ExportFormat, ExportLayout,
+    ParamOverrides, SimResult, SimTestDef,
 };
 use anvil_render::OffscreenRenderer;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -25,6 +26,8 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex, RwLock};
 
 const MAX_SCRIPT_BYTES: u64 = 2 * 1024 * 1024;
+/// Shortfall that single-precision geometry may cause in a gap designed to meet `min_clearance_mm`.
+const CLEARANCE_TOLERANCE_MM: f32 = 1.0e-3;
 
 const WORKFLOW: &str = include_str!("workflow.md");
 
@@ -429,8 +432,9 @@ impl AnvilMcpServer {
     /// Renders the design to PNG images.
     #[tool(
         description = "Render the current design. Without arguments, returns one image with \
-                       labeled iso, front, right and top views. Supports explicit cameras, section \
-                       cuts, exploded views, part highlighting and an overhang heatmap.",
+                       labeled iso, front, right and top views. Supports orthographic projection, \
+                       explicit cameras, section cuts, exploded views, part highlighting and an \
+                       overhang heatmap.",
         annotations(
             title = "Render views",
             read_only_hint = false,
@@ -530,7 +534,7 @@ impl AnvilMcpServer {
         let mut image = None;
         match heatmap {
             Some(Ok(png)) => {
-                let views = json!(["diagonally from below", "bottom"]);
+                let views = json!(["underside", "bottom"]);
                 fields.insert("heatmap_views".into(), views);
                 image = Some(png);
             }
@@ -603,7 +607,12 @@ impl AnvilMcpServer {
         } else {
             fields.insert("bridge_synced".into(), false.into());
             let warning = "the design was replaced during this simulation";
-            fields.insert("warnings".into(), json!([warning]));
+            match fields.get_mut("warnings").and_then(Value::as_array_mut) {
+                Some(warnings) => warnings.push(warning.into()),
+                None => {
+                    fields.insert("warnings".into(), json!([warning]));
+                }
+            }
         }
 
         let mut image = None;
@@ -629,7 +638,9 @@ impl AnvilMcpServer {
     /// Writes the design to a mesh file.
     #[tool(
         description = "Export the current design for slicing, as .3mf (keeps parts, names and \
-                       colors) or .stl (one merged mesh). An existing file is overwritten.",
+                       colors) or .stl (one merged mesh). Use `layout: \"print\"` to drop all \
+                       parts flat onto Z = 0 and pack them side-by-side. An existing file is \
+                       overwritten.",
         annotations(
             title = "Export model",
             destructive_hint = true,
@@ -643,8 +654,13 @@ impl AnvilMcpServer {
     ) -> ToolResult {
         let (path, format) = export_path(&request.path, request.format)?;
         let include_payloads = request.include_payloads.unwrap_or(false);
+        let layout = request.layout.unwrap_or_default();
+        let spacing_mm = part_spacing(request.part_spacing_mm)?;
         let assembly = self.assembly().await?;
-        let fields = blocking(move || export(&assembly, path, format, include_payloads)).await?;
+        let fields = blocking(move || {
+            export(&assembly, path, format, include_payloads, layout, spacing_mm)
+        })
+        .await?;
         Ok(success(fields, []))
     }
 }
@@ -796,7 +812,7 @@ fn measure_pair(
     let mut pair = anvil_sim::measure_between_parts(assembly, a, b)?;
     // The measurement rates gaps against a clearance of its own.
     if pair.status != "intersecting" {
-        let tight = pair.signed_distance_mm < min_clearance;
+        let tight = pair.signed_distance_mm < min_clearance - CLEARANCE_TOLERANCE_MM;
         pair.status = if tight { "tight" } else { "ok" }.into();
     }
     let parts: Vec<Value> = [a, b]
@@ -840,6 +856,8 @@ fn export(
     path: PathBuf,
     format: ExportFormat,
     include_payloads: bool,
+    layout: ExportLayout,
+    spacing_mm: f32,
 ) -> Result<Map<String, Value>> {
     let parts: Vec<_> = assembly
         .parts
@@ -850,10 +868,18 @@ fn export(
         !parts.is_empty(),
         "there is nothing to export: all parts are payloads, which include_payloads would add"
     );
-    let bytes = anvil_core::export_assembly(assembly, &path, format, include_payloads)?;
+    let bytes = anvil_core::export_assembly_with_layout(
+        assembly,
+        &path,
+        format,
+        include_payloads,
+        layout,
+        spacing_mm,
+    )?;
     Ok(Map::from_iter([
         ("path".to_string(), path.display().to_string().into()),
         ("format".to_string(), json!(format)),
+        ("layout".to_string(), json!(layout)),
         ("bytes_written".to_string(), json!(bytes)),
         ("part_count".to_string(), json!(parts.len())),
         (
@@ -913,6 +939,15 @@ fn min_clearance(value: Option<f32>) -> Result<f32> {
     ensure!(
         value.is_finite() && value >= 0.0,
         "min_clearance_mm must be at least 0, got {value}"
+    );
+    Ok(value)
+}
+
+fn part_spacing(value: Option<f32>) -> Result<f32> {
+    let value = value.unwrap_or(DEFAULT_PRINT_SPACING_MM);
+    ensure!(
+        value.is_finite() && value >= 0.0,
+        "part_spacing_mm must be a finite number at least 0, got {value}"
     );
     Ok(value)
 }

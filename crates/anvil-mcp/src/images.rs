@@ -2,7 +2,7 @@
 
 use crate::requests::{CustomCamera, RenderViewsRequest, RunSimulationRequest};
 use crate::sheet::{Frame, Grid, stitch};
-use anvil_core::{Aabb3, Assembly, SimKeyframe};
+use anvil_core::{Aabb3, Assembly, DEFAULT_PRINT_SPACING_MM, SimKeyframe};
 use anvil_render::{OffscreenRenderer, OrbitCamera, RenderOptions, ViewPreset, visible_bounds};
 use anyhow::{Context, Result, bail, ensure};
 use std::ops::RangeInclusive;
@@ -56,6 +56,7 @@ impl ViewPlan {
         let options = RenderOptions {
             width,
             height,
+            orthographic: request.orthographic.unwrap_or(false),
             section_plane: request.section_plane,
             explode_factor: non_negative("explode_factor", request.explode_factor.unwrap_or(0.0))?,
             show_grid: request.show_grid.unwrap_or(defaults.show_grid),
@@ -134,12 +135,18 @@ impl ViewPlan {
 }
 
 /// Overhangs of the printed parts from diagonally below and from straight below.
+///
+/// Multi-part assemblies are laid out flat on `Z = 0` spaced apart so lower parts do not hide
+/// upper parts' undersides.
 pub fn overhang_heatmap(
     renderer: &OffscreenRenderer,
     assembly: &Assembly,
     overhang_angle_deg: f32,
 ) -> Result<Vec<u8>> {
     let grid = Grid::for_count(2);
+    let pose_overrides = (assembly.printable_parts().count() > 1).then(|| {
+        anvil_core::compute_print_layout_poses(assembly, false, DEFAULT_PRINT_SPACING_MM)
+    });
     let options = RenderOptions {
         width: DEFAULT_WIDTH,
         height: grid.default_height(DEFAULT_WIDTH),
@@ -147,6 +154,7 @@ pub fn overhang_heatmap(
         overhang_angle_deg,
         show_payloads: false,
         show_grid: false,
+        pose_overrides,
         ..RenderOptions::default()
     };
     let [width, height] = grid.cell_size([options.width, options.height]);
@@ -156,8 +164,11 @@ pub fn overhang_heatmap(
     };
     let bounds = visible_bounds(assembly, &options);
     camera.fit_bounds_to_aspect(&bounds, width as f32 / height as f32);
-    let views = [fixed_view(&camera), ViewPreset::Bottom];
-    renderer.render_contact_sheet(assembly, &views, &options)
+    let views = [
+        (fixed_view(&camera), "UNDERSIDE"),
+        (ViewPreset::Bottom, "BOTTOM"),
+    ];
+    renderer.render_labeled_contact_sheet(assembly, &views, &options)
 }
 
 /// Validated keyframe options of a [`RunSimulationRequest`].
@@ -166,6 +177,7 @@ pub struct KeyframePlan {
     view: ViewPreset,
     width: Option<u32>,
     height: Option<u32>,
+    orthographic: bool,
 }
 
 pub struct KeyframeSheet {
@@ -183,6 +195,7 @@ impl KeyframePlan {
             view: request.view.as_deref().unwrap_or("iso").parse()?,
             width: request.width,
             height: request.height,
+            orthographic: request.orthographic.unwrap_or(false),
         })
     }
 
@@ -205,6 +218,7 @@ impl KeyframePlan {
             view: self.view,
             width: base_width,
             height: base_height,
+            orthographic: self.orthographic,
             ..RenderOptions::default()
         };
 
@@ -216,7 +230,12 @@ impl KeyframePlan {
         }
         if swept.diagonal() <= MAX_SHARED_CAMERA_GROWTH * start.diagonal() {
             let aspect = base_width as f32 / base_height as f32;
-            options.view = fixed_view(&OrbitCamera::from_preset(&self.view, &swept, aspect));
+            options.view = fixed_view(&OrbitCamera::from_preset_ortho(
+                &self.view,
+                &swept,
+                aspect,
+                self.orthographic,
+            ));
         }
 
         let mut frames = Vec::with_capacity(chosen.len());

@@ -26,6 +26,7 @@ fn part(part: &Part) -> Value {
         "material": part.material.name,
         "infill": part.infill,
         "color": hex_color(part.color),
+        "collider_kind": part.collider_hint.kind_name(),
         "stats": part.stats,
     })
 }
@@ -72,6 +73,8 @@ pub fn simulation(result: &SimResult) -> Map<String, Value> {
         "interference_events": events,
         "interference_event_count": result.interference_events.len(),
         "min_observed_clearance_mm": result.min_observed_clearance_mm,
+        "warnings": result.warnings,
+        "expectation_failures": result.expectation_failures,
         "keyframe_count": result.keyframes.len(),
     }))
 }
@@ -297,6 +300,8 @@ mod tests {
         assert_eq!(listed[0]["time_s"], json!(30.0));
         assert_eq!(listed[19]["time_s"], json!(49.0));
         assert_eq!(summary["interference_event_count"], json!(50));
+        assert_eq!(summary["warnings"], json!([]));
+        assert_eq!(summary["expectation_failures"], json!([]));
         assert!(!summary.contains_key("keyframes"));
     }
 }

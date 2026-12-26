@@ -1,6 +1,6 @@
 //! Arguments of the MCP tools. The field docs become the descriptions in the tools' JSON schemas.
 
-use anvil_core::{ExportFormat, ParamOverrides, SimTestDef};
+use anvil_core::{ExportFormat, ExportLayout, ParamOverrides, SimTestDef};
 use anvil_render::SectionPlane;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -71,6 +71,9 @@ pub struct RenderViewsRequest {
     /// Height of each returned image in pixels. The default gives every view an aspect ratio of
     /// 4:3.
     pub height: Option<u32>,
+    /// Use an orthographic (parallel) projection without perspective foreshortening (default
+    /// false). Useful for checking alignment and true proportions.
+    pub orthographic: Option<bool>,
     /// Cut the assembly open to show its inside. Everything beyond the plane, on the side `axis`
     /// points to, is removed, so look from that side.
     pub section_plane: Option<SectionPlane>,
@@ -138,6 +141,8 @@ pub struct RunSimulationRequest {
     /// Height of the keyframe image in pixels. The default gives every keyframe an aspect ratio of
     /// 4:3.
     pub height: Option<u32>,
+    /// Use an orthographic (parallel) projection for the keyframes (default false).
+    pub orthographic: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
@@ -150,4 +155,9 @@ pub struct ExportModelRequest {
     pub format: Option<ExportFormat>,
     /// Include payload parts, which are not meant to be printed (default false).
     pub include_payloads: Option<bool>,
+    /// `assembled` (default) keeps parts in their designed poses. `print` drops every part flat
+    /// onto Z = 0 and packs them side-by-side for direct slicing.
+    pub layout: Option<ExportLayout>,
+    /// Gap in mm between parts when `layout` is `print` (default 6). Must be finite and at least 0.
+    pub part_spacing_mm: Option<f32>,
 }

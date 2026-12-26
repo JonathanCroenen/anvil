@@ -2,7 +2,10 @@
 
 mod common;
 
-use anvil_core::{ContactMode, ExportFormat, PrintabilityReport, PushDef, SimTestDef};
+use anvil_core::{
+    ContactMode, ExportFormat, ExportLayout, MotionExpectation, PrintabilityReport, PushDef,
+    SimTestDef,
+};
 use anvil_mcp::requests::*;
 use anvil_mcp::{AnvilMcpServer, McpConfig, serve_stdio};
 use anvil_render::SectionPlane;
@@ -578,6 +581,7 @@ async fn export_writes_stl_and_3mf() {
             path: path.to_str().unwrap().into(),
             format,
             include_payloads,
+            ..Default::default()
         };
         server.export_model(Parameters(request)).await
     };
@@ -586,8 +590,8 @@ async fn export_writes_stl_and_3mf() {
     let stl = json(export(&path, None, None).await);
     let bytes = std::fs::read(&path).unwrap();
     let expected = json!({
-        "path": path.to_str().unwrap(), "format": "stl", "bytes_written": bytes.len(),
-        "part_count": 1, "all_watertight": true,
+        "path": path.to_str().unwrap(), "format": "stl", "layout": "assembled",
+        "bytes_written": bytes.len(), "part_count": 1, "all_watertight": true,
     });
     assert_eq!(stl, expected);
     let triangles = u32::from_le_bytes(bytes[80..84].try_into().unwrap());
@@ -625,6 +629,7 @@ async fn export_writes_stl_and_3mf() {
             path: bad.into(),
             format: Some(ExportFormat::Stl),
             include_payloads: None,
+            ..Default::default()
         };
         assert!(server.export_model(Parameters(req)).await.is_err(), "{bad}");
     }
@@ -661,4 +666,325 @@ async fn initial_script_is_loaded() {
 fn server_future_can_run_on_any_runtime_thread() {
     fn assert_send<T: Send>(_: T) {}
     assert_send(serve_stdio(McpConfig::default()));
+}
+
+#[tokio::test]
+async fn set_script_reports_collider_kind_for_preserved_and_sliced_gears() {
+    let script = r#"
+const intact = spurGear({ teeth: 12, module: 2, thickness: 6, bore: 4 })
+  .add(cylinder(5, 10));
+const sliced = spurGear({ teeth: 12, module: 2, thickness: 6, bore: 4 })
+  .sub(box(8, 8, 10).translate(10, -4, -2));
+assembly("gear_colliders")
+  .part("intact", intact)
+  .part("sliced", sliced.translate(35, 0, 0));
+"#;
+    let server = server(None);
+    let design = set_script(&server, script).await;
+    assert_eq!(design["parts"][0]["collider_kind"], "compound_convex");
+    assert_eq!(
+        design["parts"][0]["stats"]["collider_kind"],
+        "compound_convex"
+    );
+    assert_eq!(design["parts"][1]["collider_kind"], "auto_vhacd");
+    assert_eq!(design["parts"][1]["stats"]["collider_kind"], "auto_vhacd");
+}
+
+#[tokio::test]
+async fn render_views_and_simulation_support_orthographic_projection() {
+    let server = loaded(MESHING_GEARS).await;
+    let request = RenderViewsRequest {
+        views: Some(vec!["iso".into(), "top".into()]),
+        width: Some(400),
+        orthographic: Some(true),
+        ..Default::default()
+    };
+    let (meta, images) = unpack(server.render_views(Parameters(request)).await);
+    assert_eq!(meta["images"][0]["views"], json!(["iso", "top"]));
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].size, [400, 150]);
+    let orange = images[0].count(|r, _, b| r > b + 80);
+    assert!(orange > 500, "orthographic render shows the drive gear ({orange} px)");
+
+    let sim_request = RunSimulationRequest {
+        keyframe_count: Some(2),
+        width: Some(400),
+        orthographic: Some(true),
+        ..Default::default()
+    };
+    let (_, sim_images) = unpack(server.run_simulation(Parameters(sim_request)).await);
+    assert_eq!(sim_images.len(), 1);
+    assert_eq!(sim_images[0].size, [400, 150]);
+}
+
+/// Returns `[[min_x, max_x], [min_y, max_y], [min_z, max_z]]` across every vertex of a binary STL.
+fn stl_extents(bytes: &[u8]) -> [[f32; 2]; 3] {
+    let triangles = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize;
+    assert_eq!(bytes.len(), 84 + 50 * triangles);
+    assert!(triangles > 0);
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for t in 0..triangles {
+        let base = 84 + t * 50;
+        for v in 0..3 {
+            let off = base + 12 + v * 12;
+            for axis in 0..3 {
+                let c = f32::from_le_bytes(
+                    bytes[off + axis * 4..off + (axis + 1) * 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                min[axis] = min[axis].min(c);
+                max[axis] = max[axis].max(c);
+            }
+        }
+    }
+    [
+        [min[0], max[0]],
+        [min[1], max[1]],
+        [min[2], max[2]],
+    ]
+}
+
+#[tokio::test]
+async fn export_model_print_layout_drops_parts_to_z0_and_validates_spacing() {
+    let stacked = r#"
+assembly("stacked")
+  .part("base", box(30, 20, 5))
+  .part("upper", box(15, 15, 10).translate(5, 2, 20));
+"#;
+    let server = loaded(stacked).await;
+
+    let stl_path = output_path("stacked_print.stl");
+    let stl_res = json(
+        server
+            .export_model(Parameters(ExportModelRequest {
+                path: stl_path.to_str().unwrap().into(),
+                format: Some(ExportFormat::Stl),
+                include_payloads: None,
+                layout: Some(ExportLayout::Print),
+                part_spacing_mm: Some(6.0),
+            }))
+            .await,
+    );
+    assert_eq!(stl_res["layout"], "print");
+    assert_eq!(stl_res["part_count"], 2);
+    let stl_bytes = std::fs::read(&stl_path).unwrap();
+    let [[min_x, max_x], [min_y, max_y], [min_z, max_z]] = stl_extents(&stl_bytes);
+    assert!(min_z.abs() < 1e-3, "expected min_z = 0, got {min_z}");
+    assert!(
+        (max_z - 10.0).abs() < 1e-3,
+        "expected upper part dropped to Z=0..10 (max_z=10), got {max_z}"
+    );
+    let span_x = max_x - min_x;
+    let span_y = max_y - min_y;
+    assert!(
+        span_x >= 30.0 + 15.0 + 5.9 || span_y >= 20.0 + 15.0 + 5.9,
+        "expected parts packed with 6 mm spacing, got span=({span_x}, {span_y})"
+    );
+
+    let threemf_assembled_path = output_path("stacked_assembled.3mf");
+    let assembled_3mf_res = json(
+        server
+            .export_model(Parameters(ExportModelRequest {
+                path: threemf_assembled_path.to_str().unwrap().into(),
+                format: Some(ExportFormat::ThreeMf),
+                include_payloads: None,
+                layout: Some(ExportLayout::Assembled),
+                part_spacing_mm: None,
+            }))
+            .await,
+    );
+    assert_eq!(assembled_3mf_res["layout"], "assembled");
+
+    let threemf_path = output_path("stacked_print.3mf");
+    let threemf_res = json(
+        server
+            .export_model(Parameters(ExportModelRequest {
+                path: threemf_path.to_str().unwrap().into(),
+                format: Some(ExportFormat::ThreeMf),
+                include_payloads: None,
+                layout: Some(ExportLayout::Print),
+                part_spacing_mm: None,
+            }))
+            .await,
+    );
+    assert_eq!(threemf_res["layout"], "print");
+    assert_eq!(threemf_res["part_count"], 2);
+    let print_3mf_bytes = std::fs::read(&threemf_path).unwrap();
+    assert!(print_3mf_bytes.starts_with(b"PK"));
+    assert_ne!(
+        print_3mf_bytes,
+        std::fs::read(&threemf_assembled_path).unwrap()
+    );
+
+    for bad_spacing in [-1.0, f32::NAN, f32::INFINITY] {
+        let bad_path = output_path("bad_spacing.stl");
+        let msg = error(
+            server
+                .export_model(Parameters(ExportModelRequest {
+                    path: bad_path.to_str().unwrap().into(),
+                    format: Some(ExportFormat::Stl),
+                    include_payloads: None,
+                    layout: Some(ExportLayout::Print),
+                    part_spacing_mm: Some(bad_spacing),
+                }))
+                .await,
+        );
+        assert!(msg.contains("part_spacing_mm"), "{msg}");
+        assert!(!bad_path.exists());
+    }
+}
+
+#[tokio::test]
+async fn printability_on_meshing_gears_renders_labeled_underside_and_bottom_heatmap() {
+    let server = loaded(MESHING_GEARS).await;
+    let (report, images) = unpack(server.analyze_printability(defaults()).await);
+    assert!(report.get("heatmap_error").is_none(), "{report}");
+    assert_eq!(report["heatmap_views"], json!(["underside", "bottom"]));
+    let [heatmap] = &images[..] else {
+        panic!("expected one heatmap image, got {}", images.len());
+    };
+    assert_eq!(heatmap.size, [1024, 384]);
+    let left_cell = heatmap.crop([0, 0], [511, 384]);
+    let right_cell = heatmap.crop([513, 0], [511, 384]);
+    assert!(left_cell != right_cell, "underside and bottom views differ");
+
+    // Multi-part print layout moves upper parts out from behind a wide base plate so overhangs
+    // on their undersides remain visible in the heatmap.
+    let hidden_overhang = r#"
+const plate = box(80, 80, 4, { centered: true }).placeOnZ(0);
+const slab = box(40, 40, 5, { centered: true }).translate(0, 0, 22);
+const mushroom = cylinder(5, 20).union(slab).translate(0, 0, 6);
+assembly("stacked_overhang")
+  .part("base", plate)
+  .part("mushroom", mushroom);
+"#;
+    set_script(&server, hidden_overhang).await;
+    let (stacked_report, stacked_images) = unpack(server.analyze_printability(defaults()).await);
+    assert!(stacked_report.get("heatmap_error").is_none(), "{stacked_report}");
+    let hot = stacked_images[0].count(|r, _, b| r > 150 && r > b + 100);
+    assert!(
+        hot > 2000,
+        "expected upper part's overhang to remain visible in print-layout heatmap ({hot} px)"
+    );
+}
+
+#[tokio::test]
+async fn simulation_surfaces_expectation_failures_and_stalled_motor_warnings() {
+    let server = loaded(PLATE).await;
+    let failed = json(
+        server
+            .run_simulation(Parameters(RunSimulationRequest {
+                override_test: Some(SimTestDef {
+                    name: "unreachable_travel".into(),
+                    duration_s: 0.2,
+                    expect: vec![MotionExpectation {
+                        part: "plate".into(),
+                        min_travel_mm: Some(50.0),
+                        max_travel_mm: None,
+                        min_rotation_deg: None,
+                        max_rotation_deg: None,
+                    }],
+                    ..Default::default()
+                }),
+                render_keyframes: Some(false),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(failed["passed"], false);
+    let failures = failed["expectation_failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].as_str().unwrap().contains("plate"));
+
+    let stalled_script = r#"
+assembly("stalled_motor")
+  .part("base", box(40, 40, 5, { centered: true }).placeOnZ(0), { fixed: true })
+  .part("stop", box(10, 10, 15).translate(10, 0, 5), { fixed: true })
+  .part("arm", box(15, 6, 6).translate(0, -6, 8))
+  .joint({
+    name: "drive",
+    kind: "revolute",
+    parent: "base",
+    child: "arm",
+    anchor: [0, -3, 11],
+    axis: [0, 0, 1],
+    motor_velocity: 3.0,
+    motor_max_force: 0.005,
+  })
+  .test("stall", {
+    duration_s: 0.6,
+    gravity: false,
+    ground_plane: false,
+    check_interference: false,
+    contact_mode: "full_contact",
+  });
+"#;
+    let server = loaded(stalled_script).await;
+    let sim = json(
+        server
+            .run_simulation(Parameters(RunSimulationRequest {
+                render_keyframes: Some(false),
+                ..Default::default()
+            }))
+            .await,
+    );
+    let warnings = sim["warnings"].as_array().unwrap();
+    assert!(!warnings.is_empty(), "expected motor stall warning, got {sim}");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("drive")),
+        "{warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn measure_applies_fp32_clearance_tolerance() {
+    let script = r#"
+assembly("gap_boundary")
+  .part("a", box(10, 10, 10))
+  .part("b", box(10, 10, 10).translate(10 + 0.2 - 0.00005, 0, 0))
+  .part("c", box(10, 10, 10).translate(0, 10 + 0.198, 0));
+"#;
+    let server = loaded(script).await;
+
+    let ok_pair = json(
+        server
+            .measure(Parameters(MeasureRequest {
+                part_a: Some("a".into()),
+                part_b: Some("b".into()),
+                min_clearance_mm: Some(0.2),
+            }))
+            .await,
+    );
+    assert_eq!(ok_pair["clearance"]["status"], "ok", "{ok_pair}");
+
+    let tight_pair = json(
+        server
+            .measure(Parameters(MeasureRequest {
+                part_a: Some("a".into()),
+                part_b: Some("c".into()),
+                min_clearance_mm: Some(0.2),
+            }))
+            .await,
+    );
+    assert_eq!(tight_pair["clearance"]["status"], "tight", "{tight_pair}");
+
+    let all = json(
+        server
+            .measure(Parameters(MeasureRequest {
+                part_a: None,
+                part_b: None,
+                min_clearance_mm: Some(0.2),
+            }))
+            .await,
+    );
+    let clearances = all["clearances"].as_array().unwrap();
+    let ab = clearances
+        .iter()
+        .find(|c| c["part_a"] == "a" && c["part_b"] == "b")
+        .unwrap();
+    assert_eq!(ab["status"], "ok", "{ab}");
 }

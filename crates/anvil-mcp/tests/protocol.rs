@@ -147,6 +147,7 @@ async fn tools_are_called_with_plain_json() {
     let arguments = json!({
         "views": ["iso", "bottom"],
         "width": 400,
+        "orthographic": true,
         "section_plane": { "axis": [1, 0, 0], "offset_mm": 0 },
     });
     let result = client.call("render_views", arguments).await;
@@ -159,6 +160,15 @@ async fn tools_are_called_with_plain_json() {
     });
     let (sim, _) = unpack_content(&client.call("run_simulation", arguments).await);
     assert_eq!(sim["test_name"], "quick");
+
+    let export_path = output_path("protocol_print.stl");
+    let arguments = json!({
+        "path": export_path.to_str().unwrap(),
+        "layout": "print",
+        "part_spacing_mm": 4.0,
+    });
+    let (exported, _) = unpack_content(&client.call("export_model", arguments).await);
+    assert_eq!(exported["layout"], "print");
 }
 
 #[tokio::test]
