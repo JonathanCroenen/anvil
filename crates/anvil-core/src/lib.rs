@@ -199,4 +199,57 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn build_guide_auto_steps_and_markdown() {
+        let mut base = Part {
+            name: "base".into(),
+            mesh: unit_cube(),
+            color: [0.4, 0.4, 0.4, 1.0],
+            material: Material::preset("PLA"),
+            infill: 0.2,
+            mass_override_g: None,
+            is_payload: false,
+            fixed: true,
+            initial_pose: Pose::default(),
+            collider_hint: ColliderHint::AutoVhacd,
+            explode_dir: None,
+            stats: PartStats::default(),
+        };
+        base.recompute_stats();
+        let mut gear = Part {
+            name: "gear".into(),
+            fixed: false,
+            initial_pose: Pose::from_pos_euler_deg([0.0, 0.0, 5.0], [0.0; 3]),
+            ..base.clone()
+        };
+        gear.recompute_stats();
+        let asm = Assembly {
+            name: "demo".into(),
+            parts: vec![gear, base],
+            bom: vec![BomItem {
+                name: "M3x12 SHCS".into(),
+                qty: 4,
+                spec: Some("ISO 4762".into()),
+                notes: None,
+            }],
+            ..Default::default()
+        };
+        let steps = asm.effective_build_steps();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].parts, vec!["base"]);
+        assert_eq!(steps[1].parts, vec!["gear"]);
+        let md = asm.build_guide_markdown();
+        assert!(md.contains("Hardware Bill of Materials"));
+        assert!(md.contains("M3x12 SHCS"));
+        assert!(md.contains("Place base `base`"));
+    }
+
+    #[test]
+    fn material_fdm_layer_yield_is_weaker_than_xy() {
+        let pla = Material::preset("PLA");
+        assert!(pla.layer_yield_strength_mpa() < pla.yield_strength_mpa());
+        let steel = Material::preset("steel");
+        assert_eq!(steel.layer_yield_strength_mpa(), steel.yield_strength_mpa());
+    }
 }

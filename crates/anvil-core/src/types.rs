@@ -152,6 +152,31 @@ impl Material {
         })
     }
 
+    /// Approximate tensile yield strength (MPa) in the XY print plane (or isotropic bulk for metals).
+    pub fn yield_strength_mpa(&self) -> f32 {
+        match self.name.trim().to_ascii_lowercase().as_str() {
+            "pla" => 50.0,
+            "petg" => 45.0,
+            "abs" | "asa" => 40.0,
+            "tpu" => 26.0,
+            "rubber" | "silicone" => 10.0,
+            "aluminum" | "aluminium" => 270.0,
+            "steel" => 250.0,
+            _ => 40.0,
+        }
+    }
+
+    /// Approximate tensile yield strength (MPa) across FDM Z layer lines (~45% of XY for printed
+    /// thermoplastics, equal to XY for isotropic metals/elastomers).
+    pub fn layer_yield_strength_mpa(&self) -> f32 {
+        match self.name.trim().to_ascii_lowercase().as_str() {
+            "aluminum" | "aluminium" | "steel" | "rubber" | "silicone" => self.yield_strength_mpa(),
+            "tpu" => self.yield_strength_mpa() * 0.70,
+            "petg" => self.yield_strength_mpa() * 0.55,
+            _ => self.yield_strength_mpa() * 0.45,
+        }
+    }
+
     /// Effective FDM print density factoring in perimeters + top/bottom shells + infill.
     pub fn effective_density_g_cm3(&self, infill: f32, is_payload: bool) -> f32 {
         if is_payload {
@@ -456,6 +481,28 @@ pub struct Annotation {
     pub text: String,
 }
 
+/// Off-the-shelf hardware item in the assembly's bill of materials (bolts, bearings, inserts).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct BomItem {
+    pub name: String,
+    pub qty: u32,
+    #[serde(default)]
+    pub spec: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+/// One step in the assembly build instructions.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AssemblyStep {
+    pub title: String,
+    pub instruction: String,
+    #[serde(default)]
+    pub parts: Vec<String>,
+    #[serde(default)]
+    pub hardware: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Assembly {
     pub name: String,
@@ -464,6 +511,10 @@ pub struct Assembly {
     pub joints: Vec<JointDef>,
     pub tests: Vec<SimTestDef>,
     pub annotations: Vec<Annotation>,
+    #[serde(default)]
+    pub bom: Vec<BomItem>,
+    #[serde(default)]
+    pub build_steps: Vec<AssemblyStep>,
 }
 
 impl Assembly {
@@ -489,6 +540,150 @@ impl Assembly {
 
     pub fn part_by_name(&self, name: &str) -> Option<&Part> {
         self.parts.iter().find(|p| p.name == name)
+    }
+
+    /// Returns explicit `build_steps` if authored, or auto-generates ordered steps from part
+    /// topology (fixed/base parts first, then child parts in joint/Z order).
+    pub fn effective_build_steps(&self) -> Vec<AssemblyStep> {
+        if !self.build_steps.is_empty() {
+            return self.build_steps.clone();
+        }
+        let printable: Vec<&Part> = self.printable_parts().collect();
+        if printable.is_empty() {
+            return Vec::new();
+        }
+        let mut ordered: Vec<&Part> = printable.clone();
+        ordered.sort_by(|a, b| {
+            b.fixed
+                .cmp(&a.fixed)
+                .then_with(|| a.stats.bounds_mm.min[2].total_cmp(&b.stats.bounds_mm.min[2]))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        ordered
+            .into_iter()
+            .enumerate()
+            .map(|(idx, part)| {
+                let joint_hint = self
+                    .joints
+                    .iter()
+                    .find(|j| j.child == part.name)
+                    .map(|j| {
+                        let kind = match j.kind {
+                            JointKind::Fixed => "fixed to",
+                            JointKind::Revolute => "on revolute axis of",
+                            JointKind::Prismatic => "sliding along",
+                            JointKind::Spherical => "in spherical socket of",
+                            JointKind::Gear => "meshing with",
+                            JointKind::RackAndPinion => "meshing with",
+                        };
+                        format!(" Mount {kind} `{}`.", j.parent)
+                    })
+                    .unwrap_or_default();
+                let title = if idx == 0 && part.fixed {
+                    format!("Place base `{}`", part.name)
+                } else {
+                    format!("Install `{}`", part.name)
+                };
+                let instruction = format!(
+                    "Position `{}` ({:.1} × {:.1} × {:.1} mm, {:.1} g {}).{}",
+                    part.name,
+                    part.stats.size_mm[0],
+                    part.stats.size_mm[1],
+                    part.stats.size_mm[2],
+                    part.stats.mass_g,
+                    part.material.name,
+                    joint_hint
+                );
+                AssemblyStep {
+                    title,
+                    instruction,
+                    parts: vec![part.name.clone()],
+                    hardware: Vec::new(),
+                }
+            })
+            .collect()
+    }
+
+    /// Formats a clean Markdown build guide containing printed parts, hardware BOM, and steps.
+    pub fn build_guide_markdown(&self) -> String {
+        use std::fmt::Write as _;
+        let mut md = String::new();
+        let title = if self.name.is_empty() {
+            "Anvil Assembly"
+        } else {
+            &self.name
+        };
+        let _ = writeln!(md, "# {title} — Build Guide\n");
+
+        let printable: Vec<&Part> = self.printable_parts().collect();
+        let total_mass: f32 = printable.iter().map(|p| p.stats.mass_g).sum();
+        let _ = writeln!(
+            md,
+            "## Printed Parts ({} parts, {:.1} g total)\n",
+            printable.len(),
+            total_mass
+        );
+        if printable.is_empty() {
+            let _ = writeln!(md, "_No printable parts._\n");
+        } else {
+            let _ = writeln!(md, "| Part | Material | Infill | Size (mm) | Mass (g) | Watertight |");
+            let _ = writeln!(md, "| :--- | :--- | ---: | :--- | ---: | :---: |");
+            for p in &printable {
+                let _ = writeln!(
+                    md,
+                    "| `{}` | {} | {:.0}% | {:.1} × {:.1} × {:.1} | {:.1} | {} |",
+                    p.name,
+                    p.material.name,
+                    p.infill * 100.0,
+                    p.stats.size_mm[0],
+                    p.stats.size_mm[1],
+                    p.stats.size_mm[2],
+                    p.stats.mass_g,
+                    if p.stats.watertight { "Yes" } else { "No" }
+                );
+            }
+            let _ = writeln!(md);
+        }
+
+        if !self.bom.is_empty() {
+            let _ = writeln!(md, "## Hardware Bill of Materials\n");
+            let _ = writeln!(md, "| Qty | Item | Spec | Notes |");
+            let _ = writeln!(md, "| ---: | :--- | :--- | :--- |");
+            for item in &self.bom {
+                let _ = writeln!(
+                    md,
+                    "| {} | {} | {} | {} |",
+                    item.qty,
+                    item.name,
+                    item.spec.as_deref().unwrap_or("—"),
+                    item.notes.as_deref().unwrap_or("—")
+                );
+            }
+            let _ = writeln!(md);
+        }
+
+        let steps = self.effective_build_steps();
+        if !steps.is_empty() {
+            let _ = writeln!(md, "## Assembly Steps\n");
+            for (i, step) in steps.iter().enumerate() {
+                let _ = writeln!(md, "{}. **{}**", i + 1, step.title);
+                let _ = writeln!(md, "   {}", step.instruction);
+                if !step.parts.is_empty() {
+                    let parts = step
+                        .parts
+                        .iter()
+                        .map(|p| format!("`{p}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let _ = writeln!(md, "   - Parts: {parts}");
+                }
+                if !step.hardware.is_empty() {
+                    let _ = writeln!(md, "   - Hardware: {}", step.hardware.join(", "));
+                }
+            }
+        }
+        md
     }
 }
 
@@ -577,4 +772,71 @@ pub struct PrintabilityReport {
     pub parts: Vec<PartPrintReport>,
     pub clearances: Vec<ClearancePair>,
     pub warnings: Vec<String>,
+}
+
+/// Which face/region of a part is held fixed during approximate structural stress analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportMode {
+    /// Use the part's fixed/jointed anchor if present, otherwise its lowest Z bed-contact face.
+    #[default]
+    Auto,
+    /// Lowest Z face (resting on the print bed / desk).
+    BedContact,
+    MinX,
+    MaxX,
+    MinY,
+    MaxY,
+    MinZ,
+    MaxZ,
+}
+
+/// Single-part static load case for approximate bending/shear + FDM layer-line stress analysis.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LoadCase {
+    /// Name of the part to analyze.
+    pub part: String,
+    /// Applied force vector in Newtons (world coordinates).
+    pub force_n: [f32; 3],
+    /// Optional load application point in world mm (defaults to the extreme face opposite the support).
+    #[serde(default)]
+    pub point_mm: Option<[f32; 3]>,
+    /// Fixed support region (defaults to `auto`: joint anchor or lowest Z face).
+    #[serde(default)]
+    pub support: SupportMode,
+}
+
+/// Approximate structural and FDM layer-line stress report for a single part under load.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct StressReport {
+    pub part: String,
+    pub material: String,
+    pub infill: f32,
+    pub force_n: [f32; 3],
+    pub load_point_mm: [f32; 3],
+    pub support_point_mm: [f32; 3],
+    /// Peak equivalent von Mises stress estimate (MPa).
+    pub max_stress_mpa: f32,
+    /// Peak tensile stress pulling across FDM Z layer lines (MPa).
+    pub max_layer_peel_mpa: f32,
+    /// Effective XY yield strength (MPa) accounting for infill.
+    pub effective_yield_mpa: f32,
+    /// Effective Z-layer yield strength (MPa) accounting for infill and FDM anisotropy.
+    pub effective_layer_yield_mpa: f32,
+    /// `effective_yield_mpa / max_stress_mpa` (> 1.0 suggests safe under static load).
+    pub safety_factor: f32,
+    /// `effective_layer_yield_mpa / max_layer_peel_mpa` (> 1.0 suggests layers won't delaminate).
+    pub layer_safety_factor: f32,
+    /// World coordinates (mm) of the highest-stress region.
+    pub critical_point_mm: [f32; 3],
+    pub warnings: Vec<String>,
+    pub summary: String,
+}
+
+/// Combined stress report plus normalized `0.0..=1.0` severity per mesh triangle for heatmap rendering.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StressAnalysis {
+    pub report: StressReport,
+    pub severity_per_triangle: Vec<f32>,
 }
