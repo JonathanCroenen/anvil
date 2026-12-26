@@ -3,8 +3,9 @@
 use crate::app::{AnvilApp, BridgeStatus, WorkspaceMode};
 use crate::theme::{
     ACCENT, ACCENT_HOVER, ACCENT_SURFACE, AMBER, BG_CARD, BG_INPUT, BG_PILL, BORDER_SUBTLE, GREEN,
-    GREEN_SURFACE, RED, RED_SURFACE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, mode_tab,
-    primary_button, section_label, status_pill, studio_card,
+    GREEN_SURFACE, IconKind, RED, RED_SURFACE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    dock_toggle, icon_pill_button, mode_tab, primary_button, section_label, status_pill,
+    studio_card,
 };
 use anvil_core::{ContactMode, ExportFormat, ExportLayout, ParamOverrides, Part};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
@@ -578,13 +579,28 @@ impl AnvilApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
                                     if !self.user_part_opacity.is_empty()
-                                        && ui.small_button("Reset Opacity").clicked()
+                                        && icon_pill_button(
+                                            ui,
+                                            IconKind::Reset,
+                                            Some("Reset Opacity"),
+                                            false,
+                                            "Reset opacity of all parts to 100%",
+                                        )
+                                        .clicked()
                                     {
                                         self.reset_part_opacity();
                                     }
                                     if !self.user_hidden_parts.is_empty()
-                                        && ui.small_button("Show All").clicked()
+                                        && icon_pill_button(
+                                            ui,
+                                            IconKind::Eye,
+                                            Some("Show All"),
+                                            false,
+                                            "Unhide all hidden parts",
+                                        )
+                                        .clicked()
                                     {
                                         self.show_all_parts();
                                     }
@@ -727,27 +743,44 @@ impl AnvilApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    let vis_label = if is_hidden { "Show" } else { "Hide" };
-                    if ui
-                        .selectable_label(is_hidden, RichText::new(vis_label).small())
-                        .on_hover_text("Toggle part visibility in the 3D viewport")
-                        .clicked()
+                    if icon_pill_button(
+                        ui,
+                        if is_hidden {
+                            IconKind::EyeOff
+                        } else {
+                            IconKind::Eye
+                        },
+                        None,
+                        is_hidden,
+                        if is_hidden {
+                            "Show part in the 3D viewport"
+                        } else {
+                            "Hide part in the 3D viewport"
+                        },
+                    )
+                    .clicked()
                     {
                         self.toggle_part_hidden(&part.name);
                     }
-                    if self.assembly.parts.len() > 1 {
-                        let iso_label = if is_isolated { "All" } else { "Isolate" };
-                        if ui
-                            .selectable_label(is_isolated, RichText::new(iso_label).small())
-                            .on_hover_text("Hide all other parts (click again to restore)")
-                            .clicked()
-                        {
-                            self.isolate_part(&part.name);
-                        }
+                    if self.assembly.parts.len() > 1
+                        && icon_pill_button(
+                            ui,
+                            IconKind::Isolate,
+                            None,
+                            is_isolated,
+                            if is_isolated {
+                                "Show all parts"
+                            } else {
+                                "Isolate part (hide all others)"
+                            },
+                        )
+                        .clicked()
+                    {
+                        self.isolate_part(&part.name);
                     }
                     if !is_hidden {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().slider_width = 76.0;
+                            ui.spacing_mut().slider_width = 96.0;
                             if ui
                                 .add(
                                     egui::Slider::new(&mut opacity_pct, 10..=100)
@@ -951,6 +984,77 @@ impl AnvilApp {
                                     }
                                 });
                             ui.end_row();
+                        });
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Step 1/60s").clicked() {
+                            self.step_live_sim();
+                            ctx.request_repaint();
+                        }
+                        let t = self.live_sim.as_ref().map_or(0.0, |s| s.time_s());
+                        ui.label(RichText::new(format!("t = {t:.2} s")).monospace().color(TEXT_MUTED));
+                    });
+                });
+
+                ui.add_space(10.0);
+                section_label(ui, "Solver");
+                ui.add_space(4.0);
+                studio_card(ui, |ui| {
+                    let sim_test = self.current_sim_test();
+                    egui::Grid::new("physics_solver_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 7.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Timestep").color(TEXT_SECONDARY));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for (label, dt) in [
+                                    ("1/240s", 1.0_f32 / 240.0),
+                                    ("1/480s", 1.0_f32 / 480.0),
+                                    ("1/960s", 1.0_f32 / 960.0),
+                                ] {
+                                    let active = (sim_test.dt_s - dt).abs() < 1e-5;
+                                    if dock_toggle(ui, active, label)
+                                        .on_hover_text("Physics solver integration step size")
+                                        .clicked()
+                                    {
+                                        self.set_sim_dt(dt);
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(RichText::new("Gravity").color(TEXT_SECONDARY));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for (label, enabled) in [("On", true), ("Off", false)] {
+                                    if dock_toggle(ui, sim_test.gravity == enabled, label)
+                                        .on_hover_text("Enable or disable -9.81 m/s² gravity")
+                                        .clicked()
+                                    {
+                                        self.set_sim_gravity(enabled);
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(RichText::new("Ground Plane").color(TEXT_SECONDARY));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for (label, enabled) in [("On", true), ("Off", false)] {
+                                    if dock_toggle(ui, sim_test.ground_plane == enabled, label)
+                                        .on_hover_text("Enable or disable the tabletop ground plane")
+                                        .clicked()
+                                    {
+                                        self.set_sim_ground(enabled);
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            });
+                            ui.end_row();
 
                             ui.label(RichText::new("Contact").color(TEXT_SECONDARY));
                             let mut contact_mode = self.contact_mode();
@@ -972,16 +1076,6 @@ impl AnvilApp {
                             self.set_contact_mode(contact_mode);
                             ui.end_row();
                         });
-
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Step 1/60s").clicked() {
-                            self.step_live_sim();
-                            ctx.request_repaint();
-                        }
-                        let t = self.live_sim.as_ref().map_or(0.0, |s| s.time_s());
-                        ui.label(RichText::new(format!("t = {t:.2} s")).monospace().color(TEXT_MUTED));
-                    });
                 });
 
                 if let Some(err) = &self.live_error {

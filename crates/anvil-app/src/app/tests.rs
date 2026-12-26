@@ -12,6 +12,7 @@ mod build_preview;
 mod grab;
 mod history;
 mod stress;
+mod ui_controls;
 
 /// Parameters whose values are off their step grid, have no step, or have no range.
 const OFF_GRID_JS: &str = r#"

@@ -5,10 +5,10 @@ use super::{draw_error_banner, draw_messages, draw_outdated_label};
 use crate::app::AnvilApp;
 use crate::strength::{Safety, format_safety_factor};
 use crate::theme::{
-    ACCENT_HOVER, ACCENT_SURFACE, AMBER, GREEN, RED, TEXT_MUTED, TEXT_SECONDARY, primary_button,
-    section_label, status_pill, studio_card,
+    ACCENT_HOVER, ACCENT_SURFACE, AMBER, GREEN, RED, TEXT_MUTED, TEXT_SECONDARY, dock_toggle,
+    primary_button, section_label, status_pill, studio_card,
 };
-use anvil_core::{StressReport, SupportMode};
+use anvil_core::{StressReport, StressResolution, SupportMode};
 use eframe::egui::{self, RichText};
 
 const SUPPORTS: [SupportMode; 8] = [
@@ -28,6 +28,27 @@ impl AnvilApp {
         egui::ScrollArea::vertical()
             .id_salt("stress_scroll")
             .show(ui, |ui| {
+                section_label(ui, "Resolution");
+                ui.add_space(4.0);
+                studio_card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        for (res, label) in [
+                            (StressResolution::Fast, "Fast"),
+                            (StressResolution::Standard, "Standard"),
+                            (StressResolution::Fine, "Fine"),
+                        ] {
+                            if dock_toggle(ui, self.stress_resolution == res, label)
+                                .on_hover_text(resolution_hint(res))
+                                .clicked()
+                            {
+                                self.set_stress_resolution(res);
+                            }
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+
                 if !curated.is_empty() {
                     section_label(ui, "Prepared Load Cases");
                     ui.add_space(4.0);
@@ -295,6 +316,14 @@ fn draw_stress_report(ui: &mut egui::Ui, report: &StressReport) {
     if !report.warnings.is_empty() {
         ui.add_space(6.0);
         draw_messages(ui, "Warnings", &report.warnings, AMBER);
+    }
+}
+
+fn resolution_hint(res: StressResolution) -> &'static str {
+    match res {
+        StressResolution::Fast => "Quick coarse check with fewer slices and coarser display mesh",
+        StressResolution::Standard => "Balanced accuracy and speed (default)",
+        StressResolution::Fine => "Dense cross-sections and fine smooth heatmap mesh",
     }
 }
 

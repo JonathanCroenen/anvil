@@ -274,8 +274,9 @@ fn part_visibility_and_opacity_work_from_parts_tab_and_viewport_context_menu() {
         part: Some("block".into()),
     });
     gui.frame();
-    assert!(gui.shows_text("Hide Part"));
-    assert!(gui.shows_text("Isolate Part"));
+    assert!(gui.shows_text("Hide"));
+    assert!(gui.shows_text("Isolate"));
+    assert!(gui.shows_text("Highlight"));
     gui.click_text("50%");
     assert!(
         (gui.app
@@ -287,7 +288,7 @@ fn part_visibility_and_opacity_work_from_parts_tab_and_viewport_context_menu() {
             .abs()
             < 1e-4
     );
-    gui.click_text("Hide Part");
+    gui.click_text("Hide");
     assert!(gui.app.render_options.hidden_parts.contains("block"));
     assert!(gui.app.context_menu.is_none());
 
@@ -367,4 +368,59 @@ fn follow_toggle_controls_whether_gui_tracks_mcp_views_and_modes() {
     gui.frame();
     assert_eq!(gui.app.mode, WorkspaceMode::Cad);
     assert_eq!(gui.app.agent_stress_results.len(), 1);
+}
+
+#[test]
+fn stress_resolution_selector_updates_state_and_reruns_analysis() {
+    let mut gui = in_stress(POLE_JS);
+    assert_eq!(gui.app.stress_resolution, StressResolution::Standard);
+    assert_eq!(
+        gui.app.stress_run.as_ref().unwrap().inputs.resolution,
+        StressResolution::Standard
+    );
+
+    gui.app.drawer_open = true;
+    gui.frame();
+    assert!(gui.shows_text("Fast"));
+    assert!(gui.shows_text("Standard"));
+    assert!(gui.shows_text("Fine"));
+
+    gui.click_text("Fast");
+    assert_eq!(gui.app.stress_resolution, StressResolution::Fast);
+    assert_eq!(
+        gui.app.stress_run.as_ref().unwrap().inputs.resolution,
+        StressResolution::Fast
+    );
+    assert_heatmap_of(&gui, "pole");
+
+    gui.click_text("Fine");
+    assert_eq!(gui.app.stress_resolution, StressResolution::Fine);
+    assert_eq!(
+        gui.app.stress_run.as_ref().unwrap().inputs.resolution,
+        StressResolution::Fine
+    );
+    assert_heatmap_of(&gui, "pole");
+
+    // Custom stress runs also respect and re-run on resolution changes.
+    gui.app.stress_force_n = [0.0, -20.0, 0.0];
+    gui.click_text("Analyze Stress");
+    assert!(
+        gui.app
+            .stress_run
+            .as_ref()
+            .unwrap()
+            .label
+            .starts_with("Custom:")
+    );
+    assert_eq!(
+        gui.app.stress_run.as_ref().unwrap().inputs.resolution,
+        StressResolution::Fine
+    );
+
+    gui.click_text("Standard");
+    assert_eq!(gui.app.stress_resolution, StressResolution::Standard);
+    let run = gui.app.stress_run.as_ref().unwrap();
+    assert!(run.label.starts_with("Custom:"));
+    assert_eq!(run.inputs.resolution, StressResolution::Standard);
+    assert_heatmap_of(&gui, "pole");
 }

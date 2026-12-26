@@ -3,7 +3,7 @@
 
 use super::{AnvilApp, WorkspaceMode};
 use crate::overlay::StressOverlay;
-use anvil_core::{LoadCase, StressAnalysis, SupportMode};
+use anvil_core::{LoadCase, StressAnalysis, StressResolution, SupportMode};
 use glam::Vec3;
 use std::collections::BTreeMap;
 
@@ -38,6 +38,7 @@ pub struct StressInputs {
     pub force_n: [f32; 3],
     pub point_mm: Option<[f32; 3]>,
     pub support: SupportMode,
+    pub resolution: StressResolution,
     pub design_gen: u64,
 }
 
@@ -82,6 +83,7 @@ impl AnvilApp {
             force_n: self.stress_force_n,
             point_mm: self.stress_point_mm,
             support: self.stress_support,
+            resolution: self.stress_resolution,
             design_gen: self.design_gen,
         })
     }
@@ -101,13 +103,15 @@ impl AnvilApp {
             });
         }
         for case in &self.assembly.stress_cases {
+            let mut load = case.load.clone();
+            load.resolution = self.stress_resolution;
             items.push(CuratedStressItem {
                 label: humanize_case_name(&case.name),
                 description: case.description.clone(),
                 from_agent: false,
                 ghost_parts: case.ghost_parts.clone(),
                 hide_parts: case.hide_parts.clone(),
-                load: case.load.clone(),
+                load,
                 precomputed: None,
             });
         }
@@ -127,7 +131,7 @@ impl AnvilApp {
                     force_n: [0.0, -10.0, 0.0],
                     point_mm: None,
                     support: SupportMode::Auto,
-                    resolution: Default::default(),
+                    resolution: self.stress_resolution,
                 },
                 precomputed: None,
             });
@@ -143,10 +147,10 @@ impl AnvilApp {
             self.sync_stress_heatmap();
             return;
         }
-        let already_valid = self
-            .stress_run
-            .as_ref()
-            .is_some_and(|run| run.inputs.design_gen == self.design_gen);
+        let already_valid = self.stress_run.as_ref().is_some_and(|run| {
+            run.inputs.design_gen == self.design_gen
+                && run.inputs.resolution == self.stress_resolution
+        });
         if already_valid {
             self.sync_stress_heatmap();
             return;
@@ -155,10 +159,32 @@ impl AnvilApp {
         self.select_curated_stress(idx);
     }
 
+    /// Updates the stress analysis resolution and immediately refreshes the active stress view.
+    pub(crate) fn set_stress_resolution(&mut self, resolution: StressResolution) {
+        if self.stress_resolution == resolution {
+            return;
+        }
+        self.stress_resolution = resolution;
+        if self.mode == WorkspaceMode::Stress || self.stress_run.is_some() {
+            let is_curated = self.stress_run.as_ref().is_some_and(|run| {
+                self.curated_stress_items()
+                    .get(self.selected_stress_idx)
+                    .is_some_and(|item| item.label == run.label)
+            });
+            if is_curated {
+                self.select_curated_stress(self.selected_stress_idx);
+            } else if self.stress_run.is_some() {
+                self.run_stress_analysis();
+            } else if self.mode == WorkspaceMode::Stress {
+                self.ensure_curated_stress_ready();
+            }
+        }
+    }
+
     /// Activates curated stress item `idx`, computing its FEA analysis if not precomputed.
     pub(crate) fn select_curated_stress(&mut self, idx: usize) {
         let items = self.curated_stress_items();
-        let Some(item) = items.get(idx).cloned() else {
+        let Some(mut item) = items.get(idx).cloned() else {
             return;
         };
         self.selected_stress_idx = idx;
@@ -169,14 +195,20 @@ impl AnvilApp {
         self.show_stress_heatmap = true;
         self.stress_part_opacity.clear();
 
+        let precomputed = item
+            .precomputed
+            .filter(|_| item.load.resolution == self.stress_resolution);
+        item.load.resolution = self.stress_resolution;
+
         let inputs = StressInputs {
             part: item.load.part.clone(),
             force_n: item.load.force_n,
             point_mm: item.load.point_mm,
             support: item.load.support,
+            resolution: self.stress_resolution,
             design_gen: self.design_gen,
         };
-        if let Some(analysis) = item.precomputed {
+        if let Some(analysis) = precomputed {
             self.stress_run = Some(StressRun {
                 label: item.label,
                 description: item.description,
@@ -220,7 +252,7 @@ impl AnvilApp {
             force_n: inputs.force_n,
             point_mm: inputs.point_mm,
             support: inputs.support,
-            resolution: Default::default(),
+            resolution: inputs.resolution,
         };
         match anvil_sim::analyze_stress(&self.assembly, &load) {
             Ok(analysis) => {

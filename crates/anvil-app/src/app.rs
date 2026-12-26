@@ -9,13 +9,15 @@ use crate::examples::{BUILT_IN_EXAMPLES, BuiltInExample, default_example};
 use crate::overlay::{OverlayData, ViewportTool, draw_viewport_overlay};
 use crate::panels::{CadDrawerTab, FileDialogState, SectionAxis};
 use crate::placement::Placement;
-use crate::section_gizmo::{SectionDrag, draw_section_gizmo};
+use crate::section_gizmo::{
+    SectionDrag, SectionGizmoResult, interact_section_gizmo, paint_section_gizmo,
+};
 use crate::theme::apply_studio_theme;
 use crate::viewcube::{CameraTransition, ViewCubeAction, draw_viewcube, preset_yaw_pitch};
 use anvil_core::ipc::BridgeViewSync;
 use anvil_core::{
     Annotation, Assembly, ContactMode, DEFAULT_PRINT_SPACING_MM, ExportFormat, ExportLayout,
-    ParamOverrides, Pose, PrintabilityReport, SimResult, SimTestDef, SupportMode,
+    ParamOverrides, Pose, PrintabilityReport, SimResult, SimTestDef, StressResolution, SupportMode,
 };
 use anvil_render::{
     OrbitCamera, PickHit, RenderOptions, SceneStage, SectionPlane, ViewPreset, ViewportCallback,
@@ -210,7 +212,11 @@ pub struct AnvilApp {
 
     // Physics mode state
     pub(crate) selected_test_idx: usize,
+    pub(crate) user_selected_test: bool,
     pub(crate) contact_mode_override: Option<ContactMode>,
+    pub(crate) sim_dt_override: Option<f32>,
+    pub(crate) sim_gravity_override: Option<bool>,
+    pub(crate) sim_ground_override: Option<bool>,
     pub(crate) pose_source: PoseSource,
     pub(crate) live_sim: Option<LiveSim>,
     pub(crate) live_session: LiveSession,
@@ -243,6 +249,7 @@ pub struct AnvilApp {
     pub(crate) stress_force_n: [f32; 3],
     pub(crate) stress_point_mm: Option<[f32; 3]>,
     pub(crate) stress_support: SupportMode,
+    pub(crate) stress_resolution: StressResolution,
     pub(crate) show_stress_heatmap: bool,
     pub(crate) stress_context_style: StressContextStyle,
     pub(crate) stress_part_opacity: BTreeMap<String, f32>,
@@ -433,7 +440,11 @@ impl AnvilApp {
             last_mcp_update: None,
 
             selected_test_idx: 0,
+            user_selected_test: false,
             contact_mode_override: None,
+            sim_dt_override: None,
+            sim_gravity_override: None,
+            sim_ground_override: None,
             pose_source: PoseSource::Design,
             live_sim: None,
             live_session: LiveSession::Poke,
@@ -462,6 +473,7 @@ impl AnvilApp {
             stress_force_n: [0.0, -10.0, 0.0],
             stress_point_mm: None,
             stress_support: SupportMode::Auto,
+            stress_resolution: StressResolution::Standard,
             show_stress_heatmap: true,
             stress_context_style: StressContextStyle::Ghost,
             stress_part_opacity: BTreeMap::new(),
@@ -523,6 +535,23 @@ impl AnvilApp {
         }
         if self.mode == WorkspaceMode::Assembly {
             self.assembly_autoplay = false;
+        }
+
+        if next_mode == WorkspaceMode::Physics
+            && !self.user_selected_test
+            && self
+                .assembly
+                .tests
+                .get(self.selected_test_idx)
+                .is_some_and(|t| !t.gravity)
+            && let Some(gravity_idx) = self.assembly.tests.iter().position(|t| t.gravity)
+        {
+            self.selected_test_idx = gravity_idx;
+            self.contact_mode_override = None;
+            self.sim_dt_override = None;
+            self.sim_gravity_override = None;
+            self.sim_ground_override = None;
+            self.live_sim = None;
         }
 
         self.mode = next_mode;
@@ -1149,7 +1178,11 @@ impl AnvilApp {
 
         if switched || self.selected_test_idx >= self.assembly.tests.len() {
             self.selected_test_idx = 0;
+            self.user_selected_test = false;
             self.contact_mode_override = None;
+            self.sim_dt_override = None;
+            self.sim_gravity_override = None;
+            self.sim_ground_override = None;
         }
 
         self.sim_run = None;
@@ -1401,8 +1434,51 @@ impl AnvilApp {
 
     pub(crate) fn select_test(&mut self, idx: usize) {
         self.selected_test_idx = idx;
+        self.user_selected_test = true;
         self.contact_mode_override = None;
+        self.sim_dt_override = None;
+        self.sim_gravity_override = None;
+        self.sim_ground_override = None;
         self.rebuild_live_sim();
+    }
+
+    pub(crate) fn set_sim_dt(&mut self, dt_s: f32) {
+        let base_dt = self
+            .assembly
+            .tests
+            .get(self.selected_test_idx)
+            .map_or_else(|| SimTestDef::default().dt_s, |t| t.dt_s);
+        let next = ((dt_s - base_dt).abs() > 1e-6).then_some(dt_s);
+        if self.sim_dt_override != next {
+            self.sim_dt_override = next;
+            self.rebuild_live_sim();
+        }
+    }
+
+    pub(crate) fn set_sim_gravity(&mut self, enabled: bool) {
+        let base_gravity = self
+            .assembly
+            .tests
+            .get(self.selected_test_idx)
+            .map_or_else(|| SimTestDef::default().gravity, |t| t.gravity);
+        let next = (enabled != base_gravity).then_some(enabled);
+        if self.sim_gravity_override != next {
+            self.sim_gravity_override = next;
+            self.rebuild_live_sim();
+        }
+    }
+
+    pub(crate) fn set_sim_ground(&mut self, enabled: bool) {
+        let base_ground = self
+            .assembly
+            .tests
+            .get(self.selected_test_idx)
+            .map_or_else(|| SimTestDef::default().ground_plane, |t| t.ground_plane);
+        let next = (enabled != base_ground).then_some(enabled);
+        if self.sim_ground_override != next {
+            self.sim_ground_override = next;
+            self.rebuild_live_sim();
+        }
     }
 
     pub(crate) fn current_sim_test(&self) -> SimTestDef {
@@ -1413,6 +1489,15 @@ impl AnvilApp {
             .cloned()
             .unwrap_or_default();
         test.contact_mode = self.contact_mode();
+        if let Some(dt_s) = self.sim_dt_override {
+            test.dt_s = dt_s;
+        }
+        if let Some(gravity) = self.sim_gravity_override {
+            test.gravity = gravity;
+        }
+        if let Some(ground_plane) = self.sim_ground_override {
+            test.ground_plane = ground_plane;
+        }
         test
     }
 
@@ -1932,10 +2017,10 @@ impl AnvilApp {
             viewport_rect = view.response.rect;
 
             // Interactive 3D section plane handle in CAD mode intercepts drag before orbit
-            let mut section_gizmo_active = false;
+            let mut section_gizmo = SectionGizmoResult::default();
             if self.mode == WorkspaceMode::Cad && self.section_enabled {
                 let range = self.section_offset_range();
-                let gizmo = draw_section_gizmo(
+                section_gizmo = interact_section_gizmo(
                     ui,
                     viewport_rect,
                     view.response.hovered(),
@@ -1947,14 +2032,16 @@ impl AnvilApp {
                     range,
                     &mut self.section_drag,
                 );
-                if let Some(new_offset) = gizmo.new_offset {
+                if let Some(new_offset) = section_gizmo.new_offset {
                     self.section_offset = new_offset;
                     self.sync_section_plane();
                 }
-                if gizmo.dragging {
-                    section_gizmo_active = true;
-                    if self.camera != prev_camera {
+                if section_gizmo.dragging {
+                    let camera_moved = self.camera != prev_camera;
+                    if camera_moved {
                         self.camera = prev_camera;
+                    }
+                    if camera_moved || section_gizmo.new_offset.is_some() {
                         let scene = ViewportCallback::new(
                             view.response.id,
                             Arc::clone(&self.assembly),
@@ -1968,6 +2055,7 @@ impl AnvilApp {
             } else {
                 self.section_drag = None;
             }
+            let section_gizmo_active = section_gizmo.dragging;
 
             if !section_gizmo_active {
                 self.update_grab(ui, &mut view, prev_camera);
@@ -1975,6 +2063,19 @@ impl AnvilApp {
                     self.camera_transition = None;
                     self.active_view_label = "Orbit".into();
                 }
+            }
+
+            if self.mode == WorkspaceMode::Cad && self.section_enabled {
+                paint_section_gizmo(
+                    ui,
+                    viewport_rect,
+                    &self.camera,
+                    &self.assembly.bounds(),
+                    self.section_axis,
+                    self.section_offset,
+                    self.section_flip,
+                    section_gizmo.dragging || section_gizmo.hovered,
+                );
             }
 
             if view.response.secondary_clicked()

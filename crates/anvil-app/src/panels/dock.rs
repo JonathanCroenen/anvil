@@ -9,8 +9,9 @@ use crate::overlay::ViewportTool;
 use crate::strength::{Safety, format_safety_factor};
 use crate::theme::{
     ACCENT, ACCENT_HOVER, ACCENT_SURFACE, AMBER, AMBER_SURFACE, BG_PILL, BORDER_SUBTLE, GREEN,
-    GREEN_SURFACE, RED, RED_SURFACE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, dock_divider,
-    dock_toggle, floating_card_frame, floating_dock_frame, primary_button, status_pill,
+    GREEN_SURFACE, IconKind, RED, RED_SURFACE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    dock_divider, dock_toggle, floating_card_frame, floating_dock_frame, icon_menu_row,
+    icon_pill_button, primary_button, status_pill,
 };
 use anvil_core::{ExportFormat, ExportLayout};
 use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
@@ -108,18 +109,6 @@ impl AnvilApp {
                             self.section_offset = Self::default_section_offset(&self.assembly, axis);
                             self.sync_section_plane();
                         }
-                    }
-                    let range = self.section_offset_range();
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut self.section_offset, range)
-                                .show_value(false)
-                                .max_decimals(1),
-                        )
-                        .on_hover_text(format!("Section offset: {:.1} mm (or drag the 3D handle)", self.section_offset))
-                        .changed()
-                    {
-                        self.sync_section_plane();
                     }
                     if dock_toggle(ui, self.section_flip, "Flip")
                         .on_hover_text("Flip which side of the section plane is kept")
@@ -380,6 +369,54 @@ impl AnvilApp {
 
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
+
+                    if self.assembly.tests.len() > 1 {
+                        let test_names: Vec<String> =
+                            self.assembly.tests.iter().map(|t| t.name.clone()).collect();
+                        let selected_name = test_names
+                            .get(self.selected_test_idx)
+                            .cloned()
+                            .unwrap_or_else(|| "default".into());
+                        let mut next_idx = None;
+                        egui::ComboBox::from_id_salt("physics_dock_test_select")
+                            .selected_text(RichText::new(&selected_name).size(12.0))
+                            .width(126.0)
+                            .show_ui(ui, |ui| {
+                                for (idx, name) in test_names.iter().enumerate() {
+                                    if ui
+                                        .selectable_label(self.selected_test_idx == idx, name)
+                                        .clicked()
+                                    {
+                                        next_idx = Some(idx);
+                                    }
+                                }
+                            });
+                        if let Some(idx) = next_idx {
+                            self.select_test(idx);
+                            ctx.request_repaint();
+                        }
+                        dock_divider(ui);
+                    }
+
+                    if !self.current_sim_test().gravity {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Zero-G").size(12.0).strong().color(AMBER),
+                                )
+                                .fill(AMBER_SURFACE)
+                                .stroke(Stroke::new(1.0, AMBER))
+                                .corner_radius(CornerRadius::same(99))
+                                .min_size(Vec2::new(0.0, 26.0)),
+                            )
+                            .on_hover_text("Gravity is off for this test — click to enable gravity")
+                            .clicked()
+                        {
+                            self.set_sim_gravity(true);
+                            ctx.request_repaint();
+                        }
+                        dock_divider(ui);
+                    }
 
                     if dock_toggle(ui, self.active_tool == ViewportTool::Grab, "Grab")
                         .on_hover_text("Drag any movable part live on the table (Shift+drag orbits)")
@@ -799,15 +836,17 @@ impl AnvilApp {
         }
 
         // Keep the floating menu safely inside the viewport bounds.
-        let menu_w = 224.0;
-        let menu_h = 220.0;
+        let menu_w = 248.0;
+        let menu_h = 240.0;
         let clamped_pos = Pos2::new(
-            menu.pos
-                .x
-                .clamp(viewport_rect.left() + 8.0, (viewport_rect.right() - menu_w - 8.0).max(viewport_rect.left() + 8.0)),
-            menu.pos
-                .y
-                .clamp(viewport_rect.top() + 8.0, (viewport_rect.bottom() - menu_h - 8.0).max(viewport_rect.top() + 8.0)),
+            menu.pos.x.clamp(
+                viewport_rect.left() + 8.0,
+                (viewport_rect.right() - menu_w - 8.0).max(viewport_rect.left() + 8.0),
+            ),
+            menu.pos.y.clamp(
+                viewport_rect.top() + 8.0,
+                (viewport_rect.bottom() - menu_h - 8.0).max(viewport_rect.top() + 8.0),
+            ),
         );
 
         let mut close_menu = false;
@@ -819,7 +858,7 @@ impl AnvilApp {
             .show(ctx, |ui| {
                 floating_card_frame().show(ui, |ui| {
                     ui.set_width(menu_w);
-                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.spacing_mut().item_spacing.y = 6.0;
 
                     if let Some(part_name) = &menu.part {
                         let part_color = self.assembly.part_by_name(part_name).map(|p| {
@@ -844,34 +883,72 @@ impl AnvilApp {
                         });
                         ui.separator();
 
-                        if context_menu_item(ui, "Hide Part") {
-                            self.set_part_hidden(part_name, true);
-                            close_menu = true;
-                        }
-                        if self.assembly.parts.len() > 1 {
-                            let iso_label = if self.is_part_isolated(part_name) {
-                                "Show All Parts"
-                            } else {
-                                "Isolate Part"
-                            };
-                            if context_menu_item(ui, iso_label) {
+                        // Crisp horizontal outlined icon-button bar for primary part actions.
+                        let isolated = self.is_part_isolated(part_name);
+                        let highlighted =
+                            self.render_options.highlight_part.as_deref() == Some(part_name.as_str());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            if icon_pill_button(
+                                ui,
+                                IconKind::EyeOff,
+                                Some("Hide"),
+                                false,
+                                "Hide this part in the 3D viewport",
+                            )
+                            .clicked()
+                            {
+                                self.set_part_hidden(part_name, true);
+                                close_menu = true;
+                            }
+                            if self.assembly.parts.len() > 1
+                                && icon_pill_button(
+                                    ui,
+                                    IconKind::Isolate,
+                                    Some(if isolated { "All" } else { "Isolate" }),
+                                    isolated,
+                                    if isolated {
+                                        "Restore visibility of all parts"
+                                    } else {
+                                        "Hide all other parts"
+                                    },
+                                )
+                                .clicked()
+                            {
                                 self.isolate_part(part_name);
                                 close_menu = true;
                             }
-                        }
+                            if icon_pill_button(
+                                ui,
+                                IconKind::Highlight,
+                                Some("Highlight"),
+                                highlighted,
+                                if highlighted {
+                                    "Clear part highlight"
+                                } else {
+                                    "Highlight this part"
+                                },
+                            )
+                            .clicked()
+                            {
+                                self.render_options.highlight_part = if highlighted {
+                                    None
+                                } else {
+                                    Some(part_name.clone())
+                                };
+                                close_menu = true;
+                            }
+                        });
 
                         let mut opacity_pct =
                             (self.effective_part_opacity(part_name) * 100.0).round() as u32;
                         ui.add_space(2.0);
                         ui.label(RichText::new("Opacity").size(11.0).color(TEXT_MUTED));
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().item_spacing.x = 5.0;
                             for (label, pct) in [("100%", 100_u32), ("50%", 50), ("20%", 20)] {
                                 let active = opacity_pct.abs_diff(pct) <= 3;
-                                if ui
-                                    .selectable_label(active, RichText::new(label).small())
-                                    .clicked()
-                                {
+                                if dock_toggle(ui, active, label).clicked() {
                                     self.set_part_opacity(part_name, pct as f32 / 100.0);
                                     opacity_pct = pct;
                                 }
@@ -888,25 +965,6 @@ impl AnvilApp {
                         {
                             self.set_part_opacity(part_name, opacity_pct as f32 / 100.0);
                         }
-
-                        ui.separator();
-                        let highlighted =
-                            self.render_options.highlight_part.as_deref() == Some(part_name.as_str());
-                        if context_menu_item(
-                            ui,
-                            if highlighted {
-                                "Clear Highlight"
-                            } else {
-                                "Highlight Part"
-                            },
-                        ) {
-                            self.render_options.highlight_part = if highlighted {
-                                None
-                            } else {
-                                Some(part_name.clone())
-                            };
-                            close_menu = true;
-                        }
                     } else {
                         ui.label(
                             RichText::new("Viewport")
@@ -915,29 +973,45 @@ impl AnvilApp {
                                 .color(TEXT_SECONDARY),
                         );
                         ui.separator();
-                        if context_menu_item(ui, "Fit View") {
+                        if icon_menu_row(ui, IconKind::Fit, "Fit View", false).clicked() {
                             self.fit_camera();
                             close_menu = true;
                         }
-                        if context_menu_item(
+                        if icon_menu_row(
                             ui,
+                            if self.render_options.show_grid {
+                                IconKind::EyeOff
+                            } else {
+                                IconKind::Eye
+                            },
                             if self.render_options.show_grid {
                                 "Hide Grid"
                             } else {
                                 "Show Grid"
                             },
-                        ) {
+                            self.render_options.show_grid,
+                        )
+                        .clicked()
+                        {
                             self.render_options.show_grid = !self.render_options.show_grid;
                             close_menu = true;
                         }
-                        if context_menu_item(
+                        if icon_menu_row(
                             ui,
+                            if self.render_options.show_payloads {
+                                IconKind::EyeOff
+                            } else {
+                                IconKind::Eye
+                            },
                             if self.render_options.show_payloads {
                                 "Hide Payloads"
                             } else {
                                 "Show Payloads"
                             },
-                        ) {
+                            self.render_options.show_payloads,
+                        )
+                        .clicked()
+                        {
                             self.render_options.show_payloads = !self.render_options.show_payloads;
                             close_menu = true;
                         }
@@ -947,22 +1021,28 @@ impl AnvilApp {
                         ui.separator();
                         let hidden_list: Vec<String> =
                             self.user_hidden_parts.iter().cloned().collect();
-                        if context_menu_item(
+                        if icon_menu_row(
                             ui,
+                            IconKind::Eye,
                             &format!("Show All Parts ({} hidden)", hidden_list.len()),
-                        ) {
+                            false,
+                        )
+                        .clicked()
+                        {
                             self.show_all_parts();
                             close_menu = true;
                         }
                         for name in hidden_list.iter().take(5) {
-                            if context_menu_item(ui, &format!("Unhide {name}")) {
+                            if icon_menu_row(ui, IconKind::Eye, &format!("Unhide {name}"), false)
+                                .clicked()
+                            {
                                 self.set_part_hidden(name, false);
                                 close_menu = true;
                             }
                         }
                     }
                     if (!self.user_part_opacity.is_empty() || !self.stress_part_opacity.is_empty())
-                        && context_menu_item(ui, "Reset All Opacity")
+                        && icon_menu_row(ui, IconKind::Reset, "Reset All Opacity", false).clicked()
                     {
                         self.reset_part_opacity();
                         close_menu = true;
@@ -981,15 +1061,4 @@ impl AnvilApp {
             self.context_menu = None;
         }
     }
-}
-
-fn context_menu_item(ui: &mut egui::Ui, label: &str) -> bool {
-    ui.add_sized(
-        [ui.available_width(), 24.0],
-        egui::Button::new(RichText::new(label).size(12.0).color(TEXT_PRIMARY))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(5)),
-    )
-    .clicked()
 }

@@ -1,0 +1,219 @@
+//! Headless GUI tests for physics solver controls, test selection, and the 3D section gizmo.
+
+use super::*;
+use crate::section_gizmo::section_handle_screen_pos;
+use eframe::egui::Rect;
+
+const MULTI_TEST_JS: &str = r#"
+    assembly("stand_case")
+      .part("body", box(40, 20, 10))
+      .test("kickstand_swing", { duration_s: 0.5, gravity: false, ground_plane: false })
+      .test("stand_stability", { duration_s: 0.5, gravity: true, ground_plane: true });
+"#;
+
+/// Clicks the button with `button_label` sitting on the same horizontal row as `row_label`.
+fn click_row_button(gui: &mut Gui, row_label: &str, button_label: &str) {
+    let texts = gui.texts();
+    let row_y = texts
+        .iter()
+        .find(|(text, ..)| text == row_label)
+        .unwrap_or_else(|| panic!("no row `{row_label}` in {texts:?}"))
+        .2
+        .y;
+    let target = texts
+        .iter()
+        .filter(|(text, ..)| text == button_label)
+        .min_by(|a, b| {
+            (a.2.y - row_y)
+                .abs()
+                .total_cmp(&(b.2.y - row_y).abs())
+        })
+        .unwrap_or_else(|| panic!("no `{button_label}` near `{row_label}` in {texts:?}"));
+    assert!(
+        (target.2.y - row_y).abs() < 20.0,
+        "`{button_label}` at y={} is not aligned with `{row_label}` at y={row_y}",
+        target.2.y
+    );
+    gui.click_at(target.2);
+}
+
+fn viewport_rect(output: egui::FullOutput) -> Rect {
+    flat_shapes(output)
+        .into_iter()
+        .find_map(|shape| match shape {
+            Shape::Callback(scene) => Some(scene.rect),
+            _ => None,
+        })
+        .expect("viewport callback rect")
+}
+
+#[test]
+fn physics_drawer_solver_overrides_propagate_to_test_and_stage() {
+    let mut gui = Gui::new(PHONE_STAND_JS);
+    gui.click_text("Physics");
+    gui.app.drawer_open = true;
+    gui.frame();
+
+    assert!(matches!(
+        gui.app.render_options.stage,
+        SceneStage::Tabletop { .. }
+    ));
+    assert_eq!(gui.app.sim_dt_override, None);
+    assert_eq!(gui.app.sim_gravity_override, None);
+    assert_eq!(gui.app.sim_ground_override, None);
+
+    // Timestep pills update sim_dt_override and current_sim_test().dt_s.
+    gui.click_text("1/480s");
+    assert_eq!(gui.app.sim_dt_override, Some(1.0 / 480.0));
+    assert!((gui.app.current_sim_test().dt_s - 1.0 / 480.0).abs() < 1e-6);
+
+    gui.click_text("1/960s");
+    assert_eq!(gui.app.sim_dt_override, Some(1.0 / 960.0));
+    assert!((gui.app.current_sim_test().dt_s - 1.0 / 960.0).abs() < 1e-6);
+
+    // Turning Gravity off sets sim_gravity_override and shows the clickable amber Zero-G pill.
+    click_row_button(&mut gui, "Gravity", "Off");
+    assert_eq!(gui.app.sim_gravity_override, Some(false));
+    assert!(!gui.app.current_sim_test().gravity);
+    assert!(gui.shows_text("Zero-G"));
+    assert_eq!(gui.text_color("Zero-G"), crate::theme::AMBER);
+
+    // Clicking the Zero-G pill re-enables gravity cleanly.
+    gui.click_text("Zero-G");
+    assert!(gui.app.current_sim_test().gravity);
+    assert_eq!(gui.app.sim_gravity_override, None);
+    assert!(!gui.shows_text("Zero-G"));
+
+    // Turning Ground Plane off sets sim_ground_override and hides the tabletop stage.
+    click_row_button(&mut gui, "Ground Plane", "Off");
+    assert_eq!(gui.app.sim_ground_override, Some(false));
+    assert!(!gui.app.current_sim_test().ground_plane);
+    assert_eq!(gui.app.render_options.stage, SceneStage::StudioGrid);
+
+    click_row_button(&mut gui, "Ground Plane", "On");
+    assert!(gui.app.current_sim_test().ground_plane);
+    assert!(matches!(
+        gui.app.render_options.stage,
+        SceneStage::Tabletop { .. }
+    ));
+
+    // Selecting a test resets session solver overrides.
+    gui.click_text("1/480s");
+    assert!(gui.app.sim_dt_override.is_some());
+    gui.app.select_test(0);
+    assert_eq!(gui.app.sim_dt_override, None);
+    assert_eq!(gui.app.sim_gravity_override, None);
+    assert_eq!(gui.app.sim_ground_override, None);
+}
+
+#[test]
+fn entering_physics_mode_prefers_gravity_test_and_shows_zero_g_pill() {
+    let mut gui = Gui::new(MULTI_TEST_JS);
+    assert_eq!(gui.app.selected_test_idx, 0);
+    assert!(!gui.app.assembly.tests[0].gravity);
+    assert!(gui.app.assembly.tests[1].gravity);
+
+    // Entering Physics mode auto-selects the first gravity-enabled test.
+    gui.click_text("Physics");
+    assert_eq!(gui.app.selected_test_idx, 1);
+    assert_eq!(gui.app.current_sim_test().name, "stand_stability");
+    assert!(gui.app.current_sim_test().gravity);
+    assert!(matches!(
+        gui.app.render_options.stage,
+        SceneStage::Tabletop { .. }
+    ));
+    assert!(!gui.shows_text("Zero-G"));
+    assert!(gui.shows_text("stand_stability"));
+
+    // Explicitly selecting the zero-G test switches to StudioGrid and renders the Zero-G pill.
+    gui.app.select_test(0);
+    gui.frame();
+    assert_eq!(gui.app.selected_test_idx, 0);
+    assert!(!gui.app.current_sim_test().gravity);
+    assert_eq!(gui.app.render_options.stage, SceneStage::StudioGrid);
+    assert!(gui.shows_text("Zero-G"));
+    assert_eq!(gui.text_color("Zero-G"), crate::theme::AMBER);
+
+    // Leaving and re-entering Physics preserves an explicit user test choice.
+    gui.click_text("CAD");
+    gui.click_text("Physics");
+    assert_eq!(gui.app.selected_test_idx, 0);
+    assert!(!gui.app.current_sim_test().gravity);
+    assert!(gui.shows_text("Zero-G"));
+}
+
+#[test]
+fn section_gizmo_drag_updates_offset_without_losing_state_and_paints_on_top() {
+    let mut gui = Gui::new(PLATE_JS);
+    gui.click_text("Section");
+    assert!(gui.app.section_enabled);
+    assert_eq!(gui.app.section_axis, SectionAxis::Z);
+    assert!(gui.shows_text("Flip"));
+
+    let rect = viewport_rect(gui.frame());
+    let initial_offset = gui.app.section_offset;
+    let initial_camera = gui.app.camera;
+    let handle_pos = section_handle_screen_pos(
+        rect,
+        &gui.app.camera,
+        &gui.app.assembly.bounds(),
+        gui.app.section_axis,
+        gui.app.section_offset,
+        gui.app.section_flip,
+    )
+    .expect("projected section handle");
+
+    // Hover and press on the 3D handle, then drag across multiple frames.
+    gui.move_to(handle_pos);
+    gui.button(handle_pos, true);
+    assert!(gui.app.section_drag.is_some());
+
+    for step in 1..=3 {
+        let drag_pos = handle_pos + egui::vec2(0.0, -14.0 * step as f32);
+        let output = gui.move_to(drag_pos);
+        assert!(
+            gui.app.section_drag.is_some(),
+            "drag state must persist on step {step}"
+        );
+        assert_eq!(
+            gui.app.camera, initial_camera,
+            "camera must not orbit while dragging the section handle"
+        );
+
+        let shapes = flat_shapes(output);
+        let last_viewport_idx = shapes
+            .iter()
+            .rposition(|s| matches!(s, Shape::Callback(_)))
+            .expect("viewport callback shape");
+        let gizmo_label_idx = shapes
+            .iter()
+            .position(|s| {
+                matches!(
+                    s,
+                    Shape::Text(text) if text.galley.job.text.starts_with("Z = ")
+                )
+            })
+            .expect("section gizmo offset readout");
+        assert!(
+            gizmo_label_idx > last_viewport_idx,
+            "gizmo must paint after all ViewportCallback shapes (label {gizmo_label_idx} <= callback {last_viewport_idx})"
+        );
+    }
+
+    let dragged_offset = gui.app.section_offset;
+    assert!(
+        (dragged_offset - initial_offset).abs() > 1.0,
+        "expected section offset to move from {initial_offset}, got {dragged_offset}"
+    );
+    let plane = gui
+        .app
+        .render_options
+        .section_plane
+        .expect("active section plane");
+    assert!((plane.offset_mm - dragged_offset).abs() < 1e-4);
+
+    // Releasing primary button ends the drag cleanly and keeps the new offset.
+    gui.button(handle_pos + egui::vec2(0.0, -42.0), false);
+    assert!(gui.app.section_drag.is_none());
+    assert!((gui.app.section_offset - dragged_offset).abs() < 1e-4);
+}

@@ -4,7 +4,7 @@ use crate::strength::{Safety, format_safety_factor};
 use anvil_core::{
     Assembly, AssemblyStep, BomItem, ContactMode, DEFAULT_BRIDGE_PORT, DEFAULT_PRINT_SPACING_MM,
     ExportFormat, ExportLayout, LoadCase, ParamOverrides, PrintabilityReport, SimResult,
-    StressReport, SupportMode,
+    StressReport, StressResolution, SupportMode,
 };
 use anvil_render::{OffscreenRenderer, RenderOptions, SectionPlane, ViewPreset};
 use anyhow::{Context, Result, bail};
@@ -215,6 +215,24 @@ impl From<CliSupport> for SupportMode {
     }
 }
 
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+#[value(rename_all = "snake_case")]
+pub enum CliStressResolution {
+    Fast,
+    Standard,
+    Fine,
+}
+
+impl From<CliStressResolution> for StressResolution {
+    fn from(res: CliStressResolution) -> Self {
+        match res {
+            CliStressResolution::Fast => StressResolution::Fast,
+            CliStressResolution::Standard => StressResolution::Standard,
+            CliStressResolution::Fine => StressResolution::Fine,
+        }
+    }
+}
+
 #[derive(Args, Debug, Clone)]
 pub struct RenderArgs {
     /// Path to the `.js` CAD script.
@@ -343,6 +361,9 @@ pub struct StressArgs {
     /// Where the part is held.
     #[arg(long, value_enum, default_value_t = CliSupport::Auto)]
     pub support: CliSupport,
+    /// Solver & heatmap display mesh resolution (`fast`, `standard`, or `fine`).
+    #[arg(long, value_enum, default_value_t = CliStressResolution::Standard)]
+    pub resolution: CliStressResolution,
     /// Render the assembly to this PNG file, with the part colored by stress.
     #[arg(long, value_name = "HEATMAP.png")]
     pub out: Option<PathBuf>,
@@ -649,7 +670,7 @@ pub fn run_stress(args: &StressArgs) -> Result<StressOutput> {
         force_n: args.force,
         point_mm: args.point,
         support: args.support.into(),
-        resolution: Default::default(),
+        resolution: args.resolution.into(),
     };
     let analysis = anvil_sim::analyze_stress(&assembly, &load)?;
     let heatmap_bytes = match &args.out {
@@ -1654,8 +1675,31 @@ mod tests {
         }
         let defaults = stress_args(&["a.js", "--part", "p", "--force", "0,0,-1"]).unwrap();
         assert_eq!(defaults.support, CliSupport::Auto);
+        assert_eq!(defaults.resolution, CliStressResolution::Standard);
         assert_eq!(defaults.view, CliView::Iso);
         assert!(defaults.point.is_none() && defaults.out.is_none());
+
+        for (name, res) in [
+            ("fast", StressResolution::Fast),
+            ("standard", StressResolution::Standard),
+            ("fine", StressResolution::Fine),
+        ] {
+            let args = [
+                "a.js",
+                "--part",
+                "p",
+                "--force",
+                "0,0,-1",
+                "--resolution",
+                name,
+            ];
+            let parsed = stress_args(&args).unwrap().resolution;
+            assert_eq!(StressResolution::from(parsed), res, "{name}");
+        }
+        assert!(
+            stress_args(&["a.js", "--part", "p", "--force", "0,0,-1", "--resolution", "ultra"])
+                .is_err()
+        );
 
         assert!(stress_args(&["a.js", "--part", "p"]).is_err());
         assert!(stress_args(&["a.js", "--force", "0,0,-1"]).is_err());

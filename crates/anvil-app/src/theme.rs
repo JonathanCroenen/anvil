@@ -1,6 +1,9 @@
 //! Refined dark CAD studio visual system and custom reusable UI controls.
 
-use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, RichText, Shadow, Stroke, TextStyle, Vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontId, Margin, Pos2, Rect, RichText, Sense, Shadow, Stroke,
+    TextStyle, Vec2,
+};
 
 // Core surface palette (deep slate-graphite, restrained high-contrast studio chrome)
 pub const BG_TOPBAR: Color32 = Color32::from_rgb(15, 19, 27);
@@ -231,4 +234,270 @@ pub fn dock_divider(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 20.0), egui::Sense::hover());
     ui.painter()
         .line_segment([rect.center_top(), rect.center_bottom()], Stroke::new(1.0, BORDER_SUBTLE));
+}
+
+/// Custom vector icons painted directly with [`egui::Painter`] primitives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IconKind {
+    Eye,
+    EyeOff,
+    Isolate,
+    Highlight,
+    Fit,
+    Reset,
+}
+
+/// Paints a crisp vector icon centered inside `rect`.
+pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: IconKind, color: Color32) {
+    let c = rect.center();
+    let r = (rect.width().min(rect.height()) * 0.5).max(3.0);
+    let stroke = Stroke::new(1.4, color);
+
+    match icon {
+        IconKind::Eye | IconKind::EyeOff => {
+            let rx = r * 0.92;
+            let ry = r * 0.56;
+            let steps = 10;
+            let mut upper = Vec::with_capacity(steps + 1);
+            let mut lower = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let x = c.x - rx + 2.0 * rx * t;
+                let arch = (std::f32::consts::PI * t).sin() * ry;
+                upper.push(Pos2::new(x, c.y - arch));
+                lower.push(Pos2::new(x, c.y + arch));
+            }
+            painter.add(egui::Shape::line(upper, stroke));
+            painter.add(egui::Shape::line(lower, stroke));
+            painter.circle_filled(c, r * 0.28, color);
+
+            if icon == IconKind::EyeOff {
+                let d = r * 0.85;
+                painter.line_segment(
+                    [Pos2::new(c.x - d, c.y + d), Pos2::new(c.x + d, c.y - d)],
+                    Stroke::new(1.6, color),
+                );
+            }
+        }
+        IconKind::Isolate => {
+            let o = r * 0.85;
+            let arm = r * 0.45;
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let corner = Pos2::new(c.x + sx * o, c.y + sy * o);
+                painter.line_segment(
+                    [corner, Pos2::new(corner.x - sx * arm, corner.y)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [corner, Pos2::new(corner.x, corner.y - sy * arm)],
+                    stroke,
+                );
+            }
+            painter.circle_filled(c, r * 0.24, color);
+        }
+        IconKind::Highlight => {
+            let outer = r * 0.92;
+            let inner = r * 0.30;
+            let pts = vec![
+                Pos2::new(c.x, c.y - outer),
+                Pos2::new(c.x + inner, c.y - inner),
+                Pos2::new(c.x + outer, c.y),
+                Pos2::new(c.x + inner, c.y + inner),
+                Pos2::new(c.x, c.y + outer),
+                Pos2::new(c.x - inner, c.y + inner),
+                Pos2::new(c.x - outer, c.y),
+                Pos2::new(c.x - inner, c.y - inner),
+            ];
+            painter.add(egui::Shape::closed_line(pts, stroke));
+            painter.circle_filled(c, r * 0.18, color);
+        }
+        IconKind::Fit => {
+            let o = r * 0.85;
+            let arm = r * 0.48;
+            let diag = r * 0.36;
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let corner = Pos2::new(c.x + sx * o, c.y + sy * o);
+                painter.line_segment(
+                    [corner, Pos2::new(corner.x - sx * arm, corner.y)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [corner, Pos2::new(corner.x, corner.y - sy * arm)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [
+                        corner,
+                        Pos2::new(c.x + sx * (o - diag), c.y + sy * (o - diag)),
+                    ],
+                    Stroke::new(1.2, color),
+                );
+            }
+        }
+        IconKind::Reset => {
+            let arc_r = r * 0.78;
+            let segments = 14;
+            let start_deg = -45.0_f32;
+            let sweep_deg = 275.0_f32;
+            let mut pts = Vec::with_capacity(segments + 1);
+            for i in 0..=segments {
+                let a = (start_deg + sweep_deg * (i as f32 / segments as f32)).to_radians();
+                pts.push(Pos2::new(c.x + arc_r * a.cos(), c.y + arc_r * a.sin()));
+            }
+            painter.add(egui::Shape::line(pts, stroke));
+            // Arrowhead at the start of the arc pointing counter-clockwise
+            let tip_a = start_deg.to_radians();
+            let tip = Pos2::new(c.x + arc_r * tip_a.cos(), c.y + arc_r * tip_a.sin());
+            let head = r * 0.42;
+            painter.line_segment([tip, Pos2::new(tip.x - head, tip.y - head * 0.25)], stroke);
+            painter.line_segment([tip, Pos2::new(tip.x - head * 0.2, tip.y + head * 0.9)], stroke);
+        }
+    }
+}
+
+/// Outlined dark pill button with a crisp custom vector icon and optional text label.
+pub fn icon_pill_button(
+    ui: &mut egui::Ui,
+    icon: IconKind,
+    label: Option<&str>,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let icon_size = 13.5;
+    let height = 24.0;
+    let pad_x = if label.is_some() { 7.0 } else { 5.5 };
+    let gap = 5.0;
+
+    let galley = label.map(|text| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), FontId::proportional(11.5), TEXT_PRIMARY)
+    });
+    let width = match &galley {
+        Some(g) => pad_x * 2.0 + icon_size + gap + g.size().x,
+        None => (pad_x * 2.0 + icon_size).max(height),
+    };
+
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let fill = if active {
+            ACCENT_SURFACE
+        } else if hovered {
+            BG_PILL_HOVER
+        } else {
+            BG_PILL
+        };
+        let border = if active {
+            if hovered { ACCENT_HOVER } else { ACCENT }
+        } else if hovered {
+            BORDER_STRONG
+        } else {
+            BORDER_SUBTLE
+        };
+        let fg = if active {
+            ACCENT_HOVER
+        } else if hovered {
+            Color32::WHITE
+        } else {
+            TEXT_PRIMARY
+        };
+
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(6), fill);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+
+        let icon_center = if label.is_some() {
+            Pos2::new(rect.left() + pad_x + icon_size * 0.5, rect.center().y)
+        } else {
+            rect.center()
+        };
+        let icon_rect = Rect::from_center_size(icon_center, Vec2::splat(icon_size));
+        paint_icon(painter, icon_rect, icon, fg);
+
+        if let Some(text) = label {
+            let fg_galley =
+                painter.layout_no_wrap(text.to_owned(), FontId::proportional(11.5), fg);
+            let text_pos = Pos2::new(
+                icon_rect.right() + gap,
+                rect.center().y - fg_galley.size().y * 0.5,
+            );
+            painter.galley(text_pos, fg_galley, fg);
+        }
+    }
+
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if tooltip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tooltip)
+    }
+}
+
+/// Full-width outlined context menu row with a left-aligned custom vector icon and text label.
+pub fn icon_menu_row(
+    ui: &mut egui::Ui,
+    icon: IconKind,
+    label: &str,
+    active: bool,
+) -> egui::Response {
+    let icon_size = 13.5;
+    let height = 26.0;
+    let pad_x = 8.0;
+    let gap = 7.0;
+    let width = ui.available_width().max(60.0);
+
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let fill = if active {
+            ACCENT_SURFACE
+        } else if hovered {
+            BG_PILL_HOVER
+        } else {
+            BG_PILL
+        };
+        let border = if active {
+            if hovered { ACCENT_HOVER } else { ACCENT }
+        } else if hovered {
+            BORDER_STRONG
+        } else {
+            BORDER_SUBTLE
+        };
+        let fg = if active {
+            ACCENT_HOVER
+        } else if hovered {
+            Color32::WHITE
+        } else {
+            TEXT_PRIMARY
+        };
+
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(6), fill);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + pad_x + icon_size * 0.5, rect.center().y),
+            Vec2::splat(icon_size),
+        );
+        paint_icon(painter, icon_rect, icon, fg);
+
+        let galley = painter.layout_no_wrap(label.to_owned(), FontId::proportional(12.0), fg);
+        let text_pos = Pos2::new(
+            icon_rect.right() + gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, fg);
+    }
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

@@ -28,18 +28,67 @@ pub struct SectionDrag {
     screen_per_mm: Vec2,
 }
 
-/// Interactive state returned by [`draw_section_gizmo`].
+/// Interactive state returned by [`interact_section_gizmo`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SectionGizmoResult {
     /// Updated offset (mm) if the user dragged the 3D plane handle this frame.
     pub new_offset: Option<f32>,
     /// True while the user is actively dragging the 3D handle (so viewport orbit must pause).
     pub dragging: bool,
+    /// True while the pointer hovers the 3D handle.
+    pub hovered: bool,
 }
 
-/// Renders the 3D section plane frame and draggable normal handle inside `viewport_rect`.
+struct SectionGizmoGeometry {
+    axis_dir: Vec3,
+    corners_3d: [Vec3; 4],
+    handle_base_3d: Vec3,
+    handle_pos_3d: Vec3,
+    handle_neg_3d: Vec3,
+}
+
+fn compute_geometry(
+    bounds: &Aabb3,
+    axis: SectionAxis,
+    offset_mm: f32,
+    flipped: bool,
+) -> SectionGizmoGeometry {
+    let axis_dir = Vec3::from(axis.unit_vec());
+    let normal_dir = if flipped { -axis_dir } else { axis_dir };
+    let (u_axis, v_axis) = tangent_axes(axis);
+
+    let center_3d = Vec3::from(bounds.center());
+    let size = Vec3::from(bounds.size());
+    let plane_center = center_3d + axis_dir * (offset_mm - center_3d[axis.index()]);
+
+    let half_u = (0.5 * size.dot(u_axis).abs() * 1.18).max(18.0);
+    let half_v = (0.5 * size.dot(v_axis).abs() * 1.18).max(18.0);
+    let arrow_len = (bounds.diagonal() * 0.14).clamp(10.0, 38.0);
+
+    let corners_3d = [
+        plane_center - u_axis * half_u - v_axis * half_v,
+        plane_center + u_axis * half_u - v_axis * half_v,
+        plane_center + u_axis * half_u + v_axis * half_v,
+        plane_center - u_axis * half_u + v_axis * half_v,
+    ];
+
+    // Place the draggable normal handle on the upper/outer edge midpoint for clean access.
+    let handle_base_3d = plane_center + v_axis * half_v;
+    let handle_pos_3d = handle_base_3d + normal_dir * arrow_len;
+    let handle_neg_3d = handle_base_3d - normal_dir * (arrow_len * 0.55);
+
+    SectionGizmoGeometry {
+        axis_dir,
+        corners_3d,
+        handle_base_3d,
+        handle_pos_3d,
+        handle_neg_3d,
+    }
+}
+
+/// Processes pointer hover and drag interaction for the 3D section plane handle.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_section_gizmo(
+pub fn interact_section_gizmo(
     ui: &egui::Ui,
     viewport_rect: Rect,
     viewport_hovered: bool,
@@ -57,37 +106,14 @@ pub fn draw_section_gizmo(
     }
 
     let vp = camera.view_proj(viewport_rect.aspect_ratio());
-    let axis_dir = Vec3::from(axis.unit_vec());
-    let normal_dir = if flipped { -axis_dir } else { axis_dir };
-    let (u_axis, v_axis) = tangent_axes(axis);
-
-    let center_3d = Vec3::from(bounds.center());
-    let size = Vec3::from(bounds.size());
-    let plane_center = center_3d + axis_dir * (offset_mm - center_3d[axis.index()]);
-
-    let half_u = (0.5 * size.dot(u_axis).abs() * 1.18).max(18.0);
-    let half_v = (0.5 * size.dot(v_axis).abs() * 1.18).max(18.0);
-    let arrow_len = (bounds.diagonal() * 0.14).clamp(10.0, 38.0);
-
-    // 4 corners of the cut frame in world space
-    let corners_3d = [
-        plane_center - u_axis * half_u - v_axis * half_v,
-        plane_center + u_axis * half_u - v_axis * half_v,
-        plane_center + u_axis * half_u + v_axis * half_v,
-        plane_center - u_axis * half_u + v_axis * half_v,
-    ];
-
-    // Place the draggable normal handle on the upper/outer edge midpoint for clean access.
-    let handle_base_3d = plane_center + v_axis * half_v;
-    let handle_pos_3d = handle_base_3d + normal_dir * arrow_len;
-    let handle_neg_3d = handle_base_3d - normal_dir * (arrow_len * 0.55);
+    let geom = compute_geometry(bounds, axis, offset_mm, flipped);
 
     let pointer_pos = ui.ctx().pointer_latest_pos();
     let primary_down = ui.input(|i| i.pointer.primary_down());
     let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
 
-    let handle_screen = project_world_to_screen(handle_pos_3d, vp, viewport_rect);
-    let base_screen = project_world_to_screen(handle_base_3d, vp, viewport_rect);
+    let handle_screen = project_world_to_screen(geom.handle_pos_3d, vp, viewport_rect);
+    let base_screen = project_world_to_screen(geom.handle_base_3d, vp, viewport_rect);
     let pointer_in_viewport =
         viewport_hovered && pointer_pos.is_some_and(|p| viewport_rect.contains(p));
     let hovered = pointer_in_viewport
@@ -102,8 +128,8 @@ pub fn draw_section_gizmo(
         && hovered
         && let (Some(pointer), Some(p0), Some(p1)) = (
             pointer_pos,
-            project_world_to_screen(handle_base_3d, vp, viewport_rect),
-            project_world_to_screen(handle_base_3d + axis_dir * 10.0, vp, viewport_rect),
+            project_world_to_screen(geom.handle_base_3d, vp, viewport_rect),
+            project_world_to_screen(geom.handle_base_3d + geom.axis_dir * 10.0, vp, viewport_rect),
         )
     {
         let per_mm = (p1 - p0) / 10.0;
@@ -130,11 +156,44 @@ pub fn draw_section_gizmo(
     }
 
     let dragging = drag_state.is_some();
-    let active = dragging || hovered;
+    if dragging {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+
+    SectionGizmoResult {
+        new_offset,
+        dragging,
+        hovered,
+    }
+}
+
+/// Paints the 3D section plane frame, normal arrow, draggable handle, and live offset pill.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_section_gizmo(
+    ui: &egui::Ui,
+    viewport_rect: Rect,
+    camera: &OrbitCamera,
+    bounds: &Aabb3,
+    axis: SectionAxis,
+    offset_mm: f32,
+    flipped: bool,
+    active: bool,
+) {
+    if !bounds.is_valid() || viewport_rect.width() <= 0.0 || viewport_rect.height() <= 0.0 {
+        return;
+    }
+
+    let vp = camera.view_proj(viewport_rect.aspect_ratio());
+    let geom = compute_geometry(bounds, axis, offset_mm, flipped);
+    let handle_screen = project_world_to_screen(geom.handle_pos_3d, vp, viewport_rect);
+    let base_screen = project_world_to_screen(geom.handle_base_3d, vp, viewport_rect);
     let painter = ui.painter_at(viewport_rect);
 
     // 1. Draw translucent 3D section plane frame
-    let corners_2d: Option<Vec<Pos2>> = corners_3d
+    let corners_2d: Option<Vec<Pos2>> = geom
+        .corners_3d
         .iter()
         .map(|&p| project_world_to_screen(p, vp, viewport_rect))
         .collect();
@@ -156,12 +215,15 @@ pub fn draw_section_gizmo(
         ));
     }
 
-    // 2. Draw 3D normal shaft + draggable double-cone arrow handle
+    // 2. Draw 3D normal shaft + draggable handle + offset readout pill
     if let (Some(s_base), Some(s_pos)) = (base_screen, handle_screen) {
         let shaft_color = if active { ACCENT_HOVER } else { ACCENT };
         let shade = Color32::from_rgba_unmultiplied(10, 14, 22, 180);
-        if let Some(s_neg) = project_world_to_screen(handle_neg_3d, vp, viewport_rect) {
-            painter.line_segment([s_neg, s_base], Stroke::new(2.0, Color32::from_rgba_unmultiplied(56, 189, 248, 130)));
+        if let Some(s_neg) = project_world_to_screen(geom.handle_neg_3d, vp, viewport_rect) {
+            painter.line_segment(
+                [s_neg, s_base],
+                Stroke::new(2.0, Color32::from_rgba_unmultiplied(56, 189, 248, 130)),
+            );
         }
         painter.line_segment([s_base, s_pos], Stroke::new(5.0, shade));
         painter.line_segment([s_base, s_pos], Stroke::new(2.6, shaft_color));
@@ -183,11 +245,10 @@ pub fn draw_section_gizmo(
         );
 
         // Floating live offset readout pill next to the handle
-        let value = new_offset.unwrap_or(offset_mm);
         let label = if flipped {
-            format!("{} = {value:.1} mm (flipped)", axis.label())
+            format!("{} = {offset_mm:.1} mm (flipped)", axis.label())
         } else {
-            format!("{} = {value:.1} mm", axis.label())
+            format!("{} = {offset_mm:.1} mm", axis.label())
         };
         let galley = painter.layout_no_wrap(label, FontId::proportional(11.0), TEXT_PRIMARY);
         let pad = Vec2::new(7.0, 3.0);
@@ -202,15 +263,24 @@ pub fn draw_section_gizmo(
         );
         painter.galley(pill_rect.min + pad, galley, TEXT_PRIMARY);
     }
+}
 
-    if hovered || dragging {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+/// Returns the current screen-space center of the 3D section handle (used by tests).
+#[cfg(test)]
+pub fn section_handle_screen_pos(
+    viewport_rect: Rect,
+    camera: &OrbitCamera,
+    bounds: &Aabb3,
+    axis: SectionAxis,
+    offset_mm: f32,
+    flipped: bool,
+) -> Option<Pos2> {
+    if !bounds.is_valid() || viewport_rect.width() <= 0.0 || viewport_rect.height() <= 0.0 {
+        return None;
     }
-
-    SectionGizmoResult {
-        new_offset,
-        dragging,
-    }
+    let vp = camera.view_proj(viewport_rect.aspect_ratio());
+    let geom = compute_geometry(bounds, axis, offset_mm, flipped);
+    project_world_to_screen(geom.handle_pos_3d, vp, viewport_rect)
 }
 
 fn tangent_axes(axis: SectionAxis) -> (Vec3, Vec3) {
