@@ -15,6 +15,10 @@ pub const MAX_SEGMENTS: u32 = 512;
 pub const MAX_DIVISIONS: u32 = 1000;
 /// Largest triangle count a single solid may reach.
 pub const MAX_TRIANGLES: usize = 2_000_000;
+/// Largest vertex count a single 2D profile may hold.
+pub const MAX_PROFILE_VERTICES: usize = 100_000;
+/// Largest contour count a single 2D profile may hold.
+pub const MAX_PROFILE_CONTOURS: usize = 10_000;
 
 /// Chord error targeted by [`default_segments`], well below FDM resolution.
 const CHORD_TOLERANCE_MM: f64 = 0.02;
@@ -384,7 +388,7 @@ impl Solid {
     }
 
     /// Indexed triangle mesh with counter-clockwise outward winding and shared vertices.
-    pub fn to_mesh(&self) -> MeshData {
+    pub fn to_mesh(&self) -> Result<MeshData> {
         let gl = self.manifold.to_meshgl64();
         let props = gl.vert_properties();
         let stride = gl.num_prop();
@@ -397,23 +401,28 @@ impl Solid {
 
         let mut positions = Vec::with_capacity(gl.num_vert());
         let mut compact = vec![u32::MAX; gl.num_vert()];
-        let mut index_of = |v: u64| {
+        let mut index_of = |v: u64| -> Result<u32> {
             let v = canonical[v as usize] as usize;
             if compact[v] == u32::MAX {
                 compact[v] = positions.len() as u32;
                 let p = &props[v * stride..v * stride + 3];
-                positions.push([p[0] as f32, p[1] as f32, p[2] as f32]);
+                let pos = [p[0] as f32, p[1] as f32, p[2] as f32];
+                ensure!(
+                    pos.iter().all(|c| c.is_finite()),
+                    "vertex coordinates [{}, {}, {}] cannot be represented as finite 32-bit floats",
+                    p[0],
+                    p[1],
+                    p[2]
+                );
+                positions.push(pos);
             }
-            compact[v]
+            Ok(compact[v])
         };
-        let indices = gl
-            .tri_verts()
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|t| [index_of(t[0]), index_of(t[1]), index_of(t[2])])
-            .collect();
-        MeshData::new(positions, indices)
+        let mut indices = Vec::with_capacity(gl.tri_verts().len() / 3);
+        for t in gl.tri_verts().as_chunks::<3>().0 {
+            indices.push([index_of(t[0])?, index_of(t[1])?, index_of(t[2])?]);
+        }
+        Ok(MeshData::new(positions, indices))
     }
 }
 
@@ -442,6 +451,21 @@ impl Profile2D {
         Ok(CrossSection::circle(r, n).into())
     }
 
+    /// Rejects profiles whose vertex or contour count exceeds sandbox limits.
+    pub fn validate(self) -> Result<Self> {
+        let verts = self.section.num_vert();
+        ensure!(
+            verts <= MAX_PROFILE_VERTICES,
+            "the 2D profile has {verts} vertices (limit {MAX_PROFILE_VERTICES}); lower the segment or point count"
+        );
+        let contours = self.section.num_contour();
+        ensure!(
+            contours <= MAX_PROFILE_CONTOURS,
+            "the 2D profile has {contours} contours (limit {MAX_PROFILE_CONTOURS}); combine fewer disjoint shapes"
+        );
+        Ok(self)
+    }
+
     /// Simple polygon from its outline points, in either winding direction.
     pub fn polygon(points: &[[f64; 2]]) -> Result<Self> {
         ensure!(
@@ -449,12 +473,17 @@ impl Profile2D {
             "a polygon needs at least 3 points, got {}",
             points.len()
         );
+        ensure!(
+            points.len() <= MAX_PROFILE_VERTICES,
+            "a polygon may have at most {MAX_PROFILE_VERTICES} points, got {}",
+            points.len()
+        );
         let section = CrossSection::from_simple_polygon_with_fill_rule(points, FillRule::NonZero);
         ensure!(
             !section.is_empty(),
             "the polygon encloses no area (are all points on one line?)"
         );
-        Ok(section.into())
+        Self::from(section).validate()
     }
 
     /// Rectangle spanning `[0,0]..[w,h]` with rounded corners.
@@ -557,6 +586,15 @@ impl Profile2D {
             divisions <= MAX_DIVISIONS,
             "`nDivisions` must be at most {MAX_DIVISIONS}, got {divisions}"
         );
+        let estimated_triangles = self
+            .section
+            .num_vert()
+            .saturating_mul(divisions.max(1) as usize)
+            .saturating_mul(2);
+        ensure!(
+            estimated_triangles <= MAX_TRIANGLES,
+            "extrusion would produce about {estimated_triangles} triangles (limit {MAX_TRIANGLES}); lower the profile vertex count or `nDivisions`"
+        );
         Ok(Manifold::extrude_with_options(
             &self.section,
             height,
@@ -579,8 +617,18 @@ impl Profile2D {
             !self.section.is_empty() && max_x > 0.0,
             "the profile must have area at x > 0 (x is the distance from the revolve axis)"
         );
-        let n = segments_or_default(segs, max_x)? as i32;
-        Ok(Manifold::revolve(&self.section, n, degrees).into())
+        let n = segments_or_default(segs, max_x)?;
+        let steps = (f64::from(n) * (degrees / 360.0)).ceil().max(1.0) as usize;
+        let estimated_triangles = self
+            .section
+            .num_vert()
+            .saturating_mul(steps)
+            .saturating_mul(2);
+        ensure!(
+            estimated_triangles <= MAX_TRIANGLES,
+            "revolution would produce about {estimated_triangles} triangles (limit {MAX_TRIANGLES}); lower the profile vertex count or `segs`"
+        );
+        Ok(Manifold::revolve(&self.section, n as i32, degrees).into())
     }
 }
 
@@ -612,7 +660,7 @@ mod tests {
     }
 
     fn assert_printable(name: &str, s: &Solid) {
-        let mesh = s.to_mesh();
+        let mesh = s.to_mesh().unwrap();
         assert!(mesh.is_watertight_manifold(), "{name} is not watertight");
         assert_eq!(mesh.normals.len(), mesh.positions.len());
         let v = signed_volume(&mesh);
@@ -823,5 +871,42 @@ mod tests {
         assert!(message(Solid::sphere(5.0, Some(100_000))).contains("`segs`"));
         assert!(message(Solid::rounded_box(10.0, 4.0, 2.0, 3.0, None)).contains("(2)"));
         assert!(message(Solid::torus(2.0, 3.0, None, None)).contains("minorR"));
+    }
+
+    #[test]
+    fn to_mesh_rejects_non_finite_f32_coordinates() {
+        let far = Solid::cuboid(1.0, 1.0, 1.0, false)
+            .unwrap()
+            .translate(DVec3::new(1e100, 0.0, 0.0));
+        let err = far.to_mesh().unwrap_err().to_string();
+        assert!(err.contains("32-bit float"), "{err}");
+    }
+
+    #[test]
+    fn polygon_and_extrude_enforce_vertex_and_triangle_limits() {
+        let huge: Vec<[f64; 2]> = (0..=MAX_PROFILE_VERTICES)
+            .map(|i| [i as f64, 0.0])
+            .collect();
+        assert!(
+            Profile2D::polygon(&huge)
+                .unwrap_err()
+                .to_string()
+                .contains("at most")
+        );
+
+        let mut profile = Profile2D::circle(1.0, Some(512)).unwrap();
+        for i in 1..6 {
+            profile = Profile2D::union_all(&[
+                profile,
+                Profile2D::circle(1.0, Some(512))
+                    .unwrap()
+                    .translate(f64::from(i) * 3.0, 0.0),
+            ]);
+        }
+        let err = profile
+            .extrude(10.0, Some(1000), 0.0, DVec2::ONE)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("extrusion would produce"), "{err}");
     }
 }

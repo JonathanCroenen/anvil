@@ -22,9 +22,13 @@ use std::time::Duration;
 
 /// File name of the script in stack traces.
 const SCRIPT_NAME: &str = "script.js";
-/// Triangles that all live solids of a script may hold together, roughly 1 GB of kernel memory.
+/// Triangles that all live solids and assembly parts of a script may hold together.
 const MAX_LIVE_TRIANGLES: usize = 4 * geom::MAX_TRIANGLES;
+/// Total 2D vertices that all live profiles of a script may hold together.
+const MAX_LIVE_PROFILE_VERTICES: usize = 500_000;
 const MAX_CONSOLE_LINES: usize = 20;
+const MAX_CONSOLE_LINE_BYTES: usize = 2048;
+const TRUNCATION_MARKER: &str = "... (truncated)";
 const STACK_LIMIT_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy)]
@@ -51,6 +55,8 @@ pub struct Host {
     pub assembly: RefCell<Assembly>,
     pub assembly_declared: Cell<bool>,
     live_triangles: Rc<Cell<usize>>,
+    assembly_triangles: Cell<usize>,
+    live_profile_vertices: Rc<Cell<usize>>,
     console: RefCell<Vec<String>>,
 }
 
@@ -70,7 +76,19 @@ pub struct LiveTriangles {
 
 impl Drop for LiveTriangles {
     fn drop(&mut self) {
-        self.total.set(self.total.get() - self.count);
+        self.total.set(self.total.get().saturating_sub(self.count));
+    }
+}
+
+/// Share of the live 2D profile vertex budget, returned on drop.
+pub struct LiveProfileVertices {
+    count: usize,
+    total: Rc<Cell<usize>>,
+}
+
+impl Drop for LiveProfileVertices {
+    fn drop(&mut self) {
+        self.total.set(self.total.get().saturating_sub(self.count));
     }
 }
 
@@ -82,20 +100,71 @@ impl Host {
         Ok(())
     }
 
-    pub fn track_triangles(&self, count: usize) -> Result<LiveTriangles> {
-        let total = self.live_triangles.get() + count;
+    fn total_triangles(&self) -> usize {
+        self.live_triangles
+            .get()
+            .saturating_add(self.assembly_triangles.get())
+    }
+
+    pub fn track_triangles(&self, ctx: &Ctx<'_>, count: usize) -> Result<LiveTriangles> {
+        let mut total = self.total_triangles().saturating_add(count);
+        if total > MAX_LIVE_TRIANGLES {
+            ctx.run_gc();
+            total = self.total_triangles().saturating_add(count);
+        }
         ensure!(
             total <= MAX_LIVE_TRIANGLES,
             "the script holds solids with {total} triangles in total (limit {MAX_LIVE_TRIANGLES}); lower the segment counts or keep fewer solids"
         );
-        self.live_triangles.set(total);
+        self.live_triangles
+            .set(self.live_triangles.get().saturating_add(count));
         Ok(LiveTriangles {
             count,
             total: Rc::clone(&self.live_triangles),
         })
     }
 
+    pub fn check_assembly_triangles(&self, ctx: &Ctx<'_>, count: usize) -> Result<()> {
+        let mut total = self.total_triangles().saturating_add(count);
+        if total > MAX_LIVE_TRIANGLES {
+            ctx.run_gc();
+            total = self.total_triangles().saturating_add(count);
+        }
+        ensure!(
+            total <= MAX_LIVE_TRIANGLES,
+            "the assembly and live solids hold {total} triangles in total (limit {MAX_LIVE_TRIANGLES}); lower the segment counts or add fewer parts"
+        );
+        Ok(())
+    }
+
+    pub fn add_assembly_triangles(&self, count: usize) {
+        self.assembly_triangles
+            .set(self.assembly_triangles.get().saturating_add(count));
+    }
+
+    pub fn track_profile_vertices(
+        &self,
+        ctx: &Ctx<'_>,
+        count: usize,
+    ) -> Result<LiveProfileVertices> {
+        let mut total = self.live_profile_vertices.get().saturating_add(count);
+        if total > MAX_LIVE_PROFILE_VERTICES {
+            ctx.run_gc();
+            total = self.live_profile_vertices.get().saturating_add(count);
+        }
+        ensure!(
+            total <= MAX_LIVE_PROFILE_VERTICES,
+            "the script holds 2D profiles with {total} vertices in total (limit {MAX_LIVE_PROFILE_VERTICES}); lower segment counts or keep fewer profiles"
+        );
+        self.live_profile_vertices.set(total);
+        Ok(LiveProfileVertices {
+            count,
+            total: Rc::clone(&self.live_profile_vertices),
+        })
+    }
+
     fn log(&self, line: String) {
+        let line = truncate_line(line);
         tracing::debug!(target: "anvil_cad::console", "{line}");
         let mut console = self.console.borrow_mut();
         if console.len() == MAX_CONSOLE_LINES {
@@ -103,6 +172,19 @@ impl Host {
         }
         console.push(line);
     }
+}
+
+fn truncate_line(mut line: String) -> String {
+    if line.len() <= MAX_CONSOLE_LINE_BYTES {
+        return line;
+    }
+    let mut end = MAX_CONSOLE_LINE_BYTES.saturating_sub(TRUNCATION_MARKER.len());
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line.truncate(end);
+    line.push_str(TRUNCATION_MARKER);
+    line
 }
 
 /// Runs a CAD script and returns the assembly it builds.
@@ -156,6 +238,8 @@ fn run(
         }),
         assembly_declared: Cell::new(false),
         live_triangles: Rc::default(),
+        assembly_triangles: Cell::new(0),
+        live_profile_vertices: Rc::default(),
         console: RefCell::default(),
     });
 
@@ -173,7 +257,7 @@ fn run(
         ctx.eval_with_options::<Value, _>(script, options)
             .catch(&ctx)
             .map(drop)
-            .map_err(|e| anyhow!(report(script, &e, &host.console.borrow(), limits)))
+            .map_err(|e| anyhow!(report(script, &e, &host.console, limits)))
     })?;
     Ok(host.assembly.take())
 }
@@ -188,8 +272,33 @@ fn install(ctx: &Ctx<'_>, host: &Rc<Host>) -> rquickjs::Result<()> {
     for level in ["log", "info", "warn", "error", "debug"] {
         let host = Rc::clone(host);
         let write = move |values: Rest<Value<'_>>| {
-            let words: Vec<String> = values.0.iter().map(display).collect();
-            host.log(words.join(" "));
+            let mut line = String::new();
+            for (i, value) in values.0.iter().enumerate() {
+                if i > 0 {
+                    line.push(' ');
+                }
+                let word = display(value);
+                if line.len() + word.len() > MAX_CONSOLE_LINE_BYTES {
+                    let budget = MAX_CONSOLE_LINE_BYTES.saturating_sub(TRUNCATION_MARKER.len());
+                    if line.len() < budget {
+                        let mut take = (budget - line.len()).min(word.len());
+                        while take > 0 && !word.is_char_boundary(take) {
+                            take -= 1;
+                        }
+                        line.push_str(&word[..take]);
+                    } else {
+                        let mut cut = budget;
+                        while cut > 0 && !line.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        line.truncate(cut);
+                    }
+                    line.push_str(TRUNCATION_MARKER);
+                    break;
+                }
+                line.push_str(&word);
+            }
+            host.log(line);
         };
         console.set(level, Function::new(ctx.clone(), write)?)?;
     }
@@ -204,7 +313,13 @@ fn display(value: &Value<'_>) -> String {
     if let Some(n) = value.as_number() {
         return n.to_string();
     }
-    let json = value.ctx().json_stringify(value.clone()).ok().flatten();
+    let json = match value.ctx().json_stringify(value.clone()) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = value.ctx().catch();
+            None
+        }
+    };
     json.and_then(|s| s.to_string().ok())
         .unwrap_or_else(|| value.type_name().into())
 }
@@ -213,18 +328,27 @@ fn display(value: &Value<'_>) -> String {
 fn report(
     script: &str,
     error: &CaughtError<'_>,
-    console: &[String],
+    console: &RefCell<Vec<String>>,
     limits: &EvalLimits,
 ) -> String {
+    // Evaluate all JS property/getter/toJSON formatting before borrowing `console`, because
+    // custom getters or `toJSON()` methods on thrown values may invoke `console.log()`.
     let (message, stack) = match error {
         CaughtError::Exception(e) => {
-            let name: String = e.get("name").unwrap_or_default();
-            let message = e.message().unwrap_or_default();
+            let name: String = e.get("name").catch(e.ctx()).ok().unwrap_or_default();
+            let message = e.message().unwrap_or_else(|| {
+                let _ = e.ctx().catch();
+                String::new()
+            });
+            let stack = e.stack().unwrap_or_else(|| {
+                let _ = e.ctx().catch();
+                String::new()
+            });
             let message = match name.as_str() {
                 "" | "Error" => message,
                 _ => format!("{name}: {message}"),
             };
-            (message, e.stack().unwrap_or_default())
+            (message, stack)
         }
         // The engine throws null when it has no memory left for an error object.
         CaughtError::Value(v) if v.is_null() => ("out of memory".into(), String::new()),
@@ -249,27 +373,36 @@ fn report(
     if let Some((line, column)) = script_location(&stack)
         && let Some(source) = script.lines().nth(line - 1)
     {
-        let _ = write!(
-            out,
-            "\nat line {line}, column {column}:\n{line:>5} | {source}"
-        );
+        match column {
+            Some(col) => {
+                let _ = write!(out, "\nat line {line}, column {col}:\n{line:>5} | {source}");
+            }
+            None => {
+                let _ = write!(out, "\nat line {line}:\n{line:>5} | {source}");
+            }
+        }
     }
     let stack = stack.trim_end();
     if !stack.is_empty() {
         let _ = write!(out, "\nstack:\n{stack}");
     }
+    let console = console.borrow();
     if !console.is_empty() {
         let _ = write!(out, "\nconsole output:\n{}", console.join("\n"));
     }
     out
 }
 
-/// Line and column of the innermost script frame in a stack trace.
-fn script_location(stack: &str) -> Option<(usize, usize)> {
+/// Line and optional column of the innermost script frame in a stack trace.
+fn script_location(stack: &str) -> Option<(usize, Option<usize>)> {
     let position = stack.split(&format!("{SCRIPT_NAME}:")).nth(1)?;
-    let mut numbers = position.split(|c: char| !c.is_ascii_digit());
-    let line = numbers.next()?.parse().ok().filter(|&n| n > 0)?;
-    Some((line, numbers.next()?.parse().ok()?))
+    let line_len = position.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let line = position[..line_len].parse().ok().filter(|&n| n > 0)?;
+    let column = position[line_len..].strip_prefix(':').and_then(|rest| {
+        let col_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        rest[..col_len].parse().ok()
+    });
+    Some((line, column))
 }
 
 /// The built-in whose name is used by a variable that is read before it is initialized.
@@ -284,4 +417,38 @@ fn shadowed_builtin(message: &str) -> Option<&'static str> {
             .map(|(usage, _)| entry_name(usage))
             .find(|name| *name == word)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_location_handles_optional_column() {
+        assert_eq!(
+            script_location("    at f (script.js:12:34)\n    at <eval> (script.js:20:1)"),
+            Some((12, Some(34)))
+        );
+        assert_eq!(
+            script_location("    at f (script.js:12)\n    at <eval> (script.js:20:1)"),
+            Some((12, None))
+        );
+        assert_eq!(
+            script_location("    at <eval> (script.js:7)"),
+            Some((7, None))
+        );
+        assert_eq!(script_location("    at <eval> (script.js:0:5)"), None);
+        assert_eq!(script_location("no script frame"), None);
+    }
+
+    #[test]
+    fn truncate_line_caps_bytes_on_utf8_boundary() {
+        let short = "hello".to_string();
+        assert_eq!(truncate_line(short.clone()), short);
+
+        let long = "é".repeat(MAX_CONSOLE_LINE_BYTES);
+        let truncated = truncate_line(long);
+        assert!(truncated.len() <= MAX_CONSOLE_LINE_BYTES);
+        assert!(truncated.ends_with(TRUNCATION_MARKER));
+    }
 }

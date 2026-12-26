@@ -590,3 +590,231 @@ fn evaluations_are_independent_and_repeatable() {
         }
     }
 }
+
+#[test]
+fn reentrant_error_formatting_and_dangling_exceptions_do_not_panic() {
+    // Re-entrant `console.log()` inside thrown object's `toJSON()` and Error getters.
+    let err = eval_err(r#"throw { toJSON() { console.log("boom"); return { ok: true }; } };"#);
+    assert!(err.contains("boom"), "{err}");
+    assert!(err.contains("{\"ok\":true}"), "{err}");
+
+    let err = eval_err(
+        r#"
+        const e = new Error("orig");
+        Object.defineProperty(e, "name", { get() { console.log("from-name"); return "CustomErr"; } });
+        Object.defineProperty(e, "message", { get() { console.log("from-msg"); return "hello"; } });
+        Object.defineProperty(e, "stack", { get() { console.log("from-stack"); return "    at f (script.js:2)"; } });
+        throw e;
+        "#,
+    );
+    assert!(err.contains("CustomErr: hello"), "{err}");
+    assert!(err.contains("from-name"), "{err}");
+    assert!(err.contains("from-msg"), "{err}");
+    assert!(err.contains("from-stack"), "{err}");
+    assert!(err.contains("at line 2:"), "{err}");
+
+    // Dangling exceptions from circular objects or throwing toJSON() are cleared cleanly.
+    let a = eval(
+        r#"
+        const circ = {};
+        circ.self = circ;
+        console.log(circ);
+        console.log({ toJSON() { throw new Error("ignored"); } });
+        assembly().part("ok", cube(1));
+        "#,
+    );
+    assert_eq!(a.parts.len(), 1);
+
+    // Throwing getters / toJSON on a thrown value still format cleanly.
+    let err = eval_err(r#"throw { toJSON() { throw new Error("nested"); } };"#);
+    assert!(err.contains("uncaught object"), "{err}");
+
+    let err = eval_err(
+        r#"
+        const e = new Error("x");
+        Object.defineProperty(e, "name", { get() { throw new Error("bad-name"); } });
+        throw e;
+        "#,
+    );
+    assert!(err.contains("script error:"), "{err}");
+}
+
+#[test]
+fn sandbox_limits_assembly_triangles_profiles_gc_and_console() {
+    let generous = EvalLimits {
+        timeout: Duration::from_secs(30),
+        ..EvalLimits::default()
+    };
+
+    // Cumulative triangles in assembly.parts are capped (~1.8M tris per part -> 4th part hits 8M).
+    let err = evaluate_script_with_limits(
+        r#"
+        const p = circle(10, 450).union(circle(10, 450).translate(30, 0));
+        const s = p.extrude(10, 1000);
+        const asm = assembly();
+        for (let i = 0; i < 6; i++) asm.part("p" + i, s);
+        "#,
+        &ParamOverrides::new(),
+        &generous,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("triangles in total"), "{err}");
+
+    // Cyclic garbage holding solids cannot be freed by refcounting alone and relies on
+    // `ctx.run_gc()` retry when `track_triangles` hits MAX_LIVE_TRIANGLES.
+    let a = evaluate_script_with_limits(
+        r#"
+        const p = circle(10, 450).union(circle(10, 450).translate(30, 0));
+        const base = p.extrude(10, 1000);
+        for (let i = 0; i < 6; i++) {
+          const cycle = { solid: base.translate(i, 0, 0) };
+          cycle.self = cycle;
+        }
+        assembly().part("ok", cube(1));
+        "#,
+        &ParamOverrides::new(),
+        &generous,
+    )
+    .unwrap();
+    assert_eq!(a.parts.len(), 1);
+
+    // Total live Profile2D vertices are capped, while cyclic garbage is reclaimed via GC retry.
+    let err = eval_err(
+        r#"
+        const kept = [];
+        for (let i = 0; i < 1200; i++) kept.push(circle(10, 512));
+        "#,
+    );
+    assert!(err.contains("vertices in total"), "{err}");
+
+    let a = eval(
+        r#"
+        for (let i = 0; i < 1200; i++) {
+          const cycle = { profile: circle(10, 512) };
+          cycle.self = cycle;
+        }
+        assembly().part("ok", cube(1));
+        "#,
+    );
+    assert_eq!(a.parts.len(), 1);
+
+    // Oversized polygon() input is rejected before kernel allocation.
+    let err = eval_err(
+        r#"
+        const pts = new Array(100001);
+        for (let i = 0; i < pts.length; i++) pts[i] = [i, 0];
+        polygon(pts);
+        "#,
+    );
+    assert!(err.contains("at most 100000 points"), "{err}");
+
+    // Extrusion triangle pre-check triggers before calling the kernel.
+    let err = eval_err(
+        r#"
+        let p = circle(1, 512);
+        for (let i = 1; i < 6; i++) p = p.union(circle(1, 512).translate(i * 3, 0));
+        p.extrude(10, 1000);
+        "#,
+    );
+    assert!(err.contains("extrusion would produce"), "{err}");
+
+    // Console log lines are truncated cleanly even with multi-byte UTF-8 characters.
+    let err = eval_err(
+        r#"
+        console.log("é".repeat(5000));
+        throw new Error("after");
+        "#,
+    );
+    assert!(err.contains("... (truncated)"), "{err}");
+    let logged = err.split("console output:\n").nth(1).unwrap();
+    assert!(logged.len() <= 2048, "console line len {}", logged.len());
+}
+
+#[test]
+fn f32_bounds_and_unknown_material_are_rejected() {
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "assembly().part('a', cube(1), { material: 'aluminun' });",
+            &["unknown material", "aluminun", "PLA", "aluminum", "steel"],
+        ),
+        (
+            "assembly().part('a', cube(1), { mass_g: 1e-100 });",
+            &["`mass_g`", "32-bit float"],
+        ),
+        (
+            "assembly().part('a', cube(1), { mass_g: 1e300 });",
+            &["`mass_g`", "32-bit float"],
+        ),
+        (
+            "assembly().part('a', cube(1), { at: [1e300, 0, 0] });",
+            &["`at`", "32-bit float"],
+        ),
+        (
+            "assembly().part('a', cube(1).translate(1e100, 0, 0));",
+            &["32-bit float"],
+        ),
+        (
+            "assembly().part('a', cube(1)).test('t', { dt_s: 1e-100 });",
+            &["`dt_s`", "32-bit float"],
+        ),
+        (
+            "assembly().part('a', cube(1)).test('t', { duration_s: 1e-100 });",
+            &["`duration_s`", "32-bit float"],
+        ),
+        (
+            "assembly().part('a', cube(1)).test('t', { duration_s: 1e300 });",
+            &["`duration_s`", "32-bit float"],
+        ),
+        (
+            "assembly().part('a', cube(1)).test('t', { pushes: [{ target: 'a', dir: [1, 0, 0], force_n: 1, duration_s: 1e-100 }] });",
+            &["`duration_s`", "32-bit float"],
+        ),
+        (
+            "assembly().part('a', cube(1)).test('t', { pushes: [{ target: 'a', dir: [1, 0, 0], force_n: 1e300 }] });",
+            &["`force_n`", "32-bit float"],
+        ),
+    ];
+    for (script, expected) in cases {
+        let message = eval_err(script);
+        for text in *expected {
+            assert!(
+                message.contains(text),
+                "{text:?} is missing for {script:?}:\n{message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn binding_and_ux_fixes() {
+    // Profile2D.intersect folds across all operands and arrays.
+    let a = eval(
+        r#"
+        const p = rect(10, 10).intersect(rect(6, 10), rect(10, 4));
+        const q = rect(10, 10).intersect([rect(5, 10), rect(10, 3)]);
+        assembly().part("p", p.extrude(1)).part("q", q.extrude(1));
+        "#,
+    );
+    assert_eq!(part(&a, "p").stats.size_mm, [6.0, 4.0, 1.0]);
+    assert_eq!(part(&a, "q").stats.size_mm, [5.0, 3.0, 1.0]);
+
+    // Opts::new rejects Solid, Profile2D, and Assembly instances.
+    assert!(eval_err("box(1, 2, 3, cube(1));").contains("expected an options object, got a Solid"));
+    assert!(
+        eval_err("box(1, 2, 3, circle(1));")
+            .contains("expected an options object, got a Profile2D")
+    );
+    assert!(
+        eval_err("box(1, 2, 3, assembly());")
+            .contains("expected an options object, got an Assembly")
+    );
+
+    // Solid.scale rejects missing `sy` when `sz` is given.
+    let err = eval_err("cube(1).scale(2, undefined, 3);");
+    assert!(err.contains("`sy`") && err.contains("undefined"), "{err}");
+    let err = eval_err("cube(1).scale(2, null, 3);");
+    assert!(err.contains("`sy`") && err.contains("null"), "{err}");
+    let err = eval_err("cube(1).scale(2, undefined, 'bad');");
+    assert!(err.contains("`sz`"), "{err}");
+}

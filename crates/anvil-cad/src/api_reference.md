@@ -32,7 +32,7 @@ for flags.
 
 Profile2D methods:
 
-- `.union(...others)`, `.subtract(...others)`, `.intersect(other)`, `.hull()`
+- `.union(...others)`, `.subtract(...others)`, `.intersect(...others)`, `.hull()`
 - `.offset(delta, joinType?)` grows or, if negative, shrinks the outline. `joinType` is
   `"round"` (default), `"miter"`, `"square"` or `"bevel"`
 - `.translate(x, y)`, `.rotate(deg)`, `.scale(sx, sy?)`

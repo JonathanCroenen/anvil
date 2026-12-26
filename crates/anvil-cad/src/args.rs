@@ -1,7 +1,8 @@
 //! Validation of JavaScript arguments and option objects, with messages a script author can act on.
 
+use crate::assembly::JsAssembly;
 use crate::bindings::{JsProfile, JsSolid};
-use crate::geom::{Profile2D, Solid};
+use crate::geom::{MAX_PROFILE_VERTICES, Profile2D, Solid};
 use crate::runtime::Host;
 use rquickjs::{Ctx, Error, Exception, Object, Result, Value};
 use serde::de::DeserializeOwned;
@@ -35,9 +36,18 @@ fn describe(value: &Value<'_>) -> String {
         Some(o) if o.as_class::<JsProfile>().is_some() => {
             "a Profile2D (use .extrude() or .revolve() to make it a Solid)".into()
         }
+        Some(o) if o.as_class::<JsAssembly>().is_some() => "an Assembly".into(),
         Some(_) => "an object".into(),
         None => value.type_name().into(),
     }
+}
+
+fn is_script_class(value: &Value<'_>) -> bool {
+    value.as_object().is_some_and(|o| {
+        o.as_class::<JsSolid>().is_some()
+            || o.as_class::<JsProfile>().is_some()
+            || o.as_class::<JsAssembly>().is_some()
+    })
 }
 
 /// Outcome of a conversion, with the reason for a failure.
@@ -192,6 +202,12 @@ impl<'js> Args<'js> {
         self.read(index, name, |v| {
             let points = v.value.as_array();
             let points = points.ok_or_else(|| v.expected("an array of [x, y] points"))?;
+            if points.len() > MAX_PROFILE_VERTICES {
+                return Err(format!(
+                    "`{name}` may have at most {MAX_PROFILE_VERTICES} points, got {}",
+                    points.len()
+                ));
+            }
             (0..points.len())
                 .map(|i| {
                     let point = points.get(i).map_err(|e| e.to_string())?;
@@ -217,7 +233,7 @@ impl<'js> Args<'js> {
         value
             .as_object()
             .and_then(|o| o.as_class::<JsProfile>())
-            .map(|p| p.borrow().0.clone())
+            .map(|p| p.borrow().profile.clone())
             .ok_or_else(|| self.error(Checked { label, value }.expected("a Profile2D")))
     }
 
@@ -284,7 +300,7 @@ impl<'js> Opts<'js> {
         keys: &[&str],
     ) -> Result<Self> {
         let object = match value {
-            Some(v) if v.is_array() || v.is_function() || !v.is_object() => {
+            Some(v) if v.is_array() || v.is_function() || !v.is_object() || is_script_class(&v) => {
                 let got = describe(&v);
                 return Err(throw(
                     ctx,

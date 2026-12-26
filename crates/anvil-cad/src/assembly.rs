@@ -105,6 +105,62 @@ fn param<'js>(a: &Args<'js>) -> Result<Value<'js>> {
     Ok(Value::new_number(a.ctx.clone(), value))
 }
 
+fn cast_f32(o: &Opts<'_>, key: &str, value: f64) -> Result<f32> {
+    let f = value as f32;
+    if !f.is_finite() {
+        return Err(o.error(format!(
+            "`{key}` must be representable as a finite 32-bit float, got {value}"
+        )));
+    }
+    Ok(f)
+}
+
+fn f32_opt(o: &Opts<'_>, key: &str) -> Result<Option<f32>> {
+    o.number(key)?.map(|v| cast_f32(o, key, v)).transpose()
+}
+
+fn f32_positive(o: &Opts<'_>, key: &str) -> Result<Option<f32>> {
+    o.number_in(
+        key,
+        f64::from(f32::MIN_POSITIVE)..=f64::from(f32::MAX),
+        "greater than 0 and representable as a 32-bit float",
+    )?
+    .map(|v| cast_f32(o, key, v))
+    .transpose()
+}
+
+fn f32_non_neg(o: &Opts<'_>, key: &str) -> Result<Option<f32>> {
+    o.number_in(
+        key,
+        0.0..=f64::from(f32::MAX),
+        ">= 0 and representable as a 32-bit float",
+    )?
+    .map(|v| cast_f32(o, key, v))
+    .transpose()
+}
+
+fn f32_vec<const N: usize>(o: &Opts<'_>, key: &str) -> Result<Option<[f32; N]>> {
+    let Some(values) = o.vector::<N>(key)? else {
+        return Ok(None);
+    };
+    let mut out = [0.0f32; N];
+    for (slot, v) in out.iter_mut().zip(values) {
+        *slot = cast_f32(o, key, v)?;
+    }
+    Ok(Some(out))
+}
+
+fn f32_numbers(o: &Opts<'_>, key: &str) -> Result<Option<Vec<f32>>> {
+    let Some(values) = o.numbers(key)? else {
+        return Ok(None);
+    };
+    values
+        .into_iter()
+        .map(|v| cast_f32(o, key, v))
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
 fn to_f32<const N: usize>(v: [f64; N]) -> [f32; N] {
     v.map(|x| x as f32)
 }
@@ -197,7 +253,19 @@ fn add_part<'js>(a: &Args<'js>, method: &str, is_payload: bool) -> Result<Value<
             "the solid is empty; check that a .subtract() or .intersect() did not remove everything",
         ));
     }
+    if a.host.assembly.borrow().part_by_name(&name).is_some() {
+        return Err(o.error("a part with this name already exists"));
+    }
 
+    let material = match o.string("material")? {
+        None => Material::default(),
+        Some(mat) => Material::try_preset(&mat).ok_or_else(|| {
+            o.error(format!(
+                "unknown material {mat:?}; known materials: {}",
+                Material::KNOWN_PRESETS.join(", ")
+            ))
+        })?,
+    };
     let [rx, ry, rz] = o.vector("rot")?.unwrap_or_default();
     let rotation = DQuat::from_mat3(&rotation_xyz_deg(rx, ry, rz)).normalize();
     let infill = o.number_in(
@@ -205,24 +273,41 @@ fn add_part<'js>(a: &Args<'js>, method: &str, is_payload: bool) -> Result<Value<
         0.0..=1.0,
         "a fraction from 0 to 1 (0.25 means 25%)",
     )?;
+    let mass_override_g = f32_positive(&o, "mass_g")?;
+    let position = f32_vec(&o, "at")?.unwrap_or_default();
+    let explode_dir = f32_vec(&o, "explode_dir")?;
+    let part_color = color(&o)?.unwrap_or_else(|| default_color(a, is_payload));
+    let fixed = o.boolean("fixed")?.unwrap_or(false);
+    let hint = collider_hint(&o, &solid)?;
+    if let ColliderHint::CompoundConvex(hulls) = &hint
+        && hulls
+            .iter()
+            .flatten()
+            .any(|p| !p.iter().all(|c| c.is_finite()))
+    {
+        return Err(o.error("collider coordinates overflow 32-bit float precision"));
+    }
+
+    a.host
+        .check_assembly_triangles(&a.ctx, solid.manifold.num_tri())
+        .map_err(|e| o.error(e))?;
+    let mesh = solid.to_mesh().map_err(|e| o.error(e))?;
+    let tri_count = mesh.indices.len();
+
     let mut part = Part {
-        mesh: solid.to_mesh(),
-        color: color(&o)?.unwrap_or_else(|| default_color(a, is_payload)),
-        material: o
-            .string("material")?
-            .map_or_else(Material::default, |m| Material::preset(&m)),
+        mesh,
+        color: part_color,
+        material,
         infill: infill.unwrap_or(DEFAULT_INFILL) as f32,
-        mass_override_g: o
-            .number_in("mass_g", f64::MIN_POSITIVE.., "greater than 0")?
-            .map(|m| m as f32),
+        mass_override_g,
         is_payload,
-        fixed: o.boolean("fixed")?.unwrap_or(false),
+        fixed,
         initial_pose: Pose {
-            position: to_f32(o.vector("at")?.unwrap_or_default()),
+            position,
             rotation: rotation.as_quat().to_array(),
         },
-        collider_hint: collider_hint(&o, &solid)?,
-        explode_dir: o.vector("explode_dir")?.map(to_f32),
+        collider_hint: hint,
+        explode_dir,
         stats: PartStats {
             gear: solid.gear.clone(),
             ..PartStats::default()
@@ -236,6 +321,7 @@ fn add_part<'js>(a: &Args<'js>, method: &str, is_payload: bool) -> Result<Value<
         return Err(o.error("a part with this name already exists"));
     }
     assembly.parts.push(part);
+    a.host.add_assembly_triangles(tri_count);
     Ok(a.this.clone())
 }
 
@@ -257,7 +343,7 @@ fn add_joint<'js>(a: &Args<'js>) -> Result<Value<'js>> {
     let o = a.opts(0, &format!("joint({name:?})"), keys)?;
     let kind: JointKind = o.require("kind", o.choice("kind")?)?;
 
-    let mut anchor = o.vector("anchor")?.map(to_f32);
+    let mut anchor = f32_vec(&o, "anchor")?;
     let mut axis = o.direction("axis")?;
     // Couplings and welds act the same wherever they are anchored.
     if !matches!(
@@ -269,7 +355,7 @@ fn add_joint<'js>(a: &Args<'js>) -> Result<Value<'js>> {
     if !matches!(kind, JointKind::Revolute | JointKind::Prismatic) {
         axis = axis.or(Some([0.0, 0.0, 1.0]));
     }
-    let limits = o.vector("limits")?.map(to_f32);
+    let limits = f32_vec(&o, "limits")?;
     if let Some([low, high]) = limits.filter(|[low, high]| low > high) {
         return Err(o.error(format!("`limits` must be [min, max], got [{low}, {high}]")));
     }
@@ -281,11 +367,9 @@ fn add_joint<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         anchor: o.require("anchor", anchor)?,
         axis: o.require("axis", axis)?,
         limits,
-        motor_velocity: o.number("motor_velocity")?.map(|v| v as f32),
-        motor_max_force: o
-            .number_in("motor_max_force", 0.0.., ">= 0")?
-            .map(|v| v as f32),
-        gear_ratio: o.number("gear_ratio")?.map(|v| v as f32),
+        motor_velocity: f32_opt(&o, "motor_velocity")?,
+        motor_max_force: f32_non_neg(&o, "motor_max_force")?,
+        gear_ratio: f32_opt(&o, "gear_ratio")?,
         name,
     };
     let mut assembly = a.host.assembly.borrow_mut();
@@ -299,13 +383,11 @@ fn add_joint<'js>(a: &Args<'js>) -> Result<Value<'js>> {
 fn add_push(o: &Opts<'_>) -> Result<PushDef> {
     Ok(PushDef {
         target: o.require("target", o.string("target")?)?,
-        point: o.vector("point")?.map(to_f32),
+        point: f32_vec(o, "point")?,
         dir: o.require("dir", o.direction("dir")?)?,
-        force_n: o.require("force_n", o.number("force_n")?)? as f32,
-        start_s: o.number_in("start_s", 0.0.., ">= 0")?.unwrap_or(0.0) as f32,
-        duration_s: o
-            .number_in("duration_s", f64::MIN_POSITIVE.., "greater than 0")?
-            .unwrap_or(DEFAULT_PUSH_DURATION_S) as f32,
+        force_n: o.require("force_n", f32_opt(o, "force_n")?)?,
+        start_s: f32_non_neg(o, "start_s")?.unwrap_or(0.0),
+        duration_s: f32_positive(o, "duration_s")?.unwrap_or(DEFAULT_PUSH_DURATION_S as f32),
     })
 }
 
@@ -325,29 +407,22 @@ fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         "contact_mode",
     ];
     let o = a.opts(1, &format!("test({name:?})"), keys)?;
-    let positive = |key| o.number_in(key, f64::MIN_POSITIVE.., "greater than 0");
     let push_keys = &["target", "point", "dir", "force_n", "start_s", "duration_s"];
     let pushes = o.list("pushes", push_keys)?;
     let d = SimTestDef::default();
     let test = SimTestDef {
-        duration_s: positive("duration_s")?.map_or(d.duration_s, |v| v as f32),
-        dt_s: positive("dt_s")?.map_or(d.dt_s, |v| v as f32),
+        duration_s: f32_positive(&o, "duration_s")?.unwrap_or(d.duration_s),
+        dt_s: f32_positive(&o, "dt_s")?.unwrap_or(d.dt_s),
         gravity: o.boolean("gravity")?.unwrap_or(d.gravity),
         ground_plane: o.boolean("ground_plane")?.unwrap_or(d.ground_plane),
-        ground_z_mm: o.number("ground_z_mm")?.map(|v| v as f32),
-        ground_friction: o
-            .number_in("ground_friction", 0.0.., ">= 0")?
-            .map_or(d.ground_friction, |v| v as f32),
+        ground_z_mm: f32_opt(&o, "ground_z_mm")?,
+        ground_friction: f32_non_neg(&o, "ground_friction")?.unwrap_or(d.ground_friction),
         pushes: pushes.iter().map(add_push).collect::<Result<_>>()?,
-        sweep_forces_n: o
-            .numbers("sweep_forces_n")?
-            .map(|v| v.into_iter().map(|f| f as f32).collect()),
+        sweep_forces_n: f32_numbers(&o, "sweep_forces_n")?,
         check_interference: o
             .boolean("check_interference")?
             .unwrap_or(d.check_interference),
-        min_clearance_mm: o
-            .number_in("min_clearance_mm", 0.0.., ">= 0")?
-            .map_or(d.min_clearance_mm, |v| v as f32),
+        min_clearance_mm: f32_non_neg(&o, "min_clearance_mm")?.unwrap_or(d.min_clearance_mm),
         contact_mode: o.choice("contact_mode")?.unwrap_or(d.contact_mode),
         name,
     };

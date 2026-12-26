@@ -4,7 +4,7 @@
 //! two parts made with the same value mesh at their nominal center distance. Each part gives up
 //! half of the flank gap.
 
-use crate::geom::{Profile2D, Solid};
+use crate::geom::{MAX_DIVISIONS, MAX_TRIANGLES, Profile2D, Solid};
 use anvil_core::{ColliderHint, GearMeta};
 use anyhow::{Result, ensure};
 use glam::DVec2;
@@ -24,6 +24,12 @@ const ROOT_STEPS: usize = 8;
 const MESH_TWIST_STEP_DEG: f64 = 2.0;
 /// Twist covered by one convex collider slice of a helical tooth.
 const COLLIDER_TWIST_STEP_DEG: f64 = 5.0;
+/// Maximum axial collider slices per tooth before falling back to VHACD.
+const MAX_COLLIDER_SLICES: u32 = 200;
+/// Maximum total convex hulls in a compound gear collider before falling back to VHACD.
+const MAX_COLLIDER_HULLS: usize = 4096;
+/// Maximum inward concavity (as a fraction of `module`) tolerated in a single tooth collider hull.
+const MAX_TOOTH_CONCAVITY_RATIO: f64 = 0.005;
 /// Corners of the convex hub collider.
 const HUB_CORNERS: u32 = 48;
 
@@ -54,20 +60,21 @@ pub struct RackSpec {
 }
 
 fn ensure_tooth_params(module: f64, thickness: f64, angle_deg: f64, clearance: f64) -> Result<()> {
+    let positive_f32 = f64::from(f32::MIN_POSITIVE)..=f64::from(f32::MAX);
     ensure!(
-        module > 0.0,
-        "`module` must be greater than 0, got {module}"
+        positive_f32.contains(&module),
+        "`module` must be greater than 0 and representable as a 32-bit float, got {module}"
     );
     ensure!(
-        thickness > 0.0,
-        "`thickness` must be greater than 0, got {thickness}"
+        positive_f32.contains(&thickness),
+        "`thickness` must be greater than 0 and representable as a 32-bit float, got {thickness}"
     );
     ensure!(
         (10.0..=35.0).contains(&angle_deg),
         "`pressure_angle` must be between 10 and 35 degrees, got {angle_deg}"
     );
     ensure!(
-        clearance >= 0.0,
+        clearance >= 0.0 && clearance.is_finite(),
         "`clearance` must be >= 0, got {clearance}"
     );
     Ok(())
@@ -95,11 +102,15 @@ impl GearTooth {
         let pitch_r = 0.5 * m * z;
         let base_r = pitch_r * alpha.cos();
         let half_gap = 0.5 * spec.clearance;
+        // On a helical gear the 3D surface normal tilts out of the transverse plane by the base
+        // helix angle, so achieving `half_gap` normal clearance requires a wider transverse shift.
+        let base_helix = (alpha.cos() * spec.helix_deg.to_radians().tan()).atan();
+        let transverse_half_gap = half_gap / base_helix.cos();
 
-        // Moving an involute along its normal rotates it about its base circle.
+        // Moving an involute along its transverse normal rotates it about its base circle.
         let base_half_angle = PI / (2.0 * z) + alpha.tan()
             - alpha
-            - half_gap / base_r
+            - transverse_half_gap / base_r
             - 0.5 * spec.backlash / pitch_r;
 
         let cutter_depth = ADDENDUM * m + half_gap;
@@ -112,7 +123,7 @@ impl GearTooth {
             half_pitch_angle: PI / z,
             cutter_r: pitch_r - cutter_depth,
             cutter_half_width: 0.25 * PI * m - cutter_depth * alpha.tan()
-                + half_gap / alpha.cos()
+                + transverse_half_gap / alpha.cos()
                 + 0.5 * spec.backlash,
         };
         ensure!(
@@ -127,17 +138,27 @@ impl GearTooth {
             spec.clearance,
             spec.backlash
         );
-        if tooth.half_angle(tooth.tip_r) * tooth.tip_r < min_tip {
+        if tooth.half_angle(tooth.tip_r) * tooth.tip_r <= min_tip {
             let (mut low, mut high) = (pitch_r, tooth.tip_r);
-            for _ in 0..40 {
+            for _ in 0..48 {
                 let mid = 0.5 * (low + high);
-                if tooth.half_angle(mid) * mid < min_tip {
+                if tooth.half_angle(mid) * mid <= min_tip {
                     high = mid;
                 } else {
                     low = mid;
                 }
             }
             tooth.tip_r = low;
+        }
+        for r in tooth.flank_radii() {
+            ensure!(
+                tooth.half_angle(r) * r > min_tip,
+                "undercut pinches the tooth neck (teeth={}, pressure_angle={}, clearance={}, backlash={}); use more teeth, a larger `pressure_angle`, or smaller `clearance`/`backlash`",
+                spec.teeth,
+                spec.pressure_angle_deg,
+                spec.clearance,
+                spec.backlash
+            );
         }
         Ok(tooth)
     }
@@ -176,24 +197,115 @@ impl GearTooth {
         let roll = |r: f64| ((r / self.base_r).powi(2) - 1.0).max(0.0).sqrt();
         let (from, to) = (roll(self.root_r.max(self.base_r)), roll(self.tip_r));
         radii.extend((0..=INVOLUTE_STEPS).map(|i| {
-            let t = from + (to - from) * i as f64 / INVOLUTE_STEPS as f64;
-            self.base_r * (1.0 + t * t).sqrt()
+            if i == INVOLUTE_STEPS {
+                self.tip_r
+            } else {
+                let t = from + (to - from) * i as f64 / INVOLUTE_STEPS as f64;
+                self.base_r * (1.0 + t * t).sqrt()
+            }
         }));
         radii.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
         radii
     }
 
+    /// Upper flank points (y > 0) from root to tip.
+    fn upper_flank(&self) -> Vec<DVec2> {
+        self.flank_radii()
+            .into_iter()
+            .map(|r| r * DVec2::from_angle(self.half_angle(r)))
+            .collect()
+    }
+
     /// Counter-clockwise outline of the tooth centered on +X, from root to tip to root.
     fn outline(&self) -> Vec<DVec2> {
-        let radii = self.flank_radii();
-        let flank = |side: f64| {
-            let point = move |&r: &f64| r * DVec2::from_angle(side * self.half_angle(r));
-            radii.iter().map(point).collect::<Vec<_>>()
-        };
-        let mut points = flank(-1.0);
-        points.push(DVec2::new(self.tip_r, 0.0));
-        points.extend(flank(1.0).into_iter().rev());
-        points
+        let upper = self.upper_flank();
+        symmetric_outline(&upper, Some(self.tip_r))
+    }
+
+    /// One or more symmetric CCW tooth slices whose convex hulls stay within `tol` of the flank.
+    ///
+    /// Returns `None` if the flank is not monotonic in X.
+    fn collider_outlines(&self, tol: f64) -> Option<Vec<Vec<DVec2>>> {
+        let upper = self.upper_flank();
+        if upper.windows(2).any(|w| w[1].x <= w[0].x) {
+            return None;
+        }
+        let mut pieces = Vec::new();
+        split_flank(&upper, tol, &mut pieces);
+        let last = pieces.len().saturating_sub(1);
+        Some(
+            pieces
+                .into_iter()
+                .enumerate()
+                .map(|(i, slice)| symmetric_outline(slice, (i == last).then_some(self.tip_r)))
+                .collect(),
+        )
+    }
+}
+
+/// Builds a counter-clockwise tooth outline symmetric about +X from an upper flank slice.
+fn symmetric_outline(upper: &[DVec2], tip_r: Option<f64>) -> Vec<DVec2> {
+    let mut points = Vec::with_capacity(2 * upper.len() + usize::from(tip_r.is_some()));
+    points.extend(upper.iter().map(|p| DVec2::new(p.x, -p.y)));
+    if let Some(tip_r) = tip_r {
+        points.push(DVec2::new(tip_r, 0.0));
+    }
+    points.extend(upper.iter().rev().copied());
+    points
+}
+
+/// Maximum inward distance from any point of an X-monotonic upper flank to its upper convex hull.
+fn max_flank_concavity(pts: &[DVec2]) -> (f64, usize) {
+    let mut hull: Vec<DVec2> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        while hull.len() >= 2 {
+            let a = hull[hull.len() - 2];
+            let b = hull[hull.len() - 1];
+            if (b - a).perp_dot(p - b) > 0.0 {
+                hull.pop();
+            } else {
+                break;
+            }
+        }
+        hull.push(p);
+    }
+
+    let mut max_d = 0.0;
+    let mut max_idx = 0;
+    let mut seg = 0;
+    for (idx, &p) in pts.iter().enumerate() {
+        while seg + 1 < hull.len() && hull[seg + 1].x < p.x - 1e-12 {
+            seg += 1;
+        }
+        if seg + 1 < hull.len() {
+            let h0 = hull[seg];
+            let h1 = hull[seg + 1];
+            let edge = h1 - h0;
+            let len = edge.length();
+            if len > 0.0 {
+                let d = (p - h0).perp_dot(edge) / len;
+                if d > max_d {
+                    max_d = d;
+                    max_idx = idx;
+                }
+            }
+        }
+    }
+    (max_d, max_idx)
+}
+
+/// Splits an undercut flank at its deepest concavity until every piece's hull stays within `tol`.
+fn split_flank<'a>(pts: &'a [DVec2], tol: f64, out: &mut Vec<&'a [DVec2]>) {
+    if pts.len() <= 2 {
+        out.push(pts);
+        return;
+    }
+    let (max_d, midx) = max_flank_concavity(pts);
+    if max_d <= tol || midx == 0 || midx + 1 >= pts.len() {
+        out.push(pts);
+    } else {
+        split_flank(&pts[..=midx], tol, out);
+        split_flank(&pts[midx..], tol, out);
     }
 }
 
@@ -235,6 +347,11 @@ pub fn spur_gear(spec: &SpurGearSpec) -> Result<Solid> {
     );
     let tooth = GearTooth::new(spec)?;
     ensure!(
+        (tooth.tip_r as f32).is_finite(),
+        "gear outer radius ({}) overflows 32-bit float precision",
+        tooth.tip_r
+    );
+    ensure!(
         spec.bore >= 0.0 && 0.5 * spec.bore < tooth.root_r,
         "`bore` diameter must be between 0 and the root diameter ({:.2}), got {}",
         2.0 * tooth.root_r,
@@ -258,21 +375,54 @@ pub fn spur_gear(spec: &SpurGearSpec) -> Result<Solid> {
     let twist = spec.thickness * spec.helix_deg.to_radians().tan() / tooth.pitch_r;
     let twist_deg = twist.to_degrees();
     let mesh_slices = (twist_deg.abs() / MESH_TWIST_STEP_DEG).ceil() as u32;
+    ensure!(
+        mesh_slices <= MAX_DIVISIONS,
+        "spurGear helical twist ({twist_deg:.1}°) requires {mesh_slices} slices (limit {MAX_DIVISIONS}); reduce `thickness` or `helix_deg`, or increase `teeth`/`module`"
+    );
+    let estimated_triangles = profile
+        .section
+        .num_vert()
+        .saturating_mul(mesh_slices.max(1) as usize)
+        .saturating_mul(2);
+    ensure!(
+        estimated_triangles <= MAX_TRIANGLES,
+        "spurGear would produce about {estimated_triangles} triangles (limit {MAX_TRIANGLES}); reduce `teeth`, `thickness`, or `helix_deg`"
+    );
     let mut solid = profile.extrude(spec.thickness, Some(mesh_slices), twist_deg, DVec2::ONE)?;
 
-    let hub: Vec<DVec2> = (0..HUB_CORNERS)
-        .map(|i| tooth.root_r * DVec2::from_angle(TAU * f64::from(i) / f64::from(HUB_CORNERS)))
-        .collect();
-    let mut hulls = vec![prism_points(&hub, (0.0, 0.0), (spec.thickness, 0.0))];
+    let collider_tol =
+        (MAX_TOOTH_CONCAVITY_RATIO * spec.module).min(0.25 * spec.clearance.max(0.01));
     let slices = (twist_deg.abs() / COLLIDER_TWIST_STEP_DEG).ceil().max(1.0) as u32;
-    for i in 0..spec.teeth {
-        let level = |s: u32| {
-            let t = f64::from(s) / f64::from(slices);
-            (t * spec.thickness, tooth_angle(i) + t * twist)
-        };
-        hulls.extend((0..slices).map(|s| prism_points(&outline, level(s), level(s + 1))));
-    }
-    solid.collider_hint = Some(ColliderHint::CompoundConvex(hulls));
+    solid.collider_hint = Some(match tooth.collider_outlines(collider_tol) {
+        Some(pieces)
+            if slices <= MAX_COLLIDER_SLICES
+                && 1usize.saturating_add(
+                    (spec.teeth as usize)
+                        .saturating_mul(pieces.len())
+                        .saturating_mul(slices as usize),
+                ) <= MAX_COLLIDER_HULLS =>
+        {
+            let hub: Vec<DVec2> = (0..HUB_CORNERS)
+                .map(|i| {
+                    tooth.root_r * DVec2::from_angle(TAU * f64::from(i) / f64::from(HUB_CORNERS))
+                })
+                .collect();
+            let mut hulls =
+                Vec::with_capacity(1 + spec.teeth as usize * pieces.len() * slices as usize);
+            hulls.push(prism_points(&hub, (0.0, 0.0), (spec.thickness, 0.0)));
+            for i in 0..spec.teeth {
+                let level = |s: u32| {
+                    let t = f64::from(s) / f64::from(slices);
+                    (t * spec.thickness, tooth_angle(i) + t * twist)
+                };
+                for piece in &pieces {
+                    hulls.extend((0..slices).map(|s| prism_points(piece, level(s), level(s + 1))));
+                }
+            }
+            ColliderHint::CompoundConvex(hulls)
+        }
+        _ => ColliderHint::AutoVhacd,
+    });
     solid.gear = Some(GearMeta {
         teeth: spec.teeth,
         module_mm: spec.module as f32,
@@ -459,7 +609,7 @@ mod tests {
         let b = gear.bounds().unwrap();
         assert!((b.max.x - 18.0).abs() < 1e-6, "tip radius {}", b.max.x);
         assert_eq!((b.min.z, b.max.z), (0.0, 8.0));
-        assert!(gear.to_mesh().is_watertight_manifold());
+        assert!(gear.to_mesh().unwrap().is_watertight_manifold());
 
         let meta = gear.gear.as_ref().unwrap();
         assert_eq!((meta.teeth, meta.pitch_radius_mm), (16, 16.0));
@@ -504,15 +654,21 @@ mod tests {
 
     #[test]
     fn opposite_helices_mesh() {
-        let a = SpurGearSpec {
-            helix_deg: 20.0,
-            ..gear_spec(16)
-        };
-        let b = SpurGearSpec {
-            helix_deg: -20.0,
-            ..gear_spec(24)
-        };
-        assert!(rolling_gap(&a, &b) > 0.1);
+        for helix_deg in [20.0, 45.0] {
+            let a = SpurGearSpec {
+                helix_deg,
+                ..gear_spec(16)
+            };
+            let b = SpurGearSpec {
+                helix_deg: -helix_deg,
+                ..gear_spec(24)
+            };
+            let gap = rolling_gap(&a, &b);
+            assert!(
+                (0.185..0.215).contains(&gap),
+                "helix {helix_deg}° leaves 3D normal gap {gap}"
+            );
+        }
     }
 
     #[test]
@@ -540,10 +696,55 @@ mod tests {
 
     #[test]
     fn gear_collider_is_one_hub_plus_one_hull_per_tooth() {
-        for teeth in [10, 16, 48] {
+        for teeth in [16, 24, 48] {
             let gear = spur_gear(&gear_spec(teeth)).unwrap();
             assert_eq!(hulls(&gear).len(), teeth as usize + 1);
             assert_collider_matches(&gear, 0.005);
+        }
+    }
+
+    #[test]
+    fn undercut_gear_colliders_split_and_clear_mating_gear() {
+        for (a_teeth, b_teeth, clearance) in
+            [(6, 6, 0.08), (6, 6, 0.2), (8, 48, 0.2), (10, 10, 0.2)]
+        {
+            let a = SpurGearSpec {
+                clearance,
+                ..gear_spec(a_teeth)
+            };
+            let b = SpurGearSpec {
+                clearance,
+                ..gear_spec(b_teeth)
+            };
+            let (driver, driven) = (spur_gear(&a).unwrap(), spur_gear(&b).unwrap());
+            assert!(
+                hulls(&driver).len() > a_teeth as usize + 1,
+                "{a_teeth} teeth should split undercut tooth colliders"
+            );
+            assert_collider_matches(&driver, 0.005);
+
+            let c_driver = collider_solid(&driver);
+            let c_driven = collider_solid(&driven);
+            let distance = 0.5 * a.module * f64::from(a.teeth + b.teeth);
+            let ratio = f64::from(a.teeth) / f64::from(b.teeth);
+            let min_gap = (0..12)
+                .map(|step| {
+                    let angle = 360.0 / f64::from(a.teeth) * f64::from(step) / 12.0;
+                    let left = c_driver.rotate(0.0, 0.0, angle);
+                    let right = c_driven
+                        .rotate(0.0, 0.0, mesh_phase_deg(b.teeth) - angle * ratio)
+                        .translate(distance, 0.0, 0.0);
+                    assert!(
+                        left.intersection(&right).is_empty(),
+                        "colliders of {a_teeth}/{b_teeth} (clearance {clearance}) collide at {angle}°"
+                    );
+                    left.min_gap(&right, 5.0)
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                min_gap > 0.7 * clearance,
+                "colliders of {a_teeth}/{b_teeth} (clearance {clearance}) narrowed gap to {min_gap}"
+            );
         }
     }
 
@@ -560,7 +761,7 @@ mod tests {
         assert_eq!(hulls(&bar).len(), 8);
         assert_collider_matches(&bar, 1e-4);
         assert!((bar.bounds().unwrap().size().x - 7.0 * PI * 2.0).abs() < 1e-6);
-        assert!(bar.to_mesh().is_watertight_manifold());
+        assert!(bar.to_mesh().unwrap().is_watertight_manifold());
     }
 
     #[test]
@@ -607,6 +808,45 @@ mod tests {
             })
             .contains("no tooth")
         );
+        // Pitch circle still has plenty of width, while undercut pinches the tooth neck.
+        let pinched = SpurGearSpec {
+            teeth: 6,
+            module: 1.0,
+            thickness: 4.0,
+            bore: 0.0,
+            pressure_angle_deg: 10.0,
+            clearance: 0.2,
+            helix_deg: 0.0,
+            backlash: 0.8,
+        };
+        assert!(message(pinched).contains("undercut pinches"));
+
+        let over_twisted = SpurGearSpec {
+            teeth: 10,
+            module: 1.0,
+            thickness: 500.0,
+            helix_deg: 45.0,
+            ..gear_spec(10)
+        };
+        let twist_err = message(over_twisted);
+        assert!(
+            twist_err.contains("spurGear") && twist_err.contains("slices"),
+            "{twist_err}"
+        );
+        assert!(!twist_err.contains("nDivisions"), "{twist_err}");
+    }
+
+    #[test]
+    fn huge_helical_collider_falls_back_to_auto_vhacd() {
+        let gear = spur_gear(&SpurGearSpec {
+            teeth: 100,
+            module: 1.0,
+            thickness: 200.0,
+            helix_deg: 45.0,
+            ..gear_spec(100)
+        })
+        .unwrap();
+        assert!(matches!(gear.collider_hint, Some(ColliderHint::AutoVhacd)));
     }
 
     #[test]
@@ -616,7 +856,7 @@ mod tests {
             ..gear_spec(6)
         };
         let gear = spur_gear(&spec).unwrap();
-        assert!(gear.to_mesh().is_watertight_manifold());
+        assert!(gear.to_mesh().unwrap().is_watertight_manifold());
         assert!(gear.bounds().unwrap().max.x < 2.0);
     }
 }

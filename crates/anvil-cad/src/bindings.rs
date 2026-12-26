@@ -3,7 +3,7 @@
 use crate::args::Args;
 use crate::gears::{self, RackSpec, SpurGearSpec};
 use crate::geom::{Profile2D, Solid};
-use crate::runtime::{Host, HostRef, LiveTriangles};
+use crate::runtime::{Host, HostRef, LiveProfileVertices, LiveTriangles};
 use glam::{DVec2, DVec3};
 use manifold3d::JoinType;
 use rquickjs::class::{JsClass, Readable, Trace, Tracer};
@@ -94,20 +94,33 @@ pub struct JsSolid {
 }
 script_class!(JsSolid, "Solid", SOLID_METHODS);
 
-pub struct JsProfile(pub Profile2D);
+pub struct JsProfile {
+    pub profile: Profile2D,
+    _live: LiveProfileVertices,
+}
 script_class!(JsProfile, "Profile2D", PROFILE_METHODS);
 
 fn solid<'js>(a: &Args<'js>, solid: anyhow::Result<Solid>) -> Result<Value<'js>> {
     let evaluated = solid.and_then(|s| s.evaluate(&a.host.exec));
     a.host.check_time(&a.ctx)?;
     let solid = a.check(evaluated)?;
-    let live = a.check(a.host.track_triangles(solid.manifold.num_tri()))?;
+    let live = a.check(a.host.track_triangles(&a.ctx, solid.manifold.num_tri()))?;
     let solid = JsSolid { solid, _live: live };
     Class::instance(a.ctx.clone(), solid)?.into_js(&a.ctx)
 }
 
 fn profile<'js>(a: &Args<'js>, profile: anyhow::Result<Profile2D>) -> Result<Value<'js>> {
-    let profile = JsProfile(a.check(profile)?);
+    let validated = profile.and_then(Profile2D::validate);
+    a.host.check_time(&a.ctx)?;
+    let profile = a.check(validated)?;
+    let live = a.check(
+        a.host
+            .track_profile_vertices(&a.ctx, profile.section.num_vert()),
+    )?;
+    let profile = JsProfile {
+        profile,
+        _live: live,
+    };
     Class::instance(a.ctx.clone(), profile)?.into_js(&a.ctx)
 }
 
@@ -313,9 +326,16 @@ pub const SOLID_METHODS: &[Entry] = &[
     }),
     ("scale(s) or scale(sx, sy, sz?)", |a| {
         let sx = a.number(0, "sx")?;
-        let factors = match a.opt_number(1, "sy")? {
-            Some(sy) => DVec3::new(sx, sy, a.opt_number(2, "sz")?.unwrap_or(1.0)),
-            None => DVec3::splat(sx),
+        let sy = a.opt_number(1, "sy")?;
+        let sz = a.opt_number(2, "sz")?;
+        let factors = match (sy, sz) {
+            (None, None) => DVec3::splat(sx),
+            (Some(sy), sz) => DVec3::new(sx, sy, sz.unwrap_or(1.0)),
+            (None, Some(_)) => {
+                // Report the standard argument error for the missing `sy`.
+                let sy = a.number(1, "sy")?;
+                DVec3::new(sx, sy, 1.0)
+            }
         };
         solid(a, a.this_solid()?.scale(factors))
     }),
@@ -354,9 +374,12 @@ pub const PROFILE_METHODS: &[Entry] = &[
     ("subtract(...others)", |a| {
         profile(a, Ok(a.this_profile()?.subtract_all(&a.profiles()?)))
     }),
-    ("intersect(other)", |a| {
-        let others = a.profiles()?;
-        profile(a, Ok(a.this_profile()?.intersect(&others[0])))
+    ("intersect(...others)", |a| {
+        let result = a
+            .profiles()?
+            .into_iter()
+            .fold(a.this_profile()?, |acc, other| acc.intersect(&other));
+        profile(a, Ok(result))
     }),
     ("offset(delta, joinType?)", |a| {
         let delta = a.number(0, "delta")?;
