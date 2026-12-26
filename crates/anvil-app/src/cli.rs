@@ -653,12 +653,16 @@ pub fn run_stress(args: &StressArgs) -> Result<StressOutput> {
     let analysis = anvil_sim::analyze_stress(&assembly, &load)?;
     let heatmap_bytes = match &args.out {
         Some(out) => {
-            let severity = BTreeMap::from([(load.part, analysis.severity_per_triangle)]);
+            let severity = BTreeMap::from([(load.part.clone(), analysis.severity_per_triangle)]);
+            let fields = analysis
+                .stress_field
+                .map(|field| BTreeMap::from([(load.part, field)]));
             let opts = RenderOptions {
                 width: 1024,
                 height: 768,
                 orthographic: args.orthographic,
                 stress_heatmap: Some(severity),
+                stress_fields: fields,
                 ..RenderOptions::default()
             };
             Some(render_to_file(&assembly, args.view, opts, out)?)

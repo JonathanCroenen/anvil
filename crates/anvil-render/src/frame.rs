@@ -3,7 +3,7 @@
 use crate::camera::{OrbitCamera, RenderOptions};
 use crate::geometry::{EdgeInstance, section_contour, transformed_bounds};
 use crate::overlay::{AXIS_COLORS, LineInstance, push_gizmo, push_label};
-use anvil_core::{Aabb3, Assembly, OVERHANG_ANGLE_TOLERANCE_DEG, Part, Pose};
+use anvil_core::{Aabb3, Assembly, OVERHANG_ANGLE_TOLERANCE_DEG, Part, Pose, StressField};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 use std::collections::BTreeMap;
@@ -138,6 +138,18 @@ fn opacity(part: &Part, opts: &RenderOptions) -> f32 {
 pub(crate) fn part_stress<'a>(part: &Part, opts: &'a RenderOptions) -> Option<&'a [f32]> {
     let severity = opts.stress_heatmap.as_ref()?.get(&part.name)?;
     (severity.len() == part.mesh.indices.len()).then_some(severity)
+}
+
+/// Subdivided smooth per-vertex stress display mesh for `part`, if valid.
+pub(crate) fn part_stress_field<'a>(part: &Part, opts: &'a RenderOptions) -> Option<&'a StressField> {
+    let field = opts.stress_fields.as_ref()?.get(&part.name)?;
+    let n = field.positions.len();
+    (n > 0 && n.is_multiple_of(3) && field.normals.len() == n && field.severity.len() == n)
+        .then_some(field)
+}
+
+pub(crate) fn part_has_stress(part: &Part, opts: &RenderOptions) -> bool {
+    part_stress_field(part, opts).is_some() || part_stress(part, opts).is_some()
 }
 
 fn explode_offsets(parts: &[Part], initial: &[Aabb3], factor: f32) -> Vec<Vec3> {
@@ -427,7 +439,7 @@ fn object_uniform(
     let highlight = Vec3::from(HIGHLIGHT_COLOR.map(srgb_to_linear));
     let edge = if highlighted {
         highlight * 0.6
-    } else if part_stress(part, opts).is_some() {
+    } else if part_has_stress(part, opts) {
         Vec3::from(STRESS_EDGE_COLOR)
     } else if luminance(color) > 0.035 {
         color * 0.13

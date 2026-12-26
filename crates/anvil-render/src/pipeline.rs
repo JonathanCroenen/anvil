@@ -1,11 +1,13 @@
 //! GPU side of the renderer: pipelines, uploaded part meshes, per-frame buffers and targets.
 
 use crate::camera::RenderOptions;
-use crate::frame::{Draw, FrameData, FrameUniform, ObjectUniform, initial_bounds, part_stress};
+use crate::frame::{
+    Draw, FrameData, FrameUniform, ObjectUniform, initial_bounds, part_stress, part_stress_field,
+};
 use crate::geometry::{EdgeInstance, MeshVertex, build_part_geometry};
 use crate::overlay::LineInstance;
 use crate::wgpu;
-use anvil_core::{Aabb3, Assembly, Part};
+use anvil_core::{Aabb3, Assembly, Part, StressField};
 use anyhow::{Context as _, Result, ensure};
 use bytemuck::Pod;
 use std::num::NonZeroU64;
@@ -470,11 +472,14 @@ const CUT_STENCIL: wgpu::StencilState = {
 
 fn draw_mesh(pass: &mut wgpu::RenderPass<'_>, meshes: &SceneMeshes, draw: &Draw) {
     let part = &meshes.parts[draw.part];
-    let stress = match &part.stress {
-        Some(stress) => &stress.vertices,
-        None => &meshes.no_stress,
+    let (vertices, stress) = match &part.stress {
+        Some(stress) => (
+            stress.field_vertices.as_ref().or(part.vertices.as_ref()),
+            stress.vertices.as_ref(),
+        ),
+        None => (part.vertices.as_ref(), meshes.no_stress.as_ref()),
     };
-    if let (Some(vertices), Some(stress)) = (&part.vertices, stress) {
+    if let (Some(vertices), Some(stress)) = (vertices, stress) {
         pass.set_vertex_buffer(0, vertices.buffer.slice(..));
         pass.set_vertex_buffer(1, stress.buffer.slice(..));
         pass.draw(0..vertices.count, 0..1);
@@ -566,11 +571,17 @@ struct PartMesh {
     stress: Option<PartStress>,
 }
 
-/// Uploaded stress colors of one part.
+enum StressSource {
+    Triangles(Vec<f32>),
+    Field(StressField),
+}
+
+/// Uploaded stress colors (and optional subdivided display mesh) of one part.
 struct PartStress {
-    /// The values per triangle of the part's mesh that `vertices` was made from.
-    severity: Vec<f32>,
-    /// One value for each of [`PartMesh::vertices`].
+    source: StressSource,
+    /// Optional subdivided display mesh overriding [`PartMesh::vertices`] for smooth gradients.
+    field_vertices: Option<CountedBuffer>,
+    /// One value per drawn vertex (`field_vertices` when present, otherwise `PartMesh::vertices`).
     vertices: Option<CountedBuffer>,
 }
 
@@ -595,9 +606,64 @@ impl PartStress {
             .collect();
         let label = format!("stress of part `{}`", part.name);
         Ok(Self {
-            severity: severity.to_vec(),
+            source: StressSource::Triangles(severity.to_vec()),
+            field_vertices: None,
             vertices: CountedBuffer::new(device, &label, &vertices)?,
         })
+    }
+
+    fn upload_field(device: &wgpu::Device, part: &Part, field: &StressField) -> Result<Self> {
+        let mesh_verts: Vec<MeshVertex> = field
+            .positions
+            .iter()
+            .zip(&field.normals)
+            .map(|(&position, &normal)| MeshVertex {
+                position,
+                normal,
+                overhang_deg: 0.0,
+            })
+            .collect();
+        let stress_verts: Vec<f32> = field
+            .severity
+            .iter()
+            .map(|&value| {
+                if value.is_nan() {
+                    NO_STRESS
+                } else {
+                    value.clamp(0.0, 1.0)
+                }
+            })
+            .collect();
+        let mesh_label = format!("stress mesh of part `{}`", part.name);
+        let stress_label = format!("stress field of part `{}`", part.name);
+        Ok(Self {
+            source: StressSource::Field(field.clone()),
+            field_vertices: CountedBuffer::new(device, &mesh_label, &mesh_verts)?,
+            vertices: CountedBuffer::new(device, &stress_label, &stress_verts)?,
+        })
+    }
+
+    fn matches_triangles(&self, severity: &[f32]) -> bool {
+        fn bits(s: &[f32]) -> &[u32] {
+            bytemuck::cast_slice(s)
+        }
+        matches!(&self.source, StressSource::Triangles(cur) if bits(cur) == bits(severity))
+    }
+
+    fn matches_field(&self, field: &StressField) -> bool {
+        fn bits(s: &[f32]) -> &[u32] {
+            bytemuck::cast_slice(s)
+        }
+        fn vec3_bits(s: &[[f32; 3]]) -> &[u32] {
+            bytemuck::cast_slice(s)
+        }
+        matches!(
+            &self.source,
+            StressSource::Field(cur)
+                if vec3_bits(&cur.positions) == vec3_bits(&field.positions)
+                    && vec3_bits(&cur.normals) == vec3_bits(&field.normals)
+                    && bits(&cur.severity) == bits(&field.severity)
+        )
     }
 }
 
@@ -646,21 +712,28 @@ impl SceneMeshes {
         assembly: &Assembly,
         opts: &RenderOptions,
     ) -> Result<bool> {
-        // Compares bits, as a NaN would never equal itself.
-        fn bits(severity: &[f32]) -> &[u32] {
-            bytemuck::cast_slice(severity)
-        }
         let mut changed = false;
         for (mesh, part) in self.parts.iter_mut().zip(&assembly.parts) {
-            let severity = part_stress(part, opts);
-            let uploaded = mesh.stress.as_ref().map(|stress| &stress.severity[..]);
-            if uploaded.map(bits) == severity.map(bits) {
-                continue;
+            if let Some(field) = part_stress_field(part, opts) {
+                if mesh.stress.as_ref().is_some_and(|s| s.matches_field(field)) {
+                    continue;
+                }
+                mesh.stress = Some(PartStress::upload_field(device, part, field)?);
+                changed = true;
+            } else if let Some(severity) = part_stress(part, opts) {
+                if mesh
+                    .stress
+                    .as_ref()
+                    .is_some_and(|s| s.matches_triangles(severity))
+                {
+                    continue;
+                }
+                mesh.stress = Some(PartStress::upload(device, part, &mesh.sources, severity)?);
+                changed = true;
+            } else if mesh.stress.is_some() {
+                mesh.stress = None;
+                changed = true;
             }
-            mesh.stress = severity
-                .map(|severity| PartStress::upload(device, part, &mesh.sources, severity))
-                .transpose()?;
-            changed = true;
         }
         Ok(changed)
     }

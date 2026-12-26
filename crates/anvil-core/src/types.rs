@@ -834,9 +834,25 @@ pub struct StressReport {
     pub summary: String,
 }
 
-/// Combined stress report plus normalized `0.0..=1.0` severity per mesh triangle for heatmap rendering.
+/// Subdivided display mesh carrying smooth per-vertex stress severity (`0.0..=1.0`) in part-local
+/// coordinates (mm) so large flat CAD faces render continuous FEA gradients without altering the
+/// watertight CAD/export mesh.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StressField {
+    /// Non-indexed triangle corner positions in part-local coordinates (mm); length is `3 * tris`.
+    pub positions: Vec<[f32; 3]>,
+    /// Outward unit normals for each corner in part-local coordinates; same length as `positions`.
+    pub normals: Vec<[f32; 3]>,
+    /// Per-corner normalized stress severity (`0.0..=1.0`); same length as `positions`.
+    pub severity: Vec<f32>,
+}
+
+/// Combined stress report plus per-triangle severity and an optional subdivided smooth vertex field
+/// for high-resolution heatmap rendering on coarse flat CAD faces.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StressAnalysis {
     pub report: StressReport,
     pub severity_per_triangle: Vec<f32>,
+    #[serde(default)]
+    pub stress_field: Option<StressField>,
 }

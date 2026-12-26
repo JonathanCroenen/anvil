@@ -5,7 +5,7 @@ use crate::requests::{
     RunSimulationRequest,
 };
 use crate::sheet::{Frame, Grid, stitch};
-use anvil_core::{Aabb3, Assembly, AssemblyStep, DEFAULT_PRINT_SPACING_MM, SimKeyframe};
+use anvil_core::{Aabb3, Assembly, AssemblyStep, DEFAULT_PRINT_SPACING_MM, SimKeyframe, StressField};
 use anvil_render::{OffscreenRenderer, OrbitCamera, RenderOptions, ViewPreset, visible_bounds};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -210,6 +210,7 @@ impl StressHeatmapPlan {
         assembly: &Assembly,
         part_name: &str,
         severity_per_triangle: Vec<f32>,
+        stress_field: Option<StressField>,
     ) -> Result<RenderedImage> {
         let show_payloads = assembly
             .part_by_name(part_name)
@@ -223,6 +224,8 @@ impl StressHeatmapPlan {
                 part_name.to_string(),
                 severity_per_triangle,
             )])),
+            stress_fields: stress_field
+                .map(|field| BTreeMap::from([(part_name.to_string(), field)])),
             ..RenderOptions::default()
         };
         let primary_label = self.primary.name().to_ascii_uppercase();

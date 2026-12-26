@@ -16,10 +16,16 @@ mod tests;
 use self::cuts::{Cuts, Problem};
 use self::surface::{Region, Surface};
 use anvil_core::{
-    Assembly, JointKind, LoadCase, MeshData, Part, StressAnalysis, StressReport, SupportMode,
+    Assembly, JointKind, LoadCase, MeshData, Part, StressAnalysis, StressField, StressReport,
+    SupportMode,
 };
 use anyhow::{Context, Result, bail};
-use glam::DVec3;
+use glam::{DVec3, Mat4, Vec3};
+
+/// Maximum number of triangles produced when subdividing a coarse mesh for smooth stress display.
+const MAX_STRESS_FIELD_TRIS: usize = 24_000;
+/// Maximum recursive longest-edge bisection depth per source triangle.
+const MAX_SUBDIV_DEPTH: u8 = 10;
 
 /// Safety factor below which a part gets a warning.
 const MIN_SAFETY_FACTOR: f32 = 1.5;
@@ -108,7 +114,7 @@ pub fn analyze_stress(assembly: &Assembly, load: &LoadCase) -> Result<StressAnal
     }
 
     let strength = Strength::of(part);
-    let severity_per_triangle = (0..surface.triangles.len())
+    let severity_per_triangle: Vec<f32> = (0..surface.triangles.len())
         .map(|t| {
             let used = cuts.iter().map(|cuts| {
                 let stress = cuts.stress(&surface, t);
@@ -119,6 +125,7 @@ pub fn analyze_stress(assembly: &Assembly, load: &LoadCase) -> Result<StressAnal
             used.fold(0.0, f64::max).clamp(0.0, 1.0) as f32
         })
         .collect();
+    let stress_field = build_stress_field(part, &cuts, &strength);
 
     let peak = Peak::of(&cuts);
     let mut report = StressReport {
@@ -143,7 +150,141 @@ pub fn analyze_stress(assembly: &Assembly, load: &LoadCase) -> Result<StressAnal
     Ok(StressAnalysis {
         report,
         severity_per_triangle,
+        stress_field: Some(stress_field),
     })
+}
+
+/// Builds a uniformly-spaced subdivided display mesh in part-local coordinates with exact
+/// per-vertex stress severity so large flat CAD faces display smooth FEA color gradients.
+fn build_stress_field(part: &Part, cuts: &[Cuts], strength: &Strength) -> StressField {
+    let pose = part.initial_pose.to_mat4();
+    let bounds = part.stats.bounds_mm;
+    let diag = if bounds.is_valid() {
+        bounds.diagonal()
+    } else {
+        part.mesh.bounds().diagonal()
+    };
+    // Target ~30 samples across the part diagonal (1.5..4.5 mm spacing), raising the target if a
+    // dense mesh would otherwise exceed the triangle budget.
+    let base_edge = (diag / 30.0).clamp(1.5, 4.5);
+    let max_edge = if part.mesh.indices.len() >= MAX_STRESS_FIELD_TRIS / 2 {
+        f32::INFINITY
+    } else {
+        base_edge
+    };
+    let max_edge_sq = max_edge * max_edge;
+
+    let mut positions = Vec::with_capacity(part.mesh.indices.len() * 3);
+    let mut normals = Vec::with_capacity(part.mesh.indices.len() * 3);
+    let mut severity = Vec::with_capacity(part.mesh.indices.len() * 3);
+
+    // Budget remaining sub-triangles evenly if needed, stopping subdivision once cap is reached.
+    let mut total_tris = 0usize;
+    let mut stack: Vec<([Vec3; 3], [Vec3; 3], u8)> = Vec::with_capacity(64);
+    let mesh = &part.mesh;
+    let crease_cos = 30.0_f32.to_radians().cos();
+
+    for (t_idx, &[i0, i1, i2]) in mesh.indices.iter().enumerate() {
+        let (Some(&p0), Some(&p1), Some(&p2)) = (
+            mesh.positions.get(i0 as usize),
+            mesh.positions.get(i1 as usize),
+            mesh.positions.get(i2 as usize),
+        ) else {
+            continue;
+        };
+        let pts = [Vec3::from(p0), Vec3::from(p1), Vec3::from(p2)];
+        let face_n = (pts[1] - pts[0]).cross(pts[2] - pts[0]).normalize_or_zero();
+        if face_n == Vec3::ZERO {
+            continue;
+        }
+        let world_outward = {
+            let w = pose.transform_vector3(face_n).normalize_or_zero();
+            DVec3::new(f64::from(w.x), f64::from(w.y), f64::from(w.z))
+        };
+        let corner_normal = |idx: u32| -> Vec3 {
+            let n = mesh
+                .normals
+                .get(idx as usize)
+                .copied()
+                .map(Vec3::from)
+                .unwrap_or(face_n)
+                .normalize_or_zero();
+            if n == Vec3::ZERO || n.dot(face_n) < crease_cos {
+                face_n
+            } else {
+                n
+            }
+        };
+        let nrms = [corner_normal(i0), corner_normal(i1), corner_normal(i2)];
+
+        stack.clear();
+        stack.push((pts, nrms, 0));
+        while let Some((p, n, depth)) = stack.pop() {
+            let e01 = p[0].distance_squared(p[1]);
+            let e12 = p[1].distance_squared(p[2]);
+            let e20 = p[2].distance_squared(p[0]);
+            let longest = e01.max(e12).max(e20);
+            let remaining_budget =
+                MAX_STRESS_FIELD_TRIS.saturating_sub(total_tris + stack.len() + 1);
+            let source_remaining = mesh.indices.len().saturating_sub(t_idx + 1);
+            if depth < MAX_SUBDIV_DEPTH
+                && longest > max_edge_sq
+                && remaining_budget > source_remaining
+            {
+                let (a, b, c) = if e01 >= e12 && e01 >= e20 {
+                    (0, 1, 2)
+                } else if e12 >= e20 {
+                    (1, 2, 0)
+                } else {
+                    (2, 0, 1)
+                };
+                let mid_p = 0.5 * (p[a] + p[b]);
+                let mid_n = (n[a] + n[b]).normalize_or_zero();
+                let mid_n = if mid_n == Vec3::ZERO { face_n } else { mid_n };
+                stack.push(([p[a], mid_p, p[c]], [n[a], mid_n, n[c]], depth + 1));
+                stack.push(([mid_p, p[b], p[c]], [mid_n, n[b], n[c]], depth + 1));
+            } else {
+                total_tris += 1;
+                for k in 0..3 {
+                    positions.push(p[k].to_array());
+                    normals.push(n[k].to_array());
+                    severity.push(eval_vertex_severity(
+                        pose,
+                        t_idx,
+                        p[k],
+                        world_outward,
+                        cuts,
+                        strength,
+                    ));
+                }
+            }
+        }
+    }
+
+    StressField {
+        positions,
+        normals,
+        severity,
+    }
+}
+
+fn eval_vertex_severity(
+    pose: Mat4,
+    triangle: usize,
+    local_point: Vec3,
+    world_outward: DVec3,
+    cuts: &[Cuts],
+    strength: &Strength,
+) -> f32 {
+    let w = pose.transform_point3(local_point);
+    let world_point = DVec3::new(f64::from(w.x), f64::from(w.y), f64::from(w.z));
+    let used = cuts.iter().map(|cuts| {
+        let stress = cuts.stress_at(triangle, world_point, world_outward);
+        let peel = stress.normal.max(0.0) * peel_share(cuts);
+        let in_plane = stress.von_mises() / f64::from(strength.in_plane);
+        in_plane.max(peel / f64::from(strength.across_layers))
+    });
+    used.fold(0.0, f64::max).clamp(0.0, 1.0) as f32
 }
 
 fn double(v: [f32; 3]) -> DVec3 {

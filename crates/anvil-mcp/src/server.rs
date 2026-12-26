@@ -705,6 +705,7 @@ impl AnvilMcpServer {
                     &assembly,
                     &analysis.report.part,
                     analysis.severity_per_triangle,
+                    analysis.stress_field,
                 )
             });
             Ok((analysis.report, heatmap))

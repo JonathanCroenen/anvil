@@ -1,6 +1,6 @@
 //! Orbit camera, view presets and render options.
 
-use anvil_core::{Aabb3, Pose};
+use anvil_core::{Aabb3, Pose, StressField};
 use glam::{Mat4, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -412,6 +412,10 @@ pub struct RenderOptions {
     /// numbers. A live viewport shows the usual colors there, as the stress may belong to an older
     /// version of the design.
     pub stress_heatmap: Option<BTreeMap<String, Vec<f32>>>,
+    /// Optional subdivided display mesh with per-vertex stress severity by part name. When present
+    /// for a part, takes precedence over `stress_heatmap` to draw smooth gradients across coarse
+    /// flat CAD faces while keeping the original CAD feature edges.
+    pub stress_fields: Option<BTreeMap<String, StressField>>,
     /// Names of parts that are not drawn, picked or framed. The other parts stay where they are,
     /// also in an exploded view.
     pub hidden_parts: BTreeSet<String>,
@@ -437,6 +441,7 @@ impl Default for RenderOptions {
             pose_overrides: None,
             highlight_part: None,
             stress_heatmap: None,
+            stress_fields: None,
             hidden_parts: BTreeSet::new(),
             part_opacity_overrides: None,
         }

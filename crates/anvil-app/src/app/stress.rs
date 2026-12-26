@@ -73,13 +73,20 @@ impl AnvilApp {
 
     /// Colors the analyzed part if the heatmap is on and the analysis is of the design on screen.
     pub(crate) fn sync_stress_heatmap(&mut self) {
-        let run = self.stress_run.as_ref();
-        self.render_options.stress_heatmap = run
-            .filter(|run| self.show_stress_heatmap && run.inputs.design_gen == self.design_gen)
-            .map(|run| {
-                let severity = run.analysis.severity_per_triangle.clone();
-                BTreeMap::from([(run.inputs.part.clone(), severity)])
-            });
+        let active = self
+            .stress_run
+            .as_ref()
+            .filter(|run| self.show_stress_heatmap && run.inputs.design_gen == self.design_gen);
+        self.render_options.stress_heatmap = active.map(|run| {
+            let severity = run.analysis.severity_per_triangle.clone();
+            BTreeMap::from([(run.inputs.part.clone(), severity)])
+        });
+        self.render_options.stress_fields = active.and_then(|run| {
+            run.analysis
+                .stress_field
+                .clone()
+                .map(|field| BTreeMap::from([(run.inputs.part.clone(), field)]))
+        });
     }
 
     /// Drops what was found for an older design. The report of another version of the same design

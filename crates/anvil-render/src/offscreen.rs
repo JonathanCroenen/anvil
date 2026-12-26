@@ -230,6 +230,23 @@ fn validate(assembly: &Assembly, opts: &RenderOptions) -> Result<()> {
             );
         }
     }
+    for (name, field) in opts.stress_fields.iter().flatten() {
+        find("show the stress field in", name)?;
+        let n = field.positions.len();
+        ensure!(
+            n > 0 && n.is_multiple_of(3) && field.normals.len() == n && field.severity.len() == n,
+            "the stress field of part `{name}` has mismatched or empty buffers (positions={}, normals={}, severity={})",
+            field.positions.len(),
+            field.normals.len(),
+            field.severity.len()
+        );
+        if let Some(index) = field.severity.iter().position(|value| !value.is_finite()) {
+            bail!(
+                "the stress field of part `{name}` must have finite severities, got {} at vertex {index}",
+                field.severity[index]
+            );
+        }
+    }
     if let Some(plane) = &opts.section_plane {
         ensure!(
             plane.normalized().is_some(),

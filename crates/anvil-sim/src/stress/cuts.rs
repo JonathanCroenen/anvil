@@ -129,13 +129,23 @@ impl Cuts {
             return Stress::default();
         };
         let probe = probe(corners);
+        self.stress_at_probe(probe, self.carries[triangle])
+    }
+
+    /// Stress at an arbitrary world-space surface point belonging to `triangle`.
+    pub fn stress_at(&self, triangle: usize, world_point: DVec3, outward: DVec3) -> Stress {
+        let probe = world_point - outward * (2.0 * STEP_MM);
+        self.stress_at_probe(probe, self.carries[triangle])
+    }
+
+    fn stress_at_probe(&self, probe: DVec3, carries: bool) -> Stress {
         let (height, point) = (self.frame.height(probe), self.frame.in_plane(probe));
         let next = self.sections.partition_point(|s| s.height < height);
         if next == 0 {
             let first = &self.sections[0];
             return first.beyond(point, first.height - height);
         }
-        if !self.carries[triangle] {
+        if !carries {
             return Stress::default();
         }
         let below = &self.sections[next - 1];
