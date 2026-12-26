@@ -1,6 +1,6 @@
-// CAD scene shader: lit solids with section cut and overhang heatmap, feature lines, build-plate
-// grid, backdrop and overlay line art. World space is Z-up in mm. Output is linear RGB for an
-// sRGB target.
+// CAD scene shader: lit solids with section cut, overhang and stress heatmaps, feature lines,
+// build-plate grid, backdrop and overlay line art. World space is Z-up in mm. Output is linear RGB
+// for an sRGB target.
 
 struct Frame {
     view_proj: mat4x4<f32>,
@@ -28,7 +28,7 @@ struct Object {
     model: mat4x4<f32>,
     color: vec4<f32>,
     edge_color: vec4<f32>,
-    // Highlight amount, hatch slant, edge width scale.
+    // Highlight amount, hatch slant, edge width scale, alpha of translucent cut surfaces.
     params: vec4<f32>,
 };
 
@@ -61,6 +61,8 @@ struct SolidIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) overhang_deg: f32,
+    // Severity from 0 to 1, or negative without a stress heatmap.
+    @location(3) stress: f32,
 };
 
 struct SolidVarying {
@@ -68,6 +70,7 @@ struct SolidVarying {
     @location(0) @interpolate(perspective, centroid) world: vec3<f32>,
     @location(1) @interpolate(perspective, centroid) normal: vec3<f32>,
     @location(2) @interpolate(flat) overhang_deg: f32,
+    @location(3) @interpolate(flat) stress: f32,
 };
 
 @vertex
@@ -78,10 +81,26 @@ fn vs_solid(in: SolidIn) -> SolidVarying {
     out.world = world.xyz;
     out.normal = (object.model * vec4<f32>(in.normal, 0.0)).xyz;
     out.overhang_deg = in.overhang_deg;
+    out.stress = in.stress;
     return out;
 }
 
-fn surface(overhang_deg: f32) -> Surface {
+// Color scale of the stress heatmap, blended between its stops as displayed colors.
+fn stress_color(severity: f32) -> vec3<f32> {
+    let t = severity * 4.0;
+    var color = vec3<f32>(0.18, 0.32, 0.62);
+    color = mix(color, vec3<f32>(0.12, 0.68, 0.78), clamp(t, 0.0, 1.0));
+    color = mix(color, vec3<f32>(0.65, 0.85, 0.22), clamp(t - 1.0, 0.0, 1.0));
+    color = mix(color, vec3<f32>(0.96, 0.52, 0.10), clamp(t - 2.0, 0.0, 1.0));
+    color = mix(color, vec3<f32>(0.92, 0.12, 0.12), clamp(t - 3.0, 0.0, 1.0));
+    return srgb(color);
+}
+
+fn surface(overhang_deg: f32, stress: f32) -> Surface {
+    if (stress >= 0.0) {
+        // Enough glow to recognize a color on a face in the shade.
+        return Surface(stress_color(stress), 0.3);
+    }
     var glow = 0.0;
     var albedo = mix(object.color.rgb, srgb(vec3<f32>(0.10, 0.62, 1.0)), 0.55 * object.params.x);
     if (frame.overhang.x > 0.5) {
@@ -148,7 +167,7 @@ fn shade(material: Surface, n: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_solid(in: SolidVarying, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let n = normalize(select(-in.normal, in.normal, front));
-    return vec4<f32>(shade(surface(in.overhang_deg), n, in.world), object.color.a);
+    return vec4<f32>(shade(surface(in.overhang_deg, in.stress), n, in.world), object.color.a);
 }
 
 // Whether the section plane removes a surface point. A face that lies in the plane belongs to the
@@ -164,7 +183,7 @@ fn fs_solid_section(in: SolidVarying, @builtin(front_facing) front: bool) -> @lo
         discard;
     }
     let n = normalize(select(-in.normal, in.normal, front));
-    return vec4<f32>(shade(surface(in.overhang_deg), n, in.world), object.color.a);
+    return vec4<f32>(shade(surface(in.overhang_deg, in.stress), n, in.world), object.color.a);
 }
 
 // Feeds the stencil count of the surfaces that remain behind a pixel. Back faces add one and front
@@ -211,8 +230,8 @@ fn fs_cut(in: CutVarying) -> @location(0) vec4<f32> {
     let line = 1.0 - smoothstep(0.08 - 0.5 * hatch_width, 0.08 + 0.5 * hatch_width, from_line);
     let base = mix(object.color.rgb, vec3<f32>(1.0), 0.30) * 0.92;
     let ink = mix(object.color.rgb, srgb(vec3<f32>(0.05, 0.35, 0.70)), object.params.x) * 0.20;
-    let alpha = object.color.a;
-    return vec4<f32>(mix(base, ink, 0.75 * line), select(0.0, max(alpha, 0.75), alpha < 1.0));
+    let alpha = select(0.0, object.params.w, object.color.a < 1.0);
+    return vec4<f32>(mix(base, ink, 0.75 * line), alpha);
 }
 
 // Resets the depth buffer to empty wherever a part is.

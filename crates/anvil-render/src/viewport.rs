@@ -65,7 +65,7 @@ struct View {
 struct ViewTarget {
     targets: RenderTargets,
     blit_group: wgpu::BindGroup,
-    /// What `targets` currently shows.
+    /// What `targets` currently shows. `None` when it has to be drawn again in any case.
     rendered: Option<FrameData>,
 }
 
@@ -205,7 +205,7 @@ impl ViewportRenderer {
         let Some(view) = self.views.get_mut(&callback.id) else {
             return;
         };
-        let Some(meshes) = &view.meshes else {
+        let Some(meshes) = &mut view.meshes else {
             view.target = None;
             return;
         };
@@ -241,6 +241,15 @@ impl ViewportRenderer {
             return;
         };
 
+        match meshes.update_stress(device, &callback.assembly, &callback.options) {
+            Ok(false) => {}
+            Ok(true) => target.rendered = None,
+            Err(error) => {
+                tracing::error!("cannot show stress: {error:#}");
+                target.rendered = None;
+                return;
+            }
+        }
         let data = FrameData::build(&FrameInput {
             assembly: &callback.assembly,
             initial: &meshes.initial,
@@ -277,7 +286,8 @@ fn blit_entry_point(target_format: wgpu::TextureFormat) -> &'static str {
 /// Paint callback that shows an assembly in part of an egui frame.
 ///
 /// Meshes are uploaded again only when `assembly` is a different `Arc`, so keep passing clones of
-/// the same one while the design stays unchanged. The view, projection, width and height of
+/// the same one while the design stays unchanged. All `options` can change at any time, including
+/// the stress values, which are uploaded separately. The view, projection, width and height of
 /// `options` are ignored in favor of `camera` and the painted rectangle.
 pub struct ViewportCallback {
     pub id: egui::Id,
@@ -437,6 +447,7 @@ mod tests {
     use crate::offscreen::{Gpu, Image, OffscreenRenderer};
     use anvil_core::Aabb3;
     use eframe::egui_wgpu::Renderer;
+    use std::collections::BTreeMap;
 
     const RED: [f32; 4] = [0.9, 0.1, 0.1, 1.0];
     const GREEN: [f32; 4] = [0.1, 0.8, 0.1, 1.0];
@@ -768,5 +779,87 @@ mod tests {
         let offset = origin - camera.eye_position();
         assert!(offset.dot(up) > 1.0);
         assert!((offset.dot(right) - 1.5 * offset.dot(up)).abs() < 1e-3);
+    }
+
+    fn stress(values: Vec<f32>) -> Option<BTreeMap<String, Vec<f32>>> {
+        Some([("cube".to_owned(), values)].into())
+    }
+
+    #[test]
+    fn stress_changes_show_without_a_new_assembly() {
+        let green = cube(GREEN);
+        let bounds = visible_bounds(&green, &RenderOptions::default());
+        OffscreenRenderer::new()
+            .with_gpu(|gpu| {
+                let mut app = App::new(gpu, &bounds);
+                let mut show = |heatmap| {
+                    app.options.stress_heatmap = heatmap;
+                    app.frame(&green, vec![]).0
+                };
+                let plain = show(None);
+                let [r, g, b] = top_face(&plain);
+                assert!(g > r + 60 && g > b + 60, "{r} {g} {b}");
+
+                for _ in 0..2 {
+                    let [r, _, b] = top_face(&show(stress(vec![0.0; 12])));
+                    assert!(b > r + 60, "low stress is blue, got {r} {b}");
+                    let [r, _, b] = top_face(&show(stress(vec![1.0; 12])));
+                    assert!(r > b + 60, "high stress is red, got {r} {b}");
+                }
+                let halves = stress_beyond(&green.parts[0].mesh, 10.0);
+                let mirrored = halves.iter().map(|value| 1.0 - value).collect();
+                let halves = show(stress(halves));
+                assert!(halves.pixels != show(stress(mirrored)).pixels);
+
+                // Such as from before a change of the design.
+                assert!(show(stress(vec![1.0; 11])).pixels == plain.pixels);
+                let [r, g, _] = top_face(&show(stress(vec![f32::NAN; 12])));
+                assert!(g > r + 60, "without a value there is no stress color");
+                show(stress(vec![1.0; 12]));
+                assert!(show(None).pixels == plain.pixels);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn build_steps_show_without_a_new_assembly() {
+        // Seen from above, the lid covers the box.
+        let asm = Arc::new(assembly(vec![
+            part("box", box_mesh([0.0; 3], [20.0; 3]), RED),
+            part("lid", box_mesh([0.0, 0.0, 20.0], [20.0, 20.0, 25.0]), GREEN),
+        ]));
+        let bounds = visible_bounds(&asm, &RenderOptions::default());
+        OffscreenRenderer::new()
+            .with_gpu(|gpu| {
+                let mut app = App::new(gpu, &bounds);
+                app.camera.set_view(&crate::ViewPreset::Top);
+                let middle = egui::pos2(200.0, 150.0);
+                app.frame(&asm, vec![egui::Event::PointerMoved(middle)]);
+                let mut show = |hidden: &[&str], opacity: Option<f32>| {
+                    app.options.hidden_parts = hidden.iter().map(|&name| name.into()).collect();
+                    app.options.part_opacity_overrides =
+                        opacity.map(|opacity| [("lid".to_owned(), opacity)].into());
+                    let (image, hit) = app.frame(&asm, vec![]);
+                    let [r, g, _] = top_face(&image).map(i32::from);
+                    (r - g, hit.map(|hit| hit.part_name))
+                };
+                let (closed, hit) = show(&[], None);
+                assert!(closed < -60, "the lid is green, got {closed}");
+                assert_eq!(hit.as_deref(), Some("lid"));
+
+                let (open, hit) = show(&["lid"], None);
+                assert!(open > 100, "the box is red, got {open}");
+                assert_eq!(hit.as_deref(), Some("box"));
+
+                let (ghost, hit) = show(&[], Some(0.25));
+                assert!(ghost > closed + 60 && ghost < open, "{ghost}");
+                assert_eq!(hit.as_deref(), Some("lid"));
+
+                assert!(show(&["box", "lid"], None).0.abs() < 30, "all is hidden");
+                assert_eq!(show(&[], None).0, closed);
+                Ok(())
+            })
+            .unwrap();
     }
 }

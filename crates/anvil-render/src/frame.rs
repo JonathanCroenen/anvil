@@ -11,6 +11,8 @@ use std::ops::Range;
 
 const HIGHLIGHT_COLOR: [f32; 3] = [0.05, 0.55, 0.95];
 const PAYLOAD_ALPHA: f32 = 0.45;
+/// Feature lines on stress colors, which are never dark.
+const STRESS_EDGE_COLOR: [f32; 3] = [0.012, 0.014, 0.02];
 /// Smaller views have no room for the orientation gizmo next to the model.
 const MIN_GIZMO_VIEW_PX: u32 = 160;
 
@@ -45,7 +47,7 @@ pub(crate) struct ObjectUniform {
     /// Linear RGB with straight alpha.
     color: [f32; 4],
     edge_color: [f32; 4],
-    /// Highlight amount, hatch slant (+1 or -1), edge width scale.
+    /// Highlight amount, hatch slant (+1 or -1), edge width scale, alpha of cut surfaces.
     params: [f32; 4],
 }
 
@@ -93,6 +95,49 @@ fn union<'a>(bounds: impl IntoIterator<Item = &'a Aabb3>) -> Aabb3 {
     bounds
         .into_iter()
         .fold(Aabb3::empty(), |acc, b| acc.union(b))
+}
+
+/// Whether `opts` includes `part`, however transparent it is.
+fn is_shown(part: &Part, opts: &RenderOptions) -> bool {
+    (opts.show_payloads || !part.is_payload) && !opts.hidden_parts.contains(&part.name)
+}
+
+/// Whether anything of `part` can be seen.
+pub(crate) fn is_drawn(part: &Part, opts: &RenderOptions) -> bool {
+    is_shown(part, opts) && opacity(part, opts) > 0.0
+}
+
+/// The finite opacity that `opts` sets for `part`.
+fn opacity_override(part: &Part, opts: &RenderOptions) -> Option<f32> {
+    let opacity = *opts.part_opacity_overrides.as_ref()?.get(&part.name)?;
+    opacity.is_finite().then_some(opacity)
+}
+
+/// Alpha that `part` is drawn with. Exactly 1 for opaque parts, and less for all others.
+fn opacity(part: &Part, opts: &RenderOptions) -> f32 {
+    if let Some(opacity) = opacity_override(part, opts) {
+        return if opacity < 0.999 {
+            opacity.max(0.0)
+        } else {
+            1.0
+        };
+    }
+    let own = if part.color[3] < 0.995 {
+        part.color[3].max(0.05)
+    } else {
+        1.0
+    };
+    if part.is_payload {
+        own * PAYLOAD_ALPHA
+    } else {
+        own
+    }
+}
+
+/// Stress values to color `part` with, one per triangle of its mesh.
+pub(crate) fn part_stress<'a>(part: &Part, opts: &'a RenderOptions) -> Option<&'a [f32]> {
+    let severity = opts.stress_heatmap.as_ref()?.get(&part.name)?;
+    (severity.len() == part.mesh.indices.len()).then_some(severity)
 }
 
 fn explode_offsets(parts: &[Part], initial: &[Aabb3], factor: f32) -> Vec<Vec3> {
@@ -153,7 +198,7 @@ pub fn visible_bounds(assembly: &Assembly, opts: &RenderOptions) -> Aabb3 {
         .parts
         .iter()
         .zip(&transforms)
-        .filter(|(part, _)| opts.show_payloads || !part.is_payload)
+        .filter(|(part, _)| is_shown(part, opts))
         .map(|(part, transform)| transformed_bounds(&part.mesh, transform))
         .collect();
     union(&bounds)
@@ -201,9 +246,8 @@ impl FrameData {
         let mut draws = Vec::new();
         let mut objects = Vec::with_capacity(assembly.parts.len());
         for (index, (part, transform)) in assembly.parts.iter().zip(&transforms).enumerate() {
-            let highlighted = opts.highlight_part.as_deref() == Some(part.name.as_str());
-            objects.push(object_uniform(part, transform, index, highlighted));
-            if part.is_payload && !opts.show_payloads {
+            objects.push(object_uniform(part, transform, index, opts));
+            if !is_drawn(part, opts) {
                 continue;
             }
             let start = contours.len() as u32;
@@ -214,7 +258,7 @@ impl FrameData {
             }
             draws.push(Draw {
                 part: index,
-                translucent: is_translucent(part),
+                translucent: opacity(part, opts) < 1.0,
                 contour: start..contours.len() as u32,
             });
         }
@@ -341,7 +385,7 @@ fn grid_uniform(
         .iter()
         .zip(initial)
         .zip(&assembly.parts)
-        .filter(|((_, b), part)| b.is_valid() && (opts.show_payloads || !part.is_payload))
+        .filter(|((_, b), part)| b.is_valid() && is_shown(part, opts))
         .map(|((offset, b), _)| b.min[2] + offset.z)
         .fold(0.0, f32::min);
     let center = whole.center();
@@ -360,29 +404,37 @@ fn push_origin_axes(out: &mut Vec<LineInstance>, diagonal: f32, scale: f32) {
     }
 }
 
-fn object_uniform(part: &Part, transform: &Mat4, index: usize, highlighted: bool) -> ObjectUniform {
+fn object_uniform(
+    part: &Part,
+    transform: &Mat4,
+    index: usize,
+    opts: &RenderOptions,
+) -> ObjectUniform {
+    let highlighted = opts.highlight_part.as_deref() == Some(part.name.as_str());
     let srgb = Vec3::new(part.color[0], part.color[1], part.color[2]).clamp(Vec3::ZERO, Vec3::ONE);
     let mut color = Vec3::from(srgb.to_array().map(srgb_to_linear));
-    let mut alpha = if is_translucent(part) {
-        part.color[3].clamp(0.05, 1.0)
-    } else {
-        1.0
-    };
     if part.is_payload {
         color = color.lerp(Vec3::splat(luminance(color)), 0.35) * 0.7;
-        alpha *= PAYLOAD_ALPHA;
     }
+    let alpha = opacity(part, opts);
+    let (edge_alpha, cut_alpha) = if opacity_override(part, opts).is_some() {
+        // Fades more slowly than the surfaces, so that a ghost keeps a readable outline.
+        (alpha.sqrt(), alpha.sqrt())
+    } else {
+        (if part.is_payload { 0.7 } else { 1.0 }, alpha.max(0.75))
+    };
 
     let highlight = Vec3::from(HIGHLIGHT_COLOR.map(srgb_to_linear));
     let edge = if highlighted {
         highlight * 0.6
+    } else if part_stress(part, opts).is_some() {
+        Vec3::from(STRESS_EDGE_COLOR)
     } else if luminance(color) > 0.035 {
         color * 0.13
     } else {
         // Dark parts get lighter lines, since dark ones would disappear.
         color + Vec3::splat(0.09)
     };
-    let edge_alpha = if part.is_payload { 0.7 } else { 1.0 };
     let slant = if index.is_multiple_of(2) { 1.0 } else { -1.0 };
     ObjectUniform {
         model: transform.to_cols_array_2d(),
@@ -392,13 +444,9 @@ fn object_uniform(part: &Part, transform: &Mat4, index: usize, highlighted: bool
             if highlighted { 1.0 } else { 0.0 },
             slant,
             if highlighted { 1.8 } else { 1.0 },
-            0.0,
+            cut_alpha,
         ],
     }
-}
-
-fn is_translucent(part: &Part) -> bool {
-    part.is_payload || part.color[3] < 0.995
 }
 
 fn luminance(linear: Vec3) -> f32 {
@@ -552,5 +600,62 @@ mod tests {
         let left = Vec3::new(-50.0, 5.0, 5.0);
         assert!(!shows_cut(left, [0.0, 1.0, 0.0], true));
         assert!(!shows_cut(left, [0.0, -1.0, 0.0], true));
+    }
+
+    #[test]
+    fn hidden_parts_leave_the_frame_but_not_the_layout() {
+        let mut asm = stacked();
+        asm.parts[0].initial_pose.position = [0.0, 0.0, -5.0];
+        let mut opts = RenderOptions {
+            explode_factor: 1.0,
+            ..RenderOptions::default()
+        };
+        let camera = OrbitCamera::default();
+        let all = build(&asm, &camera, &opts);
+        assert!(all.frame.grid[0] < -5.0);
+
+        opts.hidden_parts.insert("low".to_owned());
+        let rest = build(&asm, &camera, &opts);
+        assert_eq!(rest.draws.len(), 1);
+        assert_eq!(rest.draws[0].part, 1);
+        assert_eq!(rest.objects, all.objects, "the other part does not move");
+        assert_eq!(rest.frame.grid[0], 0.0);
+        let transform = part_transforms(&asm, None, 1.0)[1];
+        let expected = transformed_bounds(&asm.parts[1].mesh, &transform);
+        let bounds = visible_bounds(&asm, &opts);
+        assert_eq!((bounds.min, bounds.max), (expected.min, expected.max));
+
+        opts.hidden_parts.insert("high".to_owned());
+        assert!(build(&asm, &camera, &opts).draws.is_empty());
+        assert!(!visible_bounds(&asm, &opts).is_valid());
+    }
+
+    #[test]
+    fn opacity_overrides_choose_the_pass() {
+        let mut asm = stacked();
+        asm.parts[1].is_payload = true;
+        // Whether each part is translucent, with its alpha, by part name.
+        let drawn = |low: f32, high: f32| {
+            let overrides = [("low".to_owned(), low), ("high".to_owned(), high)];
+            let opts = RenderOptions {
+                part_opacity_overrides: Some(overrides.into()),
+                ..RenderOptions::default()
+            };
+            assert_eq!(visible_bounds(&asm, &opts).max[2], 20.0);
+            let data = build(&asm, &OrbitCamera::default(), &opts);
+            let describe = |draw: &Draw| {
+                let name = asm.parts[draw.part].name.clone();
+                (name, draw.translucent, data.objects[draw.part].color[3])
+            };
+            data.draws.iter().map(describe).collect::<Vec<_>>()
+        };
+        let low = |translucent, alpha| ("low".to_owned(), translucent, alpha);
+        let high = |translucent, alpha| ("high".to_owned(), translucent, alpha);
+        assert_eq!(drawn(0.25, 1.0), [high(false, 1.0), low(true, 0.25)]);
+        assert_eq!(drawn(0.9995, 0.998), [low(false, 1.0), high(true, 0.998)]);
+        assert_eq!(drawn(7.0, 0.0), [low(false, 1.0)]);
+        assert_eq!(drawn(-1.0, 0.5), [high(true, 0.5)]);
+        let ignored = drawn(f32::NAN, f32::INFINITY);
+        assert_eq!(ignored, [low(false, 1.0), high(true, PAYLOAD_ALPHA)]);
     }
 }

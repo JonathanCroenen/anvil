@@ -4,7 +4,7 @@ use anvil_core::{Aabb3, Pose};
 use glam::{Mat4, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::str::FromStr;
 
@@ -403,6 +403,22 @@ pub struct RenderOptions {
     /// World poses by part name, replacing each part's `initial_pose`.
     pub pose_overrides: Option<BTreeMap<String, Pose>>,
     pub highlight_part: Option<String>,
+    /// Stress severity by part name, with one value per triangle in the order of the part's
+    /// `mesh.indices`. Colors these parts from blue at 0 over cyan, green and orange to red at 1,
+    /// in place of their own color and any overhang colors; values beyond that range are clamped.
+    /// Other parts look as usual, and so do cut surfaces.
+    ///
+    /// Rendering to a file fails when an entry does not fit the assembly or has values that are not
+    /// numbers. A live viewport shows the usual colors there, as the stress may belong to an older
+    /// version of the design.
+    pub stress_heatmap: Option<BTreeMap<String, Vec<f32>>>,
+    /// Names of parts that are not drawn, picked or framed. The other parts stay where they are,
+    /// also in an exploded view.
+    pub hidden_parts: BTreeSet<String>,
+    /// Opacity by part name, from 0 for invisible to 1 for solid, in place of the alpha of the
+    /// part's color and the translucency of payloads. A part at 0 is not drawn or picked, but it
+    /// still counts for the framing, unlike one in `hidden_parts`.
+    pub part_opacity_overrides: Option<BTreeMap<String, f32>>,
 }
 
 impl Default for RenderOptions {
@@ -420,6 +436,9 @@ impl Default for RenderOptions {
             overhang_angle_deg: 45.0,
             pose_overrides: None,
             highlight_part: None,
+            stress_heatmap: None,
+            hidden_parts: BTreeSet::new(),
+            part_opacity_overrides: None,
         }
     }
 }
@@ -716,6 +735,20 @@ mod tests {
         assert!(opts.show_grid && opts.show_payloads && !opts.orthographic);
         let opts: RenderOptions = serde_json::from_str(r#"{"orthographic": true}"#).unwrap();
         assert!(opts.orthographic);
+
+        assert!(opts.stress_heatmap.is_none() && opts.part_opacity_overrides.is_none());
+        assert!(opts.hidden_parts.is_empty());
+        let opts: RenderOptions = serde_json::from_str(
+            r#"{
+                "stress_heatmap": {"arm": [0, 0.5, 1]},
+                "hidden_parts": ["lid"],
+                "part_opacity_overrides": {"base": 0.25}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(opts.stress_heatmap.unwrap()["arm"], [0.0, 0.5, 1.0]);
+        assert!(opts.hidden_parts.contains("lid"));
+        assert_eq!(opts.part_opacity_overrides.unwrap()["base"], 0.25);
 
         let misspelled = r#"{"section_plane": {"axis": [0, 1, 0], "offset_mm": 1, "offest": 2}}"#;
         let error = serde_json::from_str::<RenderOptions>(misspelled).unwrap_err();

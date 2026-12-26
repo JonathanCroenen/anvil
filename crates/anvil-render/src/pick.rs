@@ -1,7 +1,7 @@
 //! Ray casting against the assembly for measuring and annotating.
 
 use crate::camera::{RenderOptions, SectionPlane};
-use crate::frame::{initial_bounds, part_transforms, section_tolerance, visible_bounds};
+use crate::frame::{initial_bounds, is_drawn, part_transforms, section_tolerance, visible_bounds};
 use crate::geometry::triangles;
 use anvil_core::{Aabb3, Assembly, Part, Pose};
 use glam::Vec3;
@@ -39,8 +39,9 @@ pub fn pick_surface(
     cast(assembly, &transforms, |_| true, None, ray_origin, ray_dir)
 }
 
-/// Like [`pick_surface`], limited to what `opts` makes visible: hidden payloads are skipped, and
-/// a section plane removes surfaces and adds the cut itself.
+/// Like [`pick_surface`], limited to what `opts` makes visible: hidden parts and payloads and parts
+/// with an opacity of 0 are skipped, and a section plane removes surfaces and adds the cut itself.
+/// Translucent parts are picked like solid ones.
 pub fn pick_visible_surface(
     assembly: &Assembly,
     opts: &RenderOptions,
@@ -60,7 +61,7 @@ pub fn pick_visible_surface(
     cast(
         assembly,
         &transforms,
-        |part| opts.show_payloads || !part.is_payload,
+        |part| is_drawn(part, opts),
         cut,
         ray_origin,
         ray_dir,
@@ -508,5 +509,40 @@ mod tests {
         let hit = pick_down(&assembly(vec![first, last]), 10.0);
         assert_eq!(hit.part_name, "last");
         assert!(near(hit.point_mm, [3.0, 4.0, 10.0]), "{hit:?}");
+    }
+
+    #[test]
+    fn hidden_and_invisible_parts_are_not_picked() {
+        let asm = assembly(vec![
+            part("front", box_mesh([0.0; 3], [20.0; 3]), [1.0; 4]),
+            part(
+                "back",
+                box_mesh([0.0, 40.0, 0.0], [20.0, 60.0, 20.0]),
+                [1.0; 4],
+            ),
+        ]);
+        let origin = Vec3::new(3.0, -50.0, 4.0);
+        let pick = |opts: &RenderOptions| {
+            let hit = pick_visible_surface(&asm, opts, origin, Vec3::Y);
+            let on_line = pick_visible_on_line(&asm, opts, origin, Vec3::Y);
+            assert_eq!(
+                hit.as_ref().map(|hit| &hit.part_name),
+                on_line.as_ref().map(|hit| &hit.part_name)
+            );
+            hit.map(|hit| (hit.part_name, hit.point_mm[1]))
+        };
+        let mut opts = RenderOptions::default();
+        assert_eq!(pick(&opts), Some(("front".to_owned(), 0.0)));
+
+        opts.hidden_parts.insert("front".to_owned());
+        assert_eq!(pick(&opts), Some(("back".to_owned(), 40.0)));
+        opts.hidden_parts.insert("back".to_owned());
+        assert_eq!(pick(&opts), None);
+
+        opts.hidden_parts.clear();
+        for (opacity, expected) in [(0.0, "back"), (0.25, "front"), (1.0, "front")] {
+            opts.part_opacity_overrides = Some([("front".to_owned(), opacity)].into());
+            assert_eq!(pick(&opts).unwrap().0, expected, "at {opacity}");
+        }
     }
 }

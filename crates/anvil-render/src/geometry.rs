@@ -44,10 +44,15 @@ impl EdgeInstance {
 pub(crate) struct PartGeometry {
     /// Three unshared vertices per triangle.
     pub vertices: Vec<MeshVertex>,
+    /// Index in [`MeshData::indices`] of each triangle in `vertices`, which has no invalid or
+    /// degenerate ones.
+    pub sources: Vec<u32>,
     pub edges: Vec<EdgeInstance>,
 }
 
 struct Face {
+    /// Index in [`MeshData::indices`].
+    source: u32,
     points: [Vec3; 3],
     welded: [u32; 3],
     /// Zero for degenerate triangles.
@@ -77,6 +82,7 @@ pub(crate) fn build_part_geometry(part: &Part) -> PartGeometry {
     let initial_pose = part.initial_pose.to_mat4();
     let min_z = transformed_bounds(&part.mesh, &initial_pose).min[2];
     PartGeometry {
+        sources: drawn(&faces).map(|face| face.source).collect(),
         vertices: build_vertices(&faces, welded_count, &initial_pose, min_z),
         edges: build_edges(&faces),
     }
@@ -84,10 +90,20 @@ pub(crate) fn build_part_geometry(part: &Part) -> PartGeometry {
 
 /// Corner positions of every triangle whose indices are in range.
 pub(crate) fn triangles(mesh: &MeshData) -> impl Iterator<Item = [Vec3; 3]> + '_ {
-    mesh.indices.iter().filter_map(|tri| {
+    indexed_triangles(mesh).map(|(_, points)| points)
+}
+
+/// Like [`triangles`], with the index of each triangle in [`MeshData::indices`].
+fn indexed_triangles(mesh: &MeshData) -> impl Iterator<Item = (u32, [Vec3; 3])> + '_ {
+    mesh.indices.iter().zip(0..).filter_map(|(tri, index)| {
         let [a, b, c] = tri.map(|i| mesh.positions.get(i as usize).copied().map(Vec3::from));
-        Some([a?, b?, c?])
+        Some((index, [a?, b?, c?]))
     })
+}
+
+/// The faces that become triangles on the GPU.
+fn drawn(faces: &[Face]) -> impl Iterator<Item = &Face> {
+    faces.iter().filter(|face| !face.is_degenerate())
 }
 
 fn collect_faces(mesh: &MeshData) -> (Vec<Face>, usize) {
@@ -99,8 +115,8 @@ fn collect_faces(mesh: &MeshData) -> (Vec<Face>, usize) {
         let next = ids.len() as u32;
         *ids.entry(key).or_insert(next)
     };
-    let faces = triangles(mesh)
-        .map(|points| {
+    let faces = indexed_triangles(mesh)
+        .map(|(source, points)| {
             let [a, b, c] = points;
             let welded = points.map(&mut weld);
             let cross = (b - a).cross(c - a);
@@ -116,6 +132,7 @@ fn collect_faces(mesh: &MeshData) -> (Vec<Face>, usize) {
                 u.dot(v).clamp(-1.0, 1.0).acos()
             };
             Face {
+                source,
                 points,
                 welded,
                 normal,
@@ -155,7 +172,7 @@ fn build_vertices(
     let crease_cos = CREASE_ANGLE_DEG.to_radians().cos();
 
     let mut vertices = Vec::with_capacity(faces.len() * 3);
-    for face in faces.iter().filter(|f| !f.is_degenerate()) {
+    for face in drawn(faces) {
         let overhang_deg = overhang_deg(face, initial_pose, part_min_z);
         for (point, id) in face.points.into_iter().zip(face.welded) {
             let incident = starts[id as usize] as usize..starts[id as usize + 1] as usize;
@@ -369,6 +386,17 @@ pub(crate) mod test_support {
         part
     }
 
+    /// Stress of 1 in all triangles of `mesh` whose center is beyond `x`, and 0 in the others.
+    ///
+    /// Each face of a [`box_mesh`] that spans the X axis has one triangle in either half.
+    pub fn stress_beyond(mesh: &MeshData, x: f32) -> Vec<f32> {
+        let center = |tri: &[u32; 3]| tri.map(|i| mesh.positions[i as usize][0] / 3.0);
+        mesh.indices
+            .iter()
+            .map(|tri| f32::from(center(tri).iter().sum::<f32>() > x))
+            .collect()
+    }
+
     pub fn assembly(parts: Vec<Part>) -> Assembly {
         Assembly {
             name: "test".into(),
@@ -446,9 +474,11 @@ mod tests {
     #[test]
     fn invalid_and_degenerate_triangles_are_skipped() {
         let mut broken = part("broken", box_mesh([0.0; 3], [10.0; 3]), GRAY);
-        broken.mesh.indices.extend([[0, 1, 999], [0, 0, 1]]);
+        broken.mesh.indices.insert(0, [0, 0, 1]);
+        broken.mesh.indices.insert(4, [0, 1, 999]);
         let geometry = build_part_geometry(&broken);
         assert_eq!(geometry.vertices.len(), 36);
+        assert_eq!(geometry.sources, [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
         assert_eq!(count(&geometry.edges, EdgeInstance::SHARP), 12);
     }
 

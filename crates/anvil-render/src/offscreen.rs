@@ -74,7 +74,7 @@ impl OffscreenRenderer {
         let image = self.with_gpu(|gpu| {
             let size = [opts.width, opts.height];
             gpu.check_size(size)?;
-            let meshes = SceneMeshes::upload(&gpu.device, assembly)?;
+            let meshes = gpu.upload(assembly, opts)?;
             gpu.render(assembly, &meshes, opts, &opts.view, size, None)
         })?;
         encode_png(&image)
@@ -127,7 +127,7 @@ impl OffscreenRenderer {
             }
 
             let mut sheet = Image::filled(size, EMPTY_CELL_COLOR);
-            let meshes = SceneMeshes::upload(&gpu.device, assembly)?;
+            let meshes = gpu.upload(assembly, opts)?;
             for (view, label, position, size) in cells {
                 let cell = gpu.render(assembly, &meshes, opts, view, size, Some(label))?;
                 sheet.paste(&cell, position);
@@ -192,14 +192,43 @@ fn capture_errors<T>(device: &wgpu::Device, work: impl FnOnce() -> T) -> (T, Opt
 }
 
 fn validate(assembly: &Assembly, opts: &RenderOptions) -> Result<()> {
-    if let Some(name) = &opts.highlight_part
-        && assembly.part_by_name(name).is_none()
-    {
-        let names: Vec<&str> = assembly.parts.iter().map(|p| p.name.as_str()).collect();
-        bail!(
-            "cannot highlight unknown part `{name}`, the assembly has: {}",
-            names.join(", ")
+    let find = |action: &str, name: &str| {
+        assembly.part_by_name(name).with_context(|| {
+            let names: Vec<&str> = assembly.parts.iter().map(|p| p.name.as_str()).collect();
+            format!(
+                "cannot {action} unknown part `{name}`, the assembly has: {}",
+                names.join(", ")
+            )
+        })
+    };
+    if let Some(name) = &opts.highlight_part {
+        find("highlight", name)?;
+    }
+    for name in &opts.hidden_parts {
+        find("hide", name)?;
+    }
+    for (name, opacity) in opts.part_opacity_overrides.iter().flatten() {
+        find("set the opacity of", name)?;
+        ensure!(
+            opacity.is_finite(),
+            "the opacity of part `{name}` must be a number from 0 to 1, got {opacity}"
         );
+    }
+    for (name, severity) in opts.stress_heatmap.iter().flatten() {
+        let triangles = find("show the stress in", name)?.mesh.indices.len();
+        ensure!(
+            severity.len() == triangles,
+            "the stress heatmap of part `{name}` needs one value for each of its {triangles} \
+             triangles, got {}",
+            severity.len()
+        );
+        if let Some(index) = severity.iter().position(|value| !value.is_finite()) {
+            bail!(
+                "the stress heatmap of part `{name}` must have numbers from 0 to 1, got {} for \
+                 triangle {index}",
+                severity[index]
+            );
+        }
     }
     if let Some(plane) = &opts.section_plane {
         ensure!(
@@ -337,6 +366,13 @@ impl Gpu {
 
     fn check_size(&self, size: [u32; 2]) -> Result<()> {
         check_size(size, &self.device.limits())
+    }
+
+    /// Uploads the meshes of `assembly` with the stress colors in `opts`.
+    fn upload(&self, assembly: &Assembly, opts: &RenderOptions) -> Result<SceneMeshes> {
+        let mut meshes = SceneMeshes::upload(&self.device, assembly)?;
+        meshes.update_stress(&self.device, assembly, opts)?;
+        Ok(meshes)
     }
 
     fn render(
@@ -1137,6 +1173,22 @@ mod tests {
             })
             .contains("axis")
         );
+        let hidden = error(RenderOptions {
+            hidden_parts: ["cube".to_owned(), "lid".to_owned()].into(),
+            ..small()
+        });
+        assert!(hidden.contains("cannot hide unknown part `lid`"));
+        let opacity = |name: &str, opacity: f32| {
+            error(RenderOptions {
+                part_opacity_overrides: Some([(name.to_owned(), opacity)].into()),
+                ..small()
+            })
+        };
+        assert!(opacity("lid", 0.5).contains("unknown part `lid`"));
+        for bad in [f32::NAN, f32::INFINITY] {
+            let message = opacity("cube", bad);
+            assert!(message.contains("opacity of part `cube`"), "{message}");
+        }
         for width in [0, 1_000_000] {
             assert!(error(RenderOptions { width, ..small() }).contains("image size"));
         }
@@ -1224,7 +1276,7 @@ mod tests {
                 if lose_before_upload {
                     gpu.device.destroy();
                 }
-                let meshes = SceneMeshes::upload(&gpu.device, &asm)?;
+                let meshes = gpu.upload(&asm, &opts)?;
                 gpu.device.destroy();
                 gpu.render(&asm, &meshes, &opts, &opts.view, size, None)
             });
@@ -1285,5 +1337,249 @@ mod tests {
             }
             assert_eq!(next - SEPARATOR_PX, total);
         }
+    }
+
+    fn stressed(name: &str, severity: Vec<f32>) -> RenderOptions {
+        RenderOptions {
+            view: ViewPreset::Front,
+            orthographic: true,
+            stress_heatmap: Some([(name.to_owned(), severity)].into()),
+            ..small()
+        }
+    }
+
+    #[test]
+    fn stress_heatmap_colors_each_triangle() {
+        let low_and_high = stress_beyond(&cube().parts[0].mesh, 10.0);
+        let opts = stressed("cube", low_and_high);
+        for section_plane in [None, Some(SectionPlane::new([0.0, 0.0, 1.0], 19.5))] {
+            let opts = RenderOptions {
+                section_plane,
+                ..opts.clone()
+            };
+            let image = decode(&RENDERER.render_png(&cube(), &opts).unwrap());
+            // The front is split from the bottom left to the top right corner.
+            for (x, y) in (30..210).flat_map(|y| (71..251).map(move |x| (x, y))) {
+                let above_diagonal = (240 - y) as i32 - (x as i32 - 41);
+                let [r, _, b] = image.at(x, y).map(i32::from);
+                if above_diagonal > 3 {
+                    assert!(b > r + 60, "low stress at {x}, {y} is {r} {b}");
+                } else if above_diagonal < -3 {
+                    assert!(r > b + 60, "high stress at {x}, {y} is {r} {b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stress_colors_run_from_blue_over_green_to_red() {
+        let front = |severity: f32| {
+            let opts = stressed("cube", vec![severity; 12]);
+            let image = decode(&RENDERER.render_png(&cube(), &opts).unwrap());
+            image.at(161, 120).map(i32::from)
+        };
+        let [r, g, b] = front(0.0);
+        assert!(b > g + 40 && g > r + 20, "blue is {r} {g} {b}");
+        let [r, g, b] = front(0.25);
+        assert!(b > g && g > r + 80, "cyan is {r} {g} {b}");
+        let [r, g, b] = front(0.5);
+        assert!(g > r + 20 && r > b + 60, "green is {r} {g} {b}");
+        let [r, g, b] = front(0.75);
+        assert!(r > g + 60 && g > b + 40, "orange is {r} {g} {b}");
+        let [r, g, b] = front(1.0);
+        assert!(r > g + 100 && (g - b).abs() < 15, "red is {r} {g} {b}");
+
+        // The scale is continuous, and ends at 0 and 1.
+        let between = front(0.125);
+        for (channel, (low, high)) in front(0.0).into_iter().zip(front(0.25)).enumerate() {
+            assert!((low.min(high)..=low.max(high)).contains(&between[channel]));
+        }
+        assert_eq!(front(1.5), front(1.0));
+        assert_eq!(front(-0.5), front(0.0));
+    }
+
+    #[test]
+    fn stress_values_follow_the_triangles_of_the_mesh() {
+        let clean = stress_beyond(&cube().parts[0].mesh, 10.0);
+        let expected = RENDERER.render_png(&cube(), &stressed("cube", clean.clone()));
+
+        // Triangles that are never drawn have a value as well.
+        let mut broken = cube();
+        let mut severity = clean;
+        for (index, triangle) in [(0, [0, 0, 1]), (5, [0, 1, 999])] {
+            broken.parts[0].mesh.indices.insert(index, triangle);
+            severity.insert(index, 0.5);
+        }
+        let image = RENDERER.render_png(&broken, &stressed("cube", severity));
+        assert!(image.unwrap() == expected.unwrap());
+    }
+
+    #[test]
+    fn stressed_part_keeps_its_context_and_its_form() {
+        let mut asm = cube();
+        let other = box_mesh([40.0, 0.0, 0.0], [60.0, 20.0, 20.0]);
+        asm.parts.push(part("other", other, RED));
+        // Dark parts have light feature lines, which would disappear on the stress colors.
+        asm.parts[0].color = [0.02, 0.02, 0.02, 1.0];
+        let opts = RenderOptions {
+            view: ViewPreset::Iso,
+            ..stressed("cube", vec![0.5; 12])
+        };
+        let plain = RenderOptions {
+            stress_heatmap: None,
+            ..opts.clone()
+        };
+        let image = decode(&RENDERER.render_png(&asm, &opts).unwrap());
+        let plain = decode(&RENDERER.render_png(&asm, &plain).unwrap());
+        let is_red = |[r, _, b]: [i32; 3]| r > b + 50 && r > 80;
+        let is_green = |[r, g, b]: [i32; 3]| g > r + 15 && r > b + 30;
+        assert!(image.count(is_green) > plain.count(is_green) + 2000);
+        for (x, y) in (0..240).flat_map(|y| (120..322).map(move |x| (x, y))) {
+            let color = plain.at(x, y);
+            if is_red(color.map(i32::from)) {
+                assert_eq!(image.at(x, y), color, "the other part changes at {x}, {y}");
+            }
+        }
+
+        // The faces have different brightness, with dark lines in between.
+        let bounds = visible_bounds(&asm, &opts);
+        let aspect = 322.0 / 240.0;
+        let camera = OrbitCamera::from_preset_ortho(&ViewPreset::Iso, &bounds, aspect, true);
+        let green = |point: [f32; 3], reach: u32| {
+            let ndc = camera.view_proj(aspect).project_point3(Vec3::from(point));
+            let [x, y] = [(ndc.x + 1.0) * 161.0, (1.0 - ndc.y) * 120.0].map(|v| v as u32);
+            let image = &image;
+            let around = (y - reach..=y + reach)
+                .flat_map(|y| (x - reach..=x + reach).map(move |x| image.at(x, y)[1]));
+            around.min().unwrap()
+        };
+        let (top, front) = (green([10.0, 10.0, 20.0], 0), green([10.0, 0.0, 10.0], 0));
+        assert!(top > front + 10, "{top} {front}");
+        assert!(green([10.0, 0.0, 20.0], 1) < 90, "the edge is dark");
+    }
+
+    #[test]
+    fn stress_heatmap_must_fit_the_assembly() {
+        let error = |name: &str, severity: Vec<f32>| {
+            let opts = stressed(name, severity);
+            let sheet = RENDERER.render_contact_sheet(&cube(), &ViewPreset::CONTACT_SHEET, &opts);
+            let single = RENDERER.render_png(&cube(), &opts).unwrap_err();
+            assert_eq!(sheet.unwrap_err().to_string(), single.to_string());
+            single.to_string()
+        };
+        let unknown = error("lid", vec![0.0; 12]);
+        assert!(unknown.contains("unknown part `lid`") && unknown.contains("cube"));
+        for count in [0, 11, 13, 36] {
+            let message = error("cube", vec![0.0; count]);
+            let expected = format!("each of its 12 triangles, got {count}");
+            assert!(message.contains(&expected), "{message}");
+        }
+        let mut severity = vec![0.0; 12];
+        severity[7] = f32::NAN;
+        let message = error("cube", severity);
+        assert!(message.contains("got NaN for triangle 7"), "{message}");
+    }
+
+    /// A blue cube in front of a red one of the same size, when seen from the front.
+    fn front_and_back() -> Assembly {
+        let mut asm = cube();
+        let back = box_mesh([0.0, 40.0, 0.0], [20.0, 60.0, 20.0]);
+        asm.parts.push(part("back", back, RED));
+        asm
+    }
+
+    #[test]
+    fn hidden_parts_are_left_out() {
+        let mut opts = RenderOptions {
+            view: ViewPreset::Front,
+            ..small()
+        };
+        let whole = decode(&RENDERER.render_png(&front_and_back(), &opts).unwrap());
+        assert!(is_blue(whole.at(161, 120).map(i32::from)));
+
+        opts.hidden_parts.insert("cube".to_owned());
+        let image = RENDERER.render_png(&front_and_back(), &opts).unwrap();
+        let [r, _, b] = decode(&image).at(161, 120).map(i32::from);
+        assert!(r > b + 50, "the red cube shows, got {r} {b}");
+        // Also without leaving any space for the hidden part.
+        let mut alone = front_and_back();
+        alone.parts.remove(0);
+        opts.hidden_parts.clear();
+        assert!(image == RENDERER.render_png(&alone, &opts).unwrap());
+
+        opts.hidden_parts = ["cube".to_owned(), "back".to_owned()].into();
+        let nothing = decode(&RENDERER.render_png(&front_and_back(), &opts).unwrap());
+        assert!(nothing.at(161, 120).iter().all(|&c| c > 200));
+    }
+
+    #[test]
+    fn opacity_overrides_show_what_is_behind() {
+        let render = |opacity: Option<f32>, section_plane| {
+            let opts = RenderOptions {
+                view: ViewPreset::Front,
+                part_opacity_overrides: opacity.map(|value| [("cube".to_owned(), value)].into()),
+                section_plane,
+                ..small()
+            };
+            RENDERER.render_png(&front_and_back(), &opts).unwrap()
+        };
+        let redness = |png: &[u8]| {
+            let [r, _, b] = decode(png).at(161, 120).map(i32::from);
+            r - b
+        };
+        assert!(redness(&render(None, None)) < -50);
+        assert!(redness(&render(Some(0.3), None)) > 30, "red shows through");
+        assert!(render(Some(1.0), None) == render(None, None));
+        // Fainter parts let more through, up to those that are not there at all.
+        let steps = [0.7, 0.3, 0.1, 0.0].map(|opacity| redness(&render(Some(opacity), None)));
+        assert!(steps.is_sorted_by(|a, b| a < b), "{steps:?}");
+
+        // That includes the cut surface, here in front of the center of the view.
+        let cut = Some(SectionPlane::new([0.0, -1.0, 0.0], -10.0));
+        let steps = [0.7, 0.3, 0.1, 0.0].map(|opacity| redness(&render(Some(opacity), cut)));
+        assert!(steps.is_sorted_by(|a, b| a < b), "{steps:?}");
+    }
+
+    #[test]
+    fn invisible_parts_only_keep_their_place() {
+        let mut opts = RenderOptions {
+            view: ViewPreset::Iso,
+            part_opacity_overrides: Some([("cube".to_owned(), 0.0)].into()),
+            ..small()
+        };
+        let bounds = visible_bounds(&front_and_back(), &opts);
+        assert_eq!(bounds.min[1], 0.0);
+        let image = decode(&RENDERER.render_png(&front_and_back(), &opts).unwrap());
+        assert!(image.count(|[r, _, b]| r > b + 50) > 1000);
+
+        // Without the red cube, there is nothing but the gizmo and the background.
+        opts.hidden_parts.insert("back".to_owned());
+        let empty = decode(&RENDERER.render_png(&front_and_back(), &opts).unwrap());
+        opts.hidden_parts.insert("cube".to_owned());
+        let hidden = decode(&RENDERER.render_png(&front_and_back(), &opts).unwrap());
+        assert!(empty.pixels == hidden.pixels);
+    }
+
+    #[test]
+    fn opaque_override_makes_a_payload_solid() {
+        let mut asm = front_and_back();
+        asm.parts[0].is_payload = true;
+        let mut opts = RenderOptions {
+            view: ViewPreset::Front,
+            ..small()
+        };
+        let red = |asm: &Assembly, opts: &RenderOptions| {
+            let image = decode(&RENDERER.render_png(asm, opts).unwrap());
+            image.at(161, 120)[0]
+        };
+        let translucent = red(&asm, &opts);
+        opts.part_opacity_overrides = Some([("cube".to_owned(), 1.0)].into());
+        let solid = red(&asm, &opts);
+        assert!(solid + 40 < translucent, "{solid} {translucent}");
+        asm.parts.pop();
+        assert!(
+            red(&asm, &opts).abs_diff(solid) <= 3,
+            "nothing shows through"
+        );
     }
 }

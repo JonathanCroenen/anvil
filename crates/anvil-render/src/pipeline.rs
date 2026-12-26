@@ -1,10 +1,11 @@
 //! GPU side of the renderer: pipelines, uploaded part meshes, per-frame buffers and targets.
 
-use crate::frame::{Draw, FrameData, FrameUniform, ObjectUniform, initial_bounds};
+use crate::camera::RenderOptions;
+use crate::frame::{Draw, FrameData, FrameUniform, ObjectUniform, initial_bounds, part_stress};
 use crate::geometry::{EdgeInstance, MeshVertex, build_part_geometry};
 use crate::overlay::LineInstance;
 use crate::wgpu;
-use anvil_core::{Aabb3, Assembly};
+use anvil_core::{Aabb3, Assembly, Part};
 use anyhow::{Context as _, Result, ensure};
 use bytemuck::Pod;
 use std::num::NonZeroU64;
@@ -16,6 +17,8 @@ pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusSt
 pub const MSAA_SAMPLES: u32 = 4;
 /// Stencil value for "outside", in the middle of the range so that the count can go both ways.
 const STENCIL_OUTSIDE: u32 = 128;
+/// Stress value of a vertex that shows the color of its part.
+const NO_STRESS: f32 = -1.0;
 
 /// [`MSAA_SAMPLES`] where `adapter` can render to [`COLOR_FORMAT`] and [`DEPTH_FORMAT`] with that
 /// many samples, and otherwise 1.
@@ -32,6 +35,7 @@ fn samples_for(features: impl Fn(wgpu::TextureFormat) -> wgpu::TextureFormatFeat
 
 const MESH_ATTRIBUTES: [wgpu::VertexAttribute; 3] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32];
+const STRESS_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![3 => Float32];
 const EDGE_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
     0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x3, 4 => Float32
 ];
@@ -171,10 +175,16 @@ impl CadPipeline {
             })
         };
 
-        let mesh_buffers = [Some(vertex_layout::<MeshVertex>(
-            wgpu::VertexStepMode::Vertex,
-            &MESH_ATTRIBUTES,
-        ))];
+        let mesh_buffers = [
+            Some(vertex_layout::<MeshVertex>(
+                wgpu::VertexStepMode::Vertex,
+                &MESH_ATTRIBUTES,
+            )),
+            Some(vertex_layout::<f32>(
+                wgpu::VertexStepMode::Vertex,
+                &STRESS_ATTRIBUTES,
+            )),
+        ];
         let edge_buffers = [Some(vertex_layout::<EdgeInstance>(
             wgpu::VertexStepMode::Instance,
             &EDGE_ATTRIBUTES,
@@ -459,8 +469,14 @@ const CUT_STENCIL: wgpu::StencilState = {
 };
 
 fn draw_mesh(pass: &mut wgpu::RenderPass<'_>, meshes: &SceneMeshes, draw: &Draw) {
-    if let Some(vertices) = &meshes.parts[draw.part].vertices {
+    let part = &meshes.parts[draw.part];
+    let stress = match &part.stress {
+        Some(stress) => &stress.vertices,
+        None => &meshes.no_stress,
+    };
+    if let (Some(vertices), Some(stress)) = (&part.vertices, stress) {
         pass.set_vertex_buffer(0, vertices.buffer.slice(..));
+        pass.set_vertex_buffer(1, stress.buffer.slice(..));
         pass.draw(0..vertices.count, 0..1);
     }
 }
@@ -542,18 +558,62 @@ impl CountedBuffer {
 
 struct PartMesh {
     vertices: Option<CountedBuffer>,
+    /// See [`PartGeometry::sources`].
+    ///
+    /// [`PartGeometry::sources`]: crate::geometry::PartGeometry::sources
+    sources: Vec<u32>,
     edges: Option<CountedBuffer>,
+    stress: Option<PartStress>,
+}
+
+/// Uploaded stress colors of one part.
+struct PartStress {
+    /// The values per triangle of the part's mesh that `vertices` was made from.
+    severity: Vec<f32>,
+    /// One value for each of [`PartMesh::vertices`].
+    vertices: Option<CountedBuffer>,
+}
+
+impl PartStress {
+    fn upload(
+        device: &wgpu::Device,
+        part: &Part,
+        sources: &[u32],
+        severity: &[f32],
+    ) -> Result<Self> {
+        let vertices: Vec<f32> = sources
+            .iter()
+            .map(|&triangle| severity[triangle as usize])
+            .map(|value| {
+                if value.is_nan() {
+                    NO_STRESS
+                } else {
+                    value.clamp(0.0, 1.0)
+                }
+            })
+            .flat_map(|value| [value; 3])
+            .collect();
+        let label = format!("stress of part `{}`", part.name);
+        Ok(Self {
+            severity: severity.to_vec(),
+            vertices: CountedBuffer::new(device, &label, &vertices)?,
+        })
+    }
 }
 
 /// Uploaded meshes of one assembly, in part order.
 pub(crate) struct SceneMeshes {
     parts: Vec<PartMesh>,
+    /// Bound in place of [`PartStress::vertices`] for parts without stress colors, and as long as
+    /// the largest of them needs.
+    no_stress: Option<CountedBuffer>,
     pub initial: Vec<Aabb3>,
 }
 
 impl SceneMeshes {
+    /// Uploads the parts without stress colors, which [`Self::update_stress`] adds.
     pub fn upload(device: &wgpu::Device, assembly: &Assembly) -> Result<Self> {
-        let parts = assembly
+        let parts: Vec<PartMesh> = assembly
             .parts
             .iter()
             .map(|part| {
@@ -561,14 +621,48 @@ impl SceneMeshes {
                 let label = |kind| format!("{} of part `{}`", kind, part.name);
                 Ok(PartMesh {
                     vertices: CountedBuffer::new(device, &label("mesh"), &geometry.vertices)?,
+                    sources: geometry.sources,
                     edges: CountedBuffer::new(device, &label("edges"), &geometry.edges)?,
+                    stress: None,
                 })
             })
             .collect::<Result<_>>()?;
+        let largest = parts.iter().map(|part| part.sources.len() * 3).max();
+        let no_stress = vec![NO_STRESS; largest.unwrap_or(0)];
         Ok(Self {
+            no_stress: CountedBuffer::new(device, "stress of plain parts", &no_stress)?,
             parts,
             initial: initial_bounds(assembly),
         })
+    }
+
+    /// Makes the stress colors of all parts match `opts`, uploading only what differs. Returns
+    /// whether anything did, so that images drawn with these meshes before are out of date.
+    ///
+    /// `assembly` must be the one that was uploaded. After an error, some parts may have changed.
+    pub fn update_stress(
+        &mut self,
+        device: &wgpu::Device,
+        assembly: &Assembly,
+        opts: &RenderOptions,
+    ) -> Result<bool> {
+        // Compares bits, as a NaN would never equal itself.
+        fn bits(severity: &[f32]) -> &[u32] {
+            bytemuck::cast_slice(severity)
+        }
+        let mut changed = false;
+        for (mesh, part) in self.parts.iter_mut().zip(&assembly.parts) {
+            let severity = part_stress(part, opts);
+            let uploaded = mesh.stress.as_ref().map(|stress| &stress.severity[..]);
+            if uploaded.map(bits) == severity.map(bits) {
+                continue;
+            }
+            mesh.stress = severity
+                .map(|severity| PartStress::upload(device, part, &mesh.sources, severity))
+                .transpose()?;
+            changed = true;
+        }
+        Ok(changed)
     }
 }
 
@@ -687,6 +781,8 @@ impl RenderTargets {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geometry::test_support::*;
+    use crate::offscreen::OffscreenRenderer;
 
     #[test]
     fn multisampling_needs_support_for_both_formats() {
@@ -703,5 +799,47 @@ mod tests {
             };
             assert_eq!(samples_for(flags), 1, "{missing:?}");
         }
+    }
+
+    #[test]
+    fn stress_is_uploaded_only_where_it_changes() {
+        let mesh = box_mesh([0.0; 3], [10.0; 3]);
+        let asm = assembly(vec![
+            part("a", mesh.clone(), [1.0; 4]),
+            part("b", mesh, [1.0; 4]),
+        ]);
+        let opts = |a: Vec<f32>| RenderOptions {
+            stress_heatmap: Some([("a".to_owned(), a), ("b".to_owned(), vec![0.5; 12])].into()),
+            ..RenderOptions::default()
+        };
+        OffscreenRenderer::new()
+            .with_gpu(|gpu| {
+                let mut meshes = SceneMeshes::upload(&gpu.device, &asm)?;
+                let mut update = |opts: &RenderOptions| {
+                    let changed = meshes.update_stress(&gpu.device, &asm, opts).unwrap();
+                    let buffer = |part: &PartMesh| {
+                        let stress = part.stress.as_ref()?;
+                        Some(stress.vertices.as_ref()?.buffer.clone())
+                    };
+                    (changed, buffer(&meshes.parts[0]), buffer(&meshes.parts[1]))
+                };
+                assert_eq!(update(&RenderOptions::default()), (false, None, None));
+                let (changed, a, b) = update(&opts(vec![0.0; 12]));
+                assert!(changed && a.is_some() && b.is_some());
+                assert_eq!(update(&opts(vec![0.0; 12])), (false, a.clone(), b.clone()));
+
+                // Values that are not numbers do not count as a change every time.
+                let mut values = vec![0.0; 12];
+                values[7] = f32::NAN;
+                let (changed, new_a, same_b) = update(&opts(values.clone()));
+                assert!(changed && new_a != a && same_b == b);
+                assert!(!update(&opts(values)).0);
+
+                // Without an entry that fits, a part has no stress colors.
+                assert_eq!(update(&opts(vec![0.0; 11])), (true, None, b));
+                assert_eq!(update(&RenderOptions::default()), (true, None, None));
+                Ok(())
+            })
+            .unwrap();
     }
 }
