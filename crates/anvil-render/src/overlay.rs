@@ -100,11 +100,23 @@ fn push_text(
     }
 }
 
-/// View name in the top-left corner.
-pub(crate) fn push_label(out: &mut Vec<LineInstance>, text: &str, height: u32, scale: f32) {
-    let size = 13.0 * scale;
-    let origin = Vec2::new(14.0 * scale, height as f32 - 14.0 * scale - size);
-    push_text(out, text, origin, size, 2.0 * scale, TEXT_COLOR);
+/// Width of `text` on the glyph grid.
+fn text_width(text: &str) -> f32 {
+    let gap = GLYPH_ADVANCE - GLYPH_WIDTH;
+    (text.chars().count() as f32 * GLYPH_ADVANCE - gap).max(0.0)
+}
+
+/// Name of the view in the top-left corner of a view of `size` pixels, smaller if it is too long to
+/// fit.
+pub(crate) fn push_label(out: &mut Vec<LineInstance>, text: &str, size: [u32; 2], scale: f32) {
+    let [width, height] = size.map(|v| v as f32);
+    let margin = 14.0 * scale;
+    let capitals = 13.0 * scale;
+    let full_width = text_width(text) * capitals / GLYPH_HEIGHT;
+    let fit = ((width - 2.0 * margin) / full_width).clamp(0.0, 1.0);
+    let capitals = capitals * fit;
+    let origin = Vec2::new(margin, height - margin - capitals);
+    push_text(out, text, origin, capitals, 2.0 * scale * fit, TEXT_COLOR);
 }
 
 /// X/Y/Z orientation triad in the bottom-left corner.
@@ -178,6 +190,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn long_labels_shrink_to_fit() {
+        let right_end = |text: &str, width: u32| {
+            let mut lines = Vec::new();
+            push_label(&mut lines, text, [width, 300], 1.0);
+            let ends = lines.iter().flat_map(|l| [l.p0, l.p1]);
+            assert!(ends.clone().all(|p| p[1] > 0.0 && p[1] <= 286.0));
+            ends.map(|p| p[0]).fold(0.0, f32::max)
+        };
+        // Nine letters of 4 with gaps of 2, on a grid of 6 per 13 pixels.
+        let full = 14.0 + 52.0 * 13.0 / 6.0;
+        assert!((right_end("UNDERSIDE", 400) - full).abs() < 1e-3);
+        assert!((right_end("UNDERSIDE", 100) - 86.0).abs() < 1e-3);
+        assert_eq!(right_end("", 400), 0.0);
     }
 
     #[test]

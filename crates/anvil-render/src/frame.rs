@@ -5,7 +5,7 @@ use crate::geometry::{EdgeInstance, section_contour, transformed_bounds};
 use crate::overlay::{AXIS_COLORS, LineInstance, push_gizmo, push_label};
 use anvil_core::{Aabb3, Assembly, OVERHANG_ANGLE_TOLERANCE_DEG, Part, Pose};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -18,6 +18,8 @@ const MIN_GIZMO_VIEW_PX: u32 = 160;
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(crate) struct FrameUniform {
     view_proj: [[f32; 4]; 4],
+    /// Position of the eye with w = 1, or a vector toward the viewer with w = 0 in an orthographic
+    /// view.
     eye: [f32; 4],
     cam_right: [f32; 4],
     cam_up: [f32; 4],
@@ -68,7 +70,7 @@ pub(crate) struct FrameData {
     pub overlay_lines: Vec<LineInstance>,
     pub show_grid: bool,
     pub section: bool,
-    /// Whether the eye is on the removed side of the section plane, from where cuts are visible.
+    /// Whether the section plane is seen from its removed side, from where cuts are visible.
     pub shows_cut: bool,
 }
 
@@ -181,6 +183,7 @@ impl FrameData {
             label,
         } = *input;
         let [width, height] = size.map(|v| v as f32);
+        let (right, up, back) = camera.basis();
         let eye = camera.eye_position();
         let whole = union(initial);
         let diagonal = whole.diagonal().max(1.0);
@@ -226,7 +229,14 @@ impl FrameData {
                 transform.transform_point3(local_center)
             })
             .collect();
-        let eye_distance = |draw: &Draw| centers[draw.part].distance(eye);
+        let eye_distance = |draw: &Draw| {
+            let center = centers[draw.part];
+            if camera.orthographic {
+                (eye - center).dot(back)
+            } else {
+                center.distance(eye)
+            }
+        };
         draws.sort_by(|a, b| {
             a.translucent.cmp(&b.translucent).then_with(|| {
                 if a.translucent {
@@ -250,15 +260,14 @@ impl FrameData {
             push_gizmo(&mut overlay_lines, camera, scale);
         }
         if let Some(label) = label {
-            push_label(&mut overlay_lines, label, size[1], scale);
+            push_label(&mut overlay_lines, label, size, scale);
         }
 
-        let (right, up, back) = camera.basis();
         let plane = section.map_or([0.0; 4], |(axis, offset)| axis.extend(offset).to_array());
         Self {
             frame: FrameUniform {
                 view_proj: camera.view_proj(width / height).to_cols_array_2d(),
-                eye: eye.extend(1.0).to_array(),
+                eye: homogeneous_eye(camera).to_array(),
                 cam_right: right.extend(0.0).to_array(),
                 cam_up: up.extend(0.0).to_array(),
                 cam_back: back.extend(0.0).to_array(),
@@ -281,9 +290,28 @@ impl FrameData {
             overlay_lines,
             show_grid: opts.show_grid,
             section: section.is_some(),
-            shows_cut: section.is_some_and(|(axis, offset)| eye.dot(axis) > offset),
+            shows_cut: section.is_some_and(|(axis, offset)| {
+                if camera.orthographic {
+                    // A plane seen exactly from the side is a line, give or take rounding.
+                    back.dot(axis) > 1e-6
+                } else {
+                    eye.dot(axis) > offset
+                }
+            }),
         }
     }
+}
+
+/// See [`FrameUniform::eye`]. The length of the vector in an orthographic view sets how far lines
+/// are lifted off the faces that they lie on.
+fn homogeneous_eye(camera: &OrbitCamera) -> Vec4 {
+    if !camera.orthographic {
+        return camera.eye_position().extend(1.0);
+    }
+    // Lifts by at least four steps of the 24-bit depth buffer, however far the view is zoomed in.
+    const MIN_LIFT: f32 = 4.0 / (1 << 24) as f32 / 0.0012;
+    let (near, far) = camera.depth_range();
+    (camera.basis().2 * camera.distance.max((far - near) * MIN_LIFT)).extend(0.0)
 }
 
 /// Center and half extent of a square in the section plane that contains the intersection of the
@@ -388,6 +416,7 @@ fn srgb_to_linear(c: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::camera::SectionPlane;
     use crate::geometry::test_support::*;
 
     fn stacked() -> Assembly {
@@ -448,20 +477,80 @@ mod tests {
             asm.parts.insert(0, payload);
         }
         let camera = OrbitCamera::from_eye_target(Vec3::new(0.0, -500.0, 0.0), Vec3::ZERO);
-        let data = FrameData::build(&FrameInput {
-            assembly: &asm,
-            initial: &initial_bounds(&asm),
-            camera: &camera,
-            opts: &RenderOptions::default(),
-            size: [100, 100],
-            scale: 1.0,
-            label: None,
-        });
+        let data = build(&asm, &camera, &RenderOptions::default());
         let order: Vec<&str> = data
             .draws
             .iter()
             .map(|d| asm.parts[d.part].name.as_str())
             .collect();
         assert_eq!(order, ["low", "high", "far", "near"]);
+    }
+
+    fn build(assembly: &Assembly, camera: &OrbitCamera, opts: &RenderOptions) -> FrameData {
+        FrameData::build(&FrameInput {
+            assembly,
+            initial: &initial_bounds(assembly),
+            camera,
+            opts,
+            size: [100, 100],
+            scale: 1.0,
+            label: None,
+        })
+    }
+
+    #[test]
+    fn orthographic_draw_order_follows_depth_along_the_view() {
+        let mesh = box_mesh([0.0; 3], [5.0; 3]);
+        // Seen from the front, the nearer part is so far to the side that it is further from the
+        // eye itself.
+        let parts = [("near", [1000.0, -100.0, 0.0]), ("far", [0.0, 100.0, 0.0])];
+        let asm = assembly(
+            parts
+                .map(|(name, position)| {
+                    let mut part = part(name, mesh.clone(), [1.0, 1.0, 1.0, 0.5]);
+                    part.initial_pose.position = position;
+                    part
+                })
+                .to_vec(),
+        );
+        let mut camera = OrbitCamera::from_eye_target(Vec3::new(0.0, -500.0, 0.0), Vec3::ZERO);
+        let first = |camera: &OrbitCamera| {
+            let data = build(&asm, camera, &RenderOptions::default());
+            asm.parts[data.draws[0].part].name.clone()
+        };
+        assert_eq!(first(&camera), "near");
+        camera.orthographic = true;
+        assert_eq!(first(&camera), "far");
+    }
+
+    #[test]
+    fn orthographic_cuts_show_by_view_direction() {
+        let shows_cut = |eye: Vec3, axis: [f32; 3], orthographic| {
+            let camera = OrbitCamera {
+                orthographic,
+                ..OrbitCamera::from_eye_target(eye, Vec3::splat(5.0))
+            };
+            let opts = RenderOptions {
+                section_plane: Some(SectionPlane::new(axis, 10.0)),
+                ..RenderOptions::default()
+            };
+            build(&stacked(), &camera, &opts).shows_cut
+        };
+        let up = [0.0, 0.0, 1.0];
+        for orthographic in [false, true] {
+            assert!(shows_cut(Vec3::new(5.0, 5.0, 50.0), up, orthographic));
+            assert!(!shows_cut(Vec3::new(5.0, 5.0, -50.0), up, orthographic));
+        }
+        // Looking down from just below the plane, which an orthographic view still shows.
+        let below = Vec3::new(5.0, 5.0, 8.0);
+        assert!(!shows_cut(below, up, false));
+        assert!(shows_cut(below, up, true));
+        // Seen from the side, whichever way the rounding of the angles goes.
+        for eye in [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y].map(|v| Vec3::splat(5.0) + v * 50.0) {
+            assert!(!shows_cut(eye, up, true) && !shows_cut(eye, [0.0, 0.0, -1.0], true));
+        }
+        let left = Vec3::new(-50.0, 5.0, 5.0);
+        assert!(!shows_cut(left, [0.0, 1.0, 0.0], true));
+        assert!(!shows_cut(left, [0.0, -1.0, 0.0], true));
     }
 }

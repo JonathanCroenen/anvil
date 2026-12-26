@@ -16,8 +16,11 @@ const ORBIT_RAD_PER_POINT: f32 = 0.008;
 const NOMINAL_VIEWPORT_HEIGHT: f32 = 800.0;
 const MIN_DISTANCE_MM: f32 = 0.1;
 const MAX_DISTANCE_MM: f32 = 1.0e6;
+/// Depth that an orthographic view covers on both sides of the target at any zoom.
+const ORTHO_REACH_MM: f32 = 20_000.0;
 
-/// Perspective camera orbiting `target` in a Z-up right-handed world.
+/// Camera orbiting `target` in a Z-up right-handed world, with a perspective or an orthographic
+/// projection.
 ///
 /// `yaw` is the azimuth of the eye around +Z measured from +X, and `pitch` its elevation above
 /// the XY plane, both in radians. The up vector stays well defined at `pitch = ±π/2`, so exact
@@ -29,7 +32,13 @@ pub struct OrbitCamera {
     pub distance: f32,
     pub yaw: f32,
     pub pitch: f32,
+    /// Vertical field of view. Together with `distance` it also sets the height that an
+    /// orthographic view shows, which is what the perspective view shows at the target.
     pub fov_y_deg: f32,
+    /// Parallel projection without foreshortening. The eye then only marks a plane: whatever is
+    /// behind it stays visible, so zooming in never cuts into the model.
+    #[serde(default)]
+    pub orthographic: bool,
 }
 
 impl Default for OrbitCamera {
@@ -40,12 +49,13 @@ impl Default for OrbitCamera {
             yaw: -PI / 4.0,
             pitch: ISO_PITCH,
             fov_y_deg: 40.0,
+            orthographic: false,
         }
     }
 }
 
 impl OrbitCamera {
-    /// Camera looking from `eye` toward `target`.
+    /// Perspective camera looking from `eye` toward `target`.
     pub fn from_eye_target(eye: Vec3, target: Vec3) -> Self {
         let offset = eye - target;
         let distance = offset.length();
@@ -70,19 +80,32 @@ impl OrbitCamera {
         }
     }
 
-    /// Camera for `preset`, framed tightly around `bounds`. A [`ViewPreset::Custom`] eye and
-    /// target are used as given.
+    /// Perspective camera for `preset`, framed tightly around `bounds`. A [`ViewPreset::Custom`]
+    /// eye and target are used as given.
     pub fn from_preset(preset: &ViewPreset, bounds: &Aabb3, aspect: f32) -> Self {
-        if let ViewPreset::Custom { eye, target } = preset {
-            return Self::from_eye_target(Vec3::from(*eye), Vec3::from(*target));
-        }
-        let mut camera = Self::default();
+        Self::from_preset_ortho(preset, bounds, aspect, false)
+    }
+
+    /// Like [`Self::from_preset`], with an orthographic projection if `orthographic` is set.
+    pub fn from_preset_ortho(
+        preset: &ViewPreset,
+        bounds: &Aabb3,
+        aspect: f32,
+        orthographic: bool,
+    ) -> Self {
+        let mut camera = Self {
+            orthographic,
+            ..Self::default()
+        };
         camera.set_view(preset);
-        camera.fit_bounds_to_aspect(bounds, aspect);
+        if !matches!(preset, ViewPreset::Custom { .. }) {
+            camera.fit_bounds_to_aspect(bounds, aspect);
+        }
         camera
     }
 
-    /// Turns the camera to `preset`, keeping target and distance for the named views.
+    /// Turns the camera to `preset`, keeping the projection, and target and distance for the named
+    /// views.
     pub fn set_view(&mut self, preset: &ViewPreset) {
         let (yaw, pitch) = match preset {
             ViewPreset::Iso => (-PI / 4.0, ISO_PITCH),
@@ -95,6 +118,7 @@ impl OrbitCamera {
             ViewPreset::Custom { eye, target } => {
                 *self = Self {
                     fov_y_deg: self.fov_y_deg,
+                    orthographic: self.orthographic,
                     ..Self::from_eye_target(Vec3::from(*eye), Vec3::from(*target))
                 };
                 return;
@@ -122,11 +146,39 @@ impl OrbitCamera {
         Mat4::look_to_rh(self.eye_position(), -back, up)
     }
 
-    /// Perspective projection with a `0..1` depth range.
+    /// Projection with a `0..1` depth range.
     pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
-        let near = (self.distance * 0.01).max(1e-3);
-        let far = self.distance * 50.0 + 20_000.0;
-        Mat4::perspective_rh(self.fov_y_deg.to_radians(), sane_aspect(aspect), near, far)
+        let (near, far) = self.depth_range();
+        if self.orthographic {
+            let (half_w, half_h) = self.half_extents(aspect);
+            Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, near, far)
+        } else {
+            Mat4::perspective_rh(self.fov_y_deg.to_radians(), sane_aspect(aspect), near, far)
+        }
+    }
+
+    /// Distances of the near and far plane in front of the eye. The near plane of an orthographic
+    /// view lies behind the eye.
+    pub(crate) fn depth_range(&self) -> (f32, f32) {
+        if self.orthographic {
+            let reach = self.distance * 4.0 + ORTHO_REACH_MM;
+            (self.distance - reach, self.distance + reach)
+        } else {
+            let near = (self.distance * 0.01).max(1e-3);
+            (near, self.distance * 50.0 + 20_000.0)
+        }
+    }
+
+    /// Tangents of half the horizontal and vertical field of view.
+    fn half_tangents(&self, aspect: f32) -> (f32, f32) {
+        let tan_y = (0.5 * self.fov_y_deg.to_radians()).tan();
+        (tan_y * sane_aspect(aspect), tan_y)
+    }
+
+    /// Half the width and height in mm that are visible at the target.
+    fn half_extents(&self, aspect: f32) -> (f32, f32) {
+        let (tan_x, tan_y) = self.half_tangents(aspect);
+        (self.distance * tan_x, self.distance * tan_y)
     }
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
@@ -145,7 +197,10 @@ impl OrbitCamera {
     }
 
     /// Centers on `bounds` and picks the closest distance at which all eight corners stay
-    /// visible from the current orientation, with a small margin.
+    /// visible from the current orientation, with a small margin, and in front of the eye.
+    ///
+    /// The distance also sets the scale of an orthographic view, so bounds that are several times
+    /// deeper than they are wide and high do not fill it.
     pub fn fit_bounds_to_aspect(&mut self, bounds: &Aabb3, aspect: f32) {
         if !bounds.is_valid() {
             return;
@@ -155,8 +210,7 @@ impl OrbitCamera {
         // the 1% of the distance at which `proj_matrix` puts the near plane.
         const CLEARANCE: f32 = 1.02;
         let (right, up, back) = self.basis();
-        let tan_y = (0.5 * self.fov_y_deg.to_radians()).tan();
-        let tan_x = tan_y * sane_aspect(aspect);
+        let (tan_x, tan_y) = self.half_tangents(aspect);
         self.target = Vec3::from(bounds.center());
         let half = 0.5 * Vec3::from(bounds.size());
         let mut distance = 0.0_f32;
@@ -166,8 +220,10 @@ impl OrbitCamera {
             let needed_x = p.dot(right).abs() * MARGIN / tan_x;
             let needed_y = p.dot(up).abs() * MARGIN / tan_y;
             let depth = p.dot(back);
+            // Perspective enlarges what is nearer than the target.
+            let nearer = if self.orthographic { 0.0 } else { depth };
             distance = distance
-                .max(depth + needed_x.max(needed_y))
+                .max(nearer + needed_x.max(needed_y))
                 .max(depth * CLEARANCE);
         }
         self.set_distance(distance.max(1.0));
@@ -188,12 +244,13 @@ impl OrbitCamera {
     /// Pans so that a point at the target depth stays under the pointer.
     pub fn pan_in_viewport(&mut self, dx: f32, dy: f32, viewport_height: f32) {
         let (right, up, _) = self.basis();
-        let visible_height = 2.0 * self.distance * (0.5 * self.fov_y_deg.to_radians()).tan();
-        let mm_per_point = visible_height / viewport_height.max(1.0);
+        let (_, half_h) = self.half_extents(1.0);
+        let mm_per_point = 2.0 * half_h / viewport_height.max(1.0);
         self.target += (up * dy - right * dx) * mm_per_point;
     }
 
-    /// Zooms by `factor`: above 1 moves the eye closer, below 1 moves it away.
+    /// Zooms by `factor`: above 1 moves the eye closer, below 1 moves it away. This also scales an
+    /// orthographic view.
     pub fn zoom(&mut self, factor: f32) {
         if factor.is_finite() && factor > 0.0 {
             self.set_distance(self.distance / factor);
@@ -202,10 +259,20 @@ impl OrbitCamera {
 
     /// World-space ray `(origin, unit direction)` through a point in normalized device
     /// coordinates (`-1..1`, +y up).
+    ///
+    /// Rays of an orthographic camera are parallel and start in the plane of the eye. After zooming
+    /// in, that plane can be inside the model, with visible surfaces behind it.
+    /// [`ViewportResponse::pick`] finds those too.
+    ///
+    /// [`ViewportResponse::pick`]: crate::ViewportResponse::pick
     pub fn ray_from_ndc(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> (Vec3, Vec3) {
         let (right, up, back) = self.basis();
-        let tan_y = (0.5 * self.fov_y_deg.to_radians()).tan();
-        let tan_x = tan_y * sane_aspect(aspect);
+        if self.orthographic {
+            let (half_w, half_h) = self.half_extents(aspect);
+            let offset = right * (ndc_x * half_w) + up * (ndc_y * half_h);
+            return (self.eye_position() + offset, -back);
+        }
+        let (tan_x, tan_y) = self.half_tangents(aspect);
         let dir = right * (ndc_x * tan_x) + up * (ndc_y * tan_y) - back;
         (self.eye_position(), dir.normalize())
     }
@@ -316,6 +383,9 @@ pub struct RenderOptions {
     pub width: u32,
     /// Height of the final image in pixels.
     pub height: u32,
+    /// Parallel projection, in which equal lengths look equal at any depth. A live viewport uses
+    /// the projection of its camera instead.
+    pub orthographic: bool,
     pub section_plane: Option<SectionPlane>,
     /// 0 is assembled. Parts move along their `explode_dir` by this factor times half the
     /// assembly diagonal, or away from the assembly center when they have none.
@@ -341,6 +411,7 @@ impl Default for RenderOptions {
             view: ViewPreset::Iso,
             width: 800,
             height: 600,
+            orthographic: false,
             section_plane: None,
             explode_factor: 0.0,
             show_grid: true,
@@ -406,9 +477,13 @@ mod tests {
     #[test]
     fn framing_keeps_all_corners_visible() {
         let b = bounds([-60.0, -5.0, 0.0], [20.0, 15.0, 130.0]);
-        for aspect in [0.5, 1.0, 1.78] {
-            for preset in NAMED {
-                let camera = OrbitCamera::from_preset(&preset, &b, aspect);
+        for orthographic in [false, true] {
+            for (aspect, preset) in [0.5, 1.0, 1.78]
+                .into_iter()
+                .flat_map(|aspect| NAMED.map(|preset| (aspect, preset)))
+            {
+                let camera = OrbitCamera::from_preset_ortho(&preset, &b, aspect, orthographic);
+                assert_eq!(camera.orthographic, orthographic);
                 let vp = camera.view_proj(aspect);
                 let mut reach = 0.0_f32;
                 for corner in corners(&b) {
@@ -418,18 +493,29 @@ mod tests {
                     reach = reach.max(ndc.x.abs()).max(ndc.y.abs());
                 }
                 assert!(reach > 0.8, "{preset:?} wastes space, reach {reach}");
+                if orthographic {
+                    // Exactly the margin, as depth has no influence on the size.
+                    assert!(
+                        (reach - 1.0 / 1.14).abs() < 1e-3,
+                        "{preset:?} reach {reach}"
+                    );
+                }
             }
-        }
 
-        let mut camera = OrbitCamera::default();
-        camera.fit_bounds(&b);
-        for step in 0..24 {
-            camera.yaw = step as f32 * TAU / 24.0;
-            camera.pitch = (step as f32 / 23.0 - 0.5) * PI;
-            let vp = camera.view_proj(1.0);
-            for corner in corners(&b) {
-                let ndc = vp.project_point3(corner);
-                assert!(ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0, "{ndc}");
+            let mut camera = OrbitCamera {
+                orthographic,
+                ..OrbitCamera::default()
+            };
+            camera.fit_bounds(&b);
+            for step in 0..24 {
+                camera.yaw = step as f32 * TAU / 24.0;
+                camera.pitch = (step as f32 / 23.0 - 0.5) * PI;
+                let vp = camera.view_proj(1.0);
+                for corner in corners(&b) {
+                    let ndc = vp.project_point3(corner);
+                    assert!(ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0, "{ndc}");
+                    assert!((0.0..1.0).contains(&ndc.z), "depth {}", ndc.z);
+                }
             }
         }
     }
@@ -442,35 +528,124 @@ mod tests {
             ([400.0, 1.0, 1.0], [ViewPreset::Left, ViewPreset::Right]),
         ] {
             let rod = bounds([0.0; 3], size);
-            for preset in along {
-                let camera = OrbitCamera::from_preset(&preset, &rod, 1.0);
+            for (preset, orthographic) in along.into_iter().flat_map(|p| [(p, false), (p, true)]) {
+                let camera = OrbitCamera::from_preset_ortho(&preset, &rod, 1.0, orthographic);
                 let vp = camera.view_proj(1.0);
                 for corner in corners(&rod) {
                     let depth = vp.project_point3(corner).z;
                     assert!((0.0..1.0).contains(&depth), "{preset:?} depth {depth}");
+                    let ahead = (camera.eye_position() - corner).dot(camera.basis().2);
+                    assert!(ahead > 0.0, "{preset:?} has a corner behind the eye");
+                }
+            }
+        }
+    }
+
+    fn tilted(orthographic: bool) -> OrbitCamera {
+        OrbitCamera {
+            target: Vec3::new(3.0, -4.0, 12.0),
+            distance: 90.0,
+            yaw: 0.7,
+            pitch: -0.4,
+            fov_y_deg: 40.0,
+            orthographic,
+        }
+    }
+
+    const NDC_POINTS: [(f32, f32); 5] = [
+        (0.0, 0.0),
+        (0.9, -0.8),
+        (-0.35, 0.6),
+        (1.0, 1.0),
+        (-1.0, -1.0),
+    ];
+
+    #[test]
+    fn rays_agree_with_the_projection() {
+        let aspect = 1.6;
+        for camera in [tilted(false), tilted(true)] {
+            let vp = camera.view_proj(aspect);
+            for (x, y) in NDC_POINTS {
+                let (origin, dir) = camera.ray_from_ndc(x, y, aspect);
+                assert!((dir.length() - 1.0).abs() < 1e-5);
+                let from_eye = origin - camera.eye_position();
+                if camera.orthographic {
+                    assert!(from_eye.dot(camera.basis().2).abs() < 1e-4);
+                } else {
+                    assert!(from_eye.length() < 1e-4);
+                }
+                for along in [10.0, 75.0, 300.0] {
+                    let ndc = vp.project_point3(origin + dir * along);
+                    assert!((ndc.x - x).abs() < 1e-3 && (ndc.y - y).abs() < 1e-3);
+                    assert!((0.0..1.0).contains(&ndc.z));
                 }
             }
         }
     }
 
     #[test]
-    fn rays_agree_with_the_projection() {
-        let camera = OrbitCamera {
-            target: Vec3::new(3.0, -4.0, 12.0),
-            distance: 90.0,
-            yaw: 0.7,
-            pitch: -0.4,
-            fov_y_deg: 40.0,
-        };
-        let aspect = 1.6;
-        let vp = camera.view_proj(aspect);
-        for (x, y) in [(0.0, 0.0), (0.9, -0.8), (-0.35, 0.6)] {
-            let (origin, dir) = camera.ray_from_ndc(x, y, aspect);
-            assert!((dir.length() - 1.0).abs() < 1e-5);
-            assert!(origin.distance(camera.eye_position()) < 1e-4);
-            let ndc = vp.project_point3(origin + dir * 75.0);
-            assert!((ndc.x - x).abs() < 1e-3 && (ndc.y - y).abs() < 1e-3);
+    fn orthographic_rays_are_parallel() {
+        let camera = tilted(true);
+        let (right, up, back) = camera.basis();
+        let half_h = 90.0 * 20.0_f32.to_radians().tan();
+        for (x, y) in NDC_POINTS {
+            let (origin, dir) = camera.ray_from_ndc(x, y, 1.6);
+            assert_eq!(dir, -back);
+            let offset = right * (x * 1.6 * half_h) + up * (y * half_h);
+            assert!(origin.distance(camera.eye_position() + offset) < 1e-4);
         }
+    }
+
+    #[test]
+    fn both_projections_show_the_same_at_the_target() {
+        let (perspective, orthographic) = (tilted(false), tilted(true));
+        let (right, up, back) = perspective.basis();
+        for (x, y) in [(0.0, 0.0), (20.0, -11.0), (-35.0, 30.0)] {
+            let point = perspective.target + right * x + up * y;
+            let a = perspective.view_proj(1.6).project_point3(point);
+            let b = orthographic.view_proj(1.6).project_point3(point);
+            assert!(a.truncate().distance(b.truncate()) < 1e-4, "{a} {b}");
+
+            // Only the perspective view depends on the depth.
+            let nearer = point + back * 40.0;
+            let c = orthographic.view_proj(1.6).project_point3(nearer);
+            assert!(b.truncate().distance(c.truncate()) < 1e-4, "{b} {c}");
+            assert!(c.z < b.z);
+        }
+    }
+
+    #[test]
+    fn zooming_in_does_not_clip_an_orthographic_view() {
+        let mut camera = tilted(true);
+        camera.zoom(1.0e9);
+        let back = camera.basis().2;
+        let vp = camera.view_proj(1.0);
+        for depth in [-5000.0, -100.0, 0.0, 100.0, 5000.0] {
+            let ndc = vp.project_point3(camera.target - back * depth);
+            assert!((0.0..1.0).contains(&ndc.z), "{depth} mm is at {}", ndc.z);
+        }
+    }
+
+    #[test]
+    fn changing_the_view_keeps_the_projection() {
+        let custom = ViewPreset::Custom {
+            eye: [0.0, -50.0, 5.0],
+            target: [0.0, 0.0, 5.0],
+        };
+        for orthographic in [false, true] {
+            for preset in NAMED.into_iter().chain([custom]) {
+                let mut camera = tilted(orthographic);
+                camera.fov_y_deg = 25.0;
+                camera.set_view(&preset);
+                assert_eq!(camera.orthographic, orthographic, "{preset:?}");
+                assert_eq!(camera.fov_y_deg, 25.0, "{preset:?}");
+            }
+        }
+        let b = bounds([-1.0; 3], [1.0; 3]);
+        let camera = OrbitCamera::from_preset_ortho(&custom, &b, 1.0, true);
+        assert!(camera.orthographic);
+        assert!(camera.eye_position().distance(Vec3::new(0.0, -50.0, 5.0)) < 1e-4);
+        assert!(!OrbitCamera::from_preset(&custom, &b, 1.0).orthographic);
     }
 
     #[test]
@@ -485,6 +660,15 @@ mod tests {
         let grabbed = camera.view_proj(1.0).project_point3(Vec3::ZERO);
         camera.pan_in_viewport(50.0, 20.0, 400.0);
         let moved = camera.view_proj(1.0).project_point3(Vec3::ZERO);
+        assert!((moved.x - grabbed.x - 50.0 / 200.0).abs() < 1e-3);
+        assert!((moved.y - grabbed.y + 20.0 / 200.0).abs() < 1e-3);
+
+        // Without perspective, points at any depth stay under the pointer.
+        camera.orthographic = true;
+        let point = Vec3::new(4.0, 70.0, -9.0);
+        let grabbed = camera.view_proj(1.0).project_point3(point);
+        camera.pan_in_viewport(50.0, 20.0, 400.0);
+        let moved = camera.view_proj(1.0).project_point3(point);
         assert!((moved.x - grabbed.x - 50.0 / 200.0).abs() < 1e-3);
         assert!((moved.y - grabbed.y + 20.0 / 200.0).abs() < 1e-3);
 
@@ -507,6 +691,20 @@ mod tests {
     }
 
     #[test]
+    fn cameras_saved_without_a_projection_are_perspective() {
+        let mut saved = serde_json::to_value(tilted(true)).unwrap();
+        assert_eq!(
+            serde_json::from_value::<OrbitCamera>(saved.clone()).unwrap(),
+            tilted(true)
+        );
+        saved.as_object_mut().unwrap().remove("orthographic");
+        assert_eq!(
+            serde_json::from_value::<OrbitCamera>(saved).unwrap(),
+            tilted(false)
+        );
+    }
+
+    #[test]
     fn options_deserialize_from_partial_json() {
         let opts: RenderOptions = serde_json::from_str(
             r#"{"view": "side", "section_plane": {"axis": [0, 1, 0], "offset_mm": 2.5}}"#,
@@ -515,7 +713,9 @@ mod tests {
         assert_eq!(opts.view, ViewPreset::Right);
         assert_eq!((opts.width, opts.height), (800, 600));
         assert_eq!(opts.section_plane.unwrap().offset_mm, 2.5);
-        assert!(opts.show_grid && opts.show_payloads);
+        assert!(opts.show_grid && opts.show_payloads && !opts.orthographic);
+        let opts: RenderOptions = serde_json::from_str(r#"{"orthographic": true}"#).unwrap();
+        assert!(opts.orthographic);
 
         let misspelled = r#"{"section_plane": {"axis": [0, 1, 0], "offset_mm": 1, "offest": 2}}"#;
         let error = serde_json::from_str::<RenderOptions>(misspelled).unwrap_err();

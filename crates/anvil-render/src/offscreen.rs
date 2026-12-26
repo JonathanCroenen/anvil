@@ -88,6 +88,20 @@ impl OffscreenRenderer {
         views: &[ViewPreset],
         opts: &RenderOptions,
     ) -> Result<Vec<u8>> {
+        let labeled: Vec<_> = views.iter().map(|view| (*view, view.name())).collect();
+        self.render_labeled_contact_sheet(assembly, &labeled, opts)
+    }
+
+    /// Like [`Self::render_contact_sheet`], with a label of choice for each view.
+    ///
+    /// Labels are drawn in capitals and shrink to fit their cell. They can contain the letters A to
+    /// Z, digits, `-` and `.`; any other character leaves a gap.
+    pub fn render_labeled_contact_sheet(
+        &self,
+        assembly: &Assembly,
+        views: &[(ViewPreset, &str)],
+        opts: &RenderOptions,
+    ) -> Result<Vec<u8>> {
         validate(assembly, opts)?;
         ensure!(!views.is_empty(), "a contact sheet needs at least one view");
         let columns = (views.len() as f64).sqrt().ceil() as u32;
@@ -105,17 +119,17 @@ impl OffscreenRenderer {
             let size = [opts.width, opts.height];
             gpu.check_size(size)?;
             let mut cells = Vec::with_capacity(views.len());
-            for (i, view) in views.iter().enumerate() {
+            for (i, (view, label)) in views.iter().enumerate() {
                 let (x, width) = cell_span(opts.width, columns, i as u32 % columns);
                 let (y, height) = cell_span(opts.height, rows, i as u32 / columns);
                 gpu.check_size([width, height])?;
-                cells.push((view, [x, y], [width, height]));
+                cells.push((view, *label, [x, y], [width, height]));
             }
 
             let mut sheet = Image::filled(size, EMPTY_CELL_COLOR);
             let meshes = SceneMeshes::upload(&gpu.device, assembly)?;
-            for (view, position, size) in cells {
-                let cell = gpu.render(assembly, &meshes, opts, view, size, Some(view.name()))?;
+            for (view, label, position, size) in cells {
+                let cell = gpu.render(assembly, &meshes, opts, view, size, Some(label))?;
                 sheet.paste(&cell, position);
             }
             for column in 1..columns {
@@ -339,7 +353,8 @@ impl Gpu {
         if !bounds.is_valid() {
             bounds = EMPTY_SCENE;
         }
-        let camera = OrbitCamera::from_preset(view, &bounds, width as f32 / height as f32);
+        let aspect = width as f32 / height as f32;
+        let camera = OrbitCamera::from_preset_ortho(view, &bounds, aspect, opts.orthographic);
         let data = FrameData::build(&FrameInput {
             assembly,
             initial: &meshes.initial,
@@ -616,13 +631,178 @@ mod tests {
         let insert = box_mesh([3.0, 3.0, 2.0], [17.0, 17.0, 9.95]);
         filled.parts.push(part("insert", insert, RED));
         for view in [ViewPreset::Top, ViewPreset::Iso] {
-            let opts = cut_at(10.0, view);
-            assert!(
-                RENDERER.render_png(&cube(), &opts).unwrap()
-                    == RENDERER.render_png(&filled, &opts).unwrap(),
-                "the insert shows through the cut in the {} view",
-                view.name()
-            );
+            for orthographic in [false, true] {
+                let opts = RenderOptions {
+                    orthographic,
+                    ..cut_at(10.0, view)
+                };
+                assert!(
+                    RENDERER.render_png(&cube(), &opts).unwrap()
+                        == RENDERER.render_png(&filled, &opts).unwrap(),
+                    "the insert shows through the cut in the {} view",
+                    view.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn orthographic_cut_is_hatched_and_complete() {
+        let opts = RenderOptions {
+            orthographic: true,
+            ..cut_at(10.0, ViewPreset::Top)
+        };
+        let image = decode(&RENDERER.render_png(&cube(), &opts).unwrap());
+        assert!(hatch_contrast(&image) > 60);
+        // The cube is 20 mm wide, and the image shows 14% more than that in height.
+        let half = 0.5 * 240.0 / 1.14;
+        for (x, y) in (0..240).flat_map(|y| (90..322).map(move |x| (x, y))) {
+            let offset = (x as f32 + 0.5 - 161.0)
+                .abs()
+                .max((y as f32 + 0.5 - 120.0).abs());
+            let [r, _, b] = image.at(x, y).map(i32::from);
+            if offset < half - 2.0 {
+                assert!(b > r + 20, "hole in the cut at {x}, {y}");
+            } else if offset > half + 2.0 {
+                assert!(b < r + 20, "the cut is too large at {x}, {y}");
+            }
+        }
+    }
+
+    /// Straight down on the center of a cut at z = 10. The `distance` between eye and target sets
+    /// the scale.
+    fn close_up(eye_z: f32, distance: f32) -> RenderOptions {
+        let view = ViewPreset::Custom {
+            eye: [10.0, 10.0, eye_z],
+            target: [10.0, 10.0, eye_z - distance],
+        };
+        RenderOptions {
+            orthographic: true,
+            ..cut_at(10.0, view)
+        }
+    }
+
+    #[test]
+    fn orthographic_close_ups_show_the_cut_from_any_height() {
+        let render = |eye_z| {
+            RENDERER
+                .render_png(&cube(), &close_up(eye_z, 10.0))
+                .unwrap()
+        };
+        // The eye is above the cut, inside the cube, and below the cube.
+        let above = decode(&render(200.0));
+        assert!(hatch_contrast(&above) > 60);
+        for eye_z in [10.5, 5.0, -50.0] {
+            let other = decode(&render(eye_z));
+            let steps = above.pixels.iter().zip(&other.pixels);
+            let largest = steps.map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(largest <= 2, "from {eye_z} the cut differs by {largest}");
+        }
+    }
+
+    #[test]
+    fn orthographic_close_ups_outline_the_cut() {
+        let halves = assembly(vec![
+            part("left", box_mesh([0.0; 3], [10.0, 20.0, 20.0]), BLUE),
+            part("right", box_mesh([10.0, 0.0, 0.0], [20.0; 3]), BLUE),
+        ]);
+        let image = decode(&RENDERER.render_png(&halves, &close_up(11.0, 1.0)).unwrap());
+        // The two cuts meet in the middle of the image.
+        for y in 0..240 {
+            let darkest = (158..164).map(|x| image.at(x, y)[0]).min().unwrap();
+            assert!(darkest < 100, "gap in the outline at {y}: {darkest}");
+        }
+    }
+
+    /// Width and height of the box around all pixels that match, clear of the orientation gizmo.
+    fn extent(image: &Image, matches: impl Fn([i32; 3]) -> bool) -> [u32; 2] {
+        let [width, height] = image.size;
+        let (mut min, mut max) = ([u32::MAX; 2], [0; 2]);
+        for (x, y) in (0..height).flat_map(|y| (120..width).map(move |x| (x, y))) {
+            if matches(image.at(x, y).map(i32::from)) {
+                min = [min[0].min(x), min[1].min(y)];
+                max = [max[0].max(x), max[1].max(y)];
+            }
+        }
+        assert!(min[0] <= max[0], "nothing matches");
+        [max[0] - min[0] + 1, max[1] - min[1] + 1]
+    }
+
+    #[test]
+    fn orthographic_views_have_no_foreshortening() {
+        // The blue cube is 100 mm behind the red one, both from the front and from the top.
+        let asm = assembly(vec![
+            part("near", box_mesh([0.0; 3], [20.0; 3]), RED),
+            part(
+                "far",
+                box_mesh([40.0, 100.0, -100.0], [60.0, 120.0, -80.0]),
+                BLUE,
+            ),
+        ]);
+        let is_red = |[r, _, b]: [i32; 3]| r > b + 50;
+        for view in [ViewPreset::Front, ViewPreset::Top] {
+            let sizes = |orthographic| {
+                let opts = RenderOptions {
+                    view,
+                    orthographic,
+                    show_grid: false,
+                    ..RenderOptions::default()
+                };
+                let image = decode(&RENDERER.render_png(&asm, &opts).unwrap());
+                (extent(&image, is_red), extent(&image, is_blue))
+            };
+            let (near, far) = sizes(true);
+            // 20 of the 120 mm that fill the image up to the margin.
+            let expected = 600.0 / 1.14 * 20.0 / 120.0;
+            for (near, far) in near.into_iter().zip(far) {
+                assert!(near.abs_diff(far) <= 1, "{near} and {far} in {view:?}");
+                assert!((near as f32 - expected).abs() <= 3.0, "{near} in {view:?}");
+            }
+            let (near, far) = sizes(false);
+            assert!(near[0] * 10 > far[0] * 12, "{near:?} and {far:?}");
+        }
+    }
+
+    #[test]
+    fn flat_faces_have_one_color_in_orthographic_views() {
+        let opts = RenderOptions {
+            orthographic: true,
+            ..small()
+        };
+        let image = decode(&RENDERER.render_png(&cube(), &opts).unwrap());
+        let bounds = cube().parts[0].mesh.bounds();
+        let aspect = 322.0 / 240.0;
+        let camera = OrbitCamera::from_preset_ortho(&ViewPreset::Iso, &bounds, aspect, true);
+        let color = |x: f32, y: f32| {
+            let ndc = camera
+                .view_proj(aspect)
+                .project_point3(Vec3::new(x, y, 20.0));
+            let pixel = [(ndc.x + 1.0) * 161.0, (1.0 - ndc.y) * 120.0].map(|v| v as u32);
+            image.at(pixel[0], pixel[1])
+        };
+        let center = color(10.0, 10.0);
+        assert!(is_blue(center.map(i32::from)));
+        for (x, y) in [(2.0, 2.0), (18.0, 2.0), (2.0, 18.0), (18.0, 18.0)] {
+            assert_eq!(color(x, y), center, "at {x}, {y}");
+        }
+    }
+
+    #[test]
+    fn grid_stays_behind_the_bottom_of_a_part_in_orthographic_views() {
+        for view in [ViewPreset::Top, ViewPreset::Bottom] {
+            let mut opts = RenderOptions {
+                view,
+                orthographic: true,
+                ..small()
+            };
+            let plain = decode(&RENDERER.render_png(&cube(), &opts).unwrap());
+            opts.show_grid = true;
+            let grid = decode(&RENDERER.render_png(&cube(), &opts).unwrap());
+            for (x, y) in (60..180).flat_map(|y| (101..221).map(move |x| (x, y))) {
+                assert_eq!(plain.at(x, y), grid.at(x, y), "{view:?} at {x}, {y}");
+            }
+            // The grid line along the right side of the cube goes on below it.
+            assert!((264..269).any(|x| plain.at(x, 236) != grid.at(x, 236)));
         }
     }
 
@@ -854,6 +1034,54 @@ mod tests {
     }
 
     #[test]
+    fn contact_sheet_labels_can_be_chosen() {
+        let opts = RenderOptions {
+            show_grid: false,
+            ..RenderOptions::default()
+        };
+        let below = ViewPreset::Custom {
+            eye: [60.0, -80.0, -40.0],
+            target: [0.0, 0.0, 14.0],
+        };
+        let labeled = |label| {
+            let views = [(ViewPreset::Iso, "iso"), (below, label)];
+            RENDERER
+                .render_labeled_contact_sheet(&mushroom(), &views, &opts)
+                .unwrap()
+        };
+        let named = RENDERER.render_contact_sheet(&mushroom(), &[ViewPreset::Iso, below], &opts);
+        assert!(labeled("custom") == named.unwrap(), "views have their name");
+        assert!(labeled("custom") != labeled("underside"));
+        assert!(labeled("UNDERSIDE") == labeled("underside"));
+
+        // Everything that the label adds is in the top left corner of the second cell.
+        let blank = decode(&labeled(""));
+        let area = |label| {
+            let sheet = decode(&labeled(label));
+            let changed: Vec<(u32, u32)> = (0..600)
+                .flat_map(|y| (0..800).map(move |x| (x, y)))
+                .filter(|&(x, y)| sheet.at(x, y) != blank.at(x, y))
+                .collect();
+            let xs = changed.iter().map(|p| p.0);
+            let ys = changed.iter().map(|p| p.1);
+            [
+                xs.clone().min().unwrap(),
+                xs.max().unwrap(),
+                ys.clone().min().unwrap(),
+                ys.max().unwrap(),
+            ]
+        };
+        let [left, right, top, bottom] = area("UNDERSIDE");
+        assert!((409..413).contains(&left) && (8..12).contains(&top));
+        assert!((484..494).contains(&right) && (17..22).contains(&bottom));
+        let [left, right, ..] = area(&"LONG LABEL ".repeat(9));
+        assert!(
+            left >= 409 && (700..792).contains(&right),
+            "ends at {right}"
+        );
+    }
+
+    #[test]
     fn payloads_highlight_and_explosion_change_the_image() {
         let mut asm = cube();
         let mut load = part("load", box_mesh([0.0, 0.0, 20.0], [20.0, 20.0, 40.0]), BLUE);
@@ -1029,18 +1257,21 @@ mod tests {
         }
         let mut opts = small();
         opts.section_plane = Some(SectionPlane::new([1.0, 0.0, 0.0], 10.0));
-        let ours = decode(&software.render_png(&cube(), &opts).unwrap());
-        let reference = decode(&RENDERER.render_png(&cube(), &opts).unwrap());
-        let different = ours
-            .pixels
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .zip(reference.pixels.as_chunks::<3>().0)
-            .filter(|(a, b)| a.iter().zip(b.iter()).any(|(a, b)| a.abs_diff(*b) > 24))
-            .count();
-        // Antialiased edges and hatch lines may differ between rasterizers.
-        assert!(different < 322 * 240 / 50, "{different} pixels differ");
+        for orthographic in [false, true] {
+            opts.orthographic = orthographic;
+            let ours = decode(&software.render_png(&cube(), &opts).unwrap());
+            let reference = decode(&RENDERER.render_png(&cube(), &opts).unwrap());
+            let different = ours
+                .pixels
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(reference.pixels.as_chunks::<3>().0)
+                .filter(|(a, b)| a.iter().zip(b.iter()).any(|(a, b)| a.abs_diff(*b) > 24))
+                .count();
+            // Antialiased edges and hatch lines may differ between rasterizers.
+            assert!(different < 322 * 240 / 50, "{different} pixels differ");
+        }
     }
 
     #[test]

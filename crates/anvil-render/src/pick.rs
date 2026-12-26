@@ -1,7 +1,7 @@
 //! Ray casting against the assembly for measuring and annotating.
 
 use crate::camera::{RenderOptions, SectionPlane};
-use crate::frame::{initial_bounds, part_transforms, section_tolerance};
+use crate::frame::{initial_bounds, part_transforms, section_tolerance, visible_bounds};
 use crate::geometry::triangles;
 use anvil_core::{Aabb3, Assembly, Part, Pose};
 use glam::Vec3;
@@ -16,7 +16,8 @@ pub struct PickHit {
     pub point_mm: [f32; 3],
     /// Outward unit normal of the face, or of the cut for a hit on a section surface.
     pub normal: [f32; 3],
-    /// Distance from the ray origin in mm.
+    /// Distance from the ray origin in mm. Negative for a surface behind it, which a pick in an
+    /// orthographic viewport can find.
     pub distance: f32,
 }
 
@@ -64,6 +65,26 @@ pub fn pick_visible_surface(
         ray_origin,
         ray_dir,
     )
+}
+
+/// Like [`pick_visible_surface`], for a line of sight that also extends backward from
+/// `ray_origin`, as in an orthographic view. The distance of a hit behind the origin is negative.
+pub(crate) fn pick_visible_on_line(
+    assembly: &Assembly,
+    opts: &RenderOptions,
+    ray_origin: Vec3,
+    ray_dir: Vec3,
+) -> Option<PickHit> {
+    let dir = ray_dir.try_normalize()?;
+    let bounds = visible_bounds(assembly, opts);
+    if !bounds.is_valid() {
+        return None;
+    }
+    // Starting just before everything visible also keeps the coordinates small and exact.
+    let start = (Vec3::from(bounds.center()) - ray_origin).dot(dir) - 0.5 * bounds.diagonal() - 1.0;
+    let mut hit = pick_visible_surface(assembly, opts, ray_origin + dir * start, dir)?;
+    hit.distance += start;
+    Some(hit)
 }
 
 /// A section plane, by the same rules as in `shader.wgsl`.
@@ -314,6 +335,127 @@ mod tests {
 
         opts.section_plane = Some(SectionPlane::new([0.0, 0.0, 1.0], -1.0));
         assert_eq!(down(&opts), None);
+    }
+
+    /// Picks what an orthographic `view` of `asm`, 1.5 times as wide as high, shows where `point` is
+    /// drawn.
+    fn pick_ortho(
+        asm: &Assembly,
+        view: ViewPreset,
+        section_plane: Option<SectionPlane>,
+        point: [f32; 3],
+    ) -> Option<PickHit> {
+        let opts = RenderOptions {
+            section_plane,
+            orthographic: true,
+            ..RenderOptions::default()
+        };
+        let camera = OrbitCamera::from_preset_ortho(&view, &visible_bounds(asm, &opts), 1.5, true);
+        let ndc = camera.view_proj(1.5).project_point3(Vec3::from(point));
+        let (origin, dir) = camera.ray_from_ndc(ndc.x, ndc.y, 1.5);
+        pick_visible_surface(asm, &opts, origin, dir)
+    }
+
+    /// Two 20 mm cubes that are 60 mm apart along every axis.
+    fn two_cubes() -> Assembly {
+        assembly(vec![
+            part("low", box_mesh([0.0; 3], [20.0; 3]), [1.0; 4]),
+            part("high", box_mesh([80.0; 3], [100.0; 3]), [1.0; 4]),
+        ])
+    }
+
+    #[test]
+    fn orthographic_picks_are_exact_in_every_view() {
+        // Points on the faces toward the viewer, near the corners of the image and off-center.
+        for (view, normal, points) in [
+            (
+                ViewPreset::Front,
+                [0.0, -1.0, 0.0],
+                [("low", [3.0, 0.0, 1.0]), ("high", [99.0, 80.0, 97.0])],
+            ),
+            (
+                ViewPreset::Right,
+                [1.0, 0.0, 0.0],
+                [("low", [20.0, 1.0, 13.0]), ("high", [100.0, 98.0, 81.0])],
+            ),
+            (
+                ViewPreset::Top,
+                [0.0, 0.0, 1.0],
+                [("low", [1.0, 17.0, 20.0]), ("high", [82.0, 99.0, 100.0])],
+            ),
+        ] {
+            for (name, point) in points {
+                let hit = pick_ortho(&two_cubes(), view, None, point).unwrap();
+                assert_eq!(hit.part_name, name, "{view:?}");
+                assert!(near(hit.point_mm, point), "{view:?} {hit:?}");
+                assert!(near(hit.normal, normal), "{view:?} {hit:?}");
+            }
+            // Between the cubes, there is only the background.
+            assert_eq!(pick_ortho(&two_cubes(), view, None, [50.0; 3]), None);
+        }
+    }
+
+    #[test]
+    fn orthographic_picks_hit_cut_surfaces_exactly() {
+        for (view, axis, offset, points) in [
+            // Removes everything in front of y = 5.
+            (
+                ViewPreset::Front,
+                [0.0, -1.0, 0.0],
+                -5.0,
+                [[1.0, 5.0, 2.0], [19.0, 5.0, 18.0]],
+            ),
+            (
+                ViewPreset::Right,
+                [1.0, 0.0, 0.0],
+                7.5,
+                [[7.5, 1.0, 19.0], [7.5, 16.0, 3.0]],
+            ),
+            (
+                ViewPreset::Top,
+                [0.0, 0.0, 1.0],
+                12.0,
+                [[2.0, 1.0, 12.0], [18.0, 19.0, 12.0]],
+            ),
+            (
+                ViewPreset::Iso,
+                [0.0, 0.0, 1.0],
+                0.5,
+                [[1.0, 19.0, 0.5], [19.0, 1.0, 0.5]],
+            ),
+        ] {
+            let mut asm = two_cubes();
+            asm.parts.truncate(1);
+            for point in points {
+                let plane = Some(SectionPlane::new(axis, offset));
+                let hit = pick_ortho(&asm, view, plane, point).unwrap();
+                assert!(near(hit.point_mm, point), "{view:?} {hit:?}");
+                assert!(near(hit.normal, axis), "{view:?} {hit:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn lines_of_sight_reach_behind_their_origin() {
+        let cube = assembly(vec![part("cube", box_mesh([0.0; 3], [20.0; 3]), [1.0; 4])]);
+        let mut opts = RenderOptions::default();
+        let down = |opts: &RenderOptions, z| {
+            pick_visible_on_line(&cube, opts, Vec3::new(3.0, 4.0, z), -Vec3::Z * 2.0)
+        };
+        for z in [-500.0, 5.0, 19.0, 700.0] {
+            let hit = down(&opts, z).unwrap();
+            assert!(near(hit.point_mm, [3.0, 4.0, 20.0]), "{hit:?}");
+            assert!((hit.distance - (z - 20.0)).abs() < 1e-3, "{hit:?}");
+        }
+        opts.section_plane = Some(SectionPlane::new([0.0, 0.0, 1.0], 10.0));
+        for z in [5.0, 15.0] {
+            let hit = down(&opts, z).unwrap();
+            assert!(near(hit.point_mm, [3.0, 4.0, 10.0]), "{hit:?}");
+        }
+        let beside = pick_visible_on_line(&cube, &opts, Vec3::new(30.0, 4.0, 5.0), -Vec3::Z);
+        assert_eq!(beside, None);
+        let nothing = pick_visible_on_line(&Assembly::default(), &opts, Vec3::ZERO, -Vec3::Z);
+        assert_eq!(nothing, None);
     }
 
     /// Picks straight down through a horizontal section plane at `offset`.

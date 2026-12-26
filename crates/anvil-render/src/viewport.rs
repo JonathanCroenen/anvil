@@ -23,7 +23,7 @@
 
 use crate::camera::{OrbitCamera, RenderOptions};
 use crate::frame::{FrameData, FrameInput};
-use crate::pick::{PickHit, pick_visible_surface};
+use crate::pick::{PickHit, pick_visible_on_line, pick_visible_surface};
 use crate::pipeline::{
     CadPipeline, FrameBuffers, MSAA_SAMPLES, RenderTargets, SceneMeshes, supported_samples,
 };
@@ -277,8 +277,8 @@ fn blit_entry_point(target_format: wgpu::TextureFormat) -> &'static str {
 /// Paint callback that shows an assembly in part of an egui frame.
 ///
 /// Meshes are uploaded again only when `assembly` is a different `Arc`, so keep passing clones of
-/// the same one while the design stays unchanged. The view, width and height of `options` are
-/// ignored in favor of `camera` and the painted rectangle.
+/// the same one while the design stays unchanged. The view, projection, width and height of
+/// `options` are ignored in favor of `camera` and the painted rectangle.
 pub struct ViewportCallback {
     pub id: egui::Id,
     pub assembly: Arc<Assembly>,
@@ -363,13 +363,19 @@ pub struct ViewportResponse {
     /// World-space ray `(origin, unit direction)` under the pointer. `None` without a pointer, and
     /// for a viewport without any area.
     pub pointer_ray: Option<(Vec3, Vec3)>,
+    /// Whether the view also shows what is behind the origin of `pointer_ray`.
+    orthographic: bool,
 }
 
 impl ViewportResponse {
     /// Visible surface under the pointer.
     pub fn pick(&self, assembly: &Assembly, options: &RenderOptions) -> Option<PickHit> {
         let (origin, dir) = self.pointer_ray?;
-        pick_visible_surface(assembly, options, origin, dir)
+        if self.orthographic {
+            pick_visible_on_line(assembly, options, origin, dir)
+        } else {
+            pick_visible_surface(assembly, options, origin, dir)
+        }
     }
 }
 
@@ -410,6 +416,7 @@ pub fn show_viewport(
         pointer_ray: pointer
             .filter(|_| rect.width() > 0.0 && rect.height() > 0.0)
             .map(|pos| pointer_ray(camera, rect, pos)),
+        orthographic: camera.orthographic,
         response,
     }
 }
@@ -594,6 +601,39 @@ mod tests {
     }
 
     #[test]
+    fn orthographic_viewport_picks_what_it_draws_at_any_zoom() {
+        let red = cube(RED);
+        let bounds = visible_bounds(&red, &RenderOptions::default());
+        OffscreenRenderer::new()
+            .with_gpu(|gpu| {
+                let mut app = App::new(gpu, &bounds);
+                app.options.show_grid = false;
+                app.camera.orthographic = true;
+                // 30 pixels above the center of the image, on the top face.
+                let above = egui::pos2(200.5, 120.5);
+                for distance in [app.camera.distance, 20.0, 2.0] {
+                    app.camera.distance = distance;
+                    app.frame(&red, vec![egui::Event::PointerMoved(above)]);
+                    let (image, hit) = app.frame(&red, vec![]);
+                    let [r, g, b] = top_face(&image);
+                    assert!(r > 200 && r > g + 100 && r > b + 100, "{r} {g} {b}");
+
+                    // The line of sight through the pointer, up to the top face.
+                    let mm_per_pixel = distance * 20.0_f32.to_radians().tan() / 150.0;
+                    let (right, up, back) = app.camera.basis();
+                    let sight = app.camera.target + (right * 0.5 + up * 29.5) * mm_per_pixel;
+                    let expected = sight + back * ((20.0 - sight.z) / back.z);
+                    let hit = hit.expect("the pointer is over the cube");
+                    let error = Vec3::from(hit.point_mm).distance(expected);
+                    assert!(error < 1e-3, "{hit:?} instead of {expected}");
+                    assert_eq!(Vec3::from(hit.normal), Vec3::Z);
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn views_that_are_gone_are_dropped() {
         OffscreenRenderer::new()
             .with_gpu(|gpu| {
@@ -718,5 +758,15 @@ mod tests {
         assert!(dir.distance(-back) < 1e-5);
         let (_, dir) = pointer_ray(&camera, rect, rect.right_top());
         assert!(dir.dot(right) > 0.1 && dir.dot(up) > 0.1);
+
+        let camera = OrbitCamera {
+            orthographic: true,
+            ..camera
+        };
+        let (origin, dir) = pointer_ray(&camera, rect, rect.right_top());
+        assert_eq!(dir, -back);
+        let offset = origin - camera.eye_position();
+        assert!(offset.dot(up) > 1.0);
+        assert!((offset.dot(right) - 1.5 * offset.dot(up)).abs() < 1e-3);
     }
 }

@@ -4,6 +4,8 @@
 
 struct Frame {
     view_proj: mat4x4<f32>,
+    // Homogeneous: the position of the eye with w = 1, or in an orthographic view a vector toward
+    // the viewer with w = 0.
     eye: vec4<f32>,
     cam_right: vec4<f32>,
     cam_up: vec4<f32>,
@@ -39,6 +41,11 @@ fn srgb(c: vec3<f32>) -> vec3<f32> {
 
 fn section_height(p: vec3<f32>) -> f32 {
     return dot(p, frame.section.xyz) - frame.section.w;
+}
+
+// Vector from a point toward the viewer, the same everywhere in an orthographic view.
+fn to_eye(p: vec3<f32>) -> vec3<f32> {
+    return frame.eye.xyz - p * frame.eye.w;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -107,7 +114,7 @@ fn pow5(x: f32) -> f32 {
 // Key and fill lights travel with the camera so that every view is readable; the hemisphere
 // light is fixed to the world and separates floors, walls and ceilings.
 fn shade(material: Surface, n: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
-    let v = normalize(frame.eye.xyz - world);
+    let v = normalize(to_eye(world));
     let right = frame.cam_right.xyz;
     let up = frame.cam_up.xyz;
     let back = frame.cam_back.xyz;
@@ -256,7 +263,7 @@ fn expand_line(index: u32, a: vec4<f32>, b: vec4<f32>, width_px: f32) -> vec4<f3
 
 // Moves a point slightly toward the eye so that lines win over the faces they lie on.
 fn lift(p: vec3<f32>) -> vec3<f32> {
-    return p + (frame.eye.xyz - p) * 0.0012;
+    return p + to_eye(p) * 0.0012;
 }
 
 struct EdgeIn {
@@ -282,9 +289,9 @@ fn vs_edge(@builtin(vertex_index) index: u32, in: EdgeIn) -> EdgeVarying {
     out.kind = in.kind;
     out.world = select(p0, p1, line_corner(index).along > 0.5);
     if (in.kind < 0.5) {
-        let to_eye = frame.eye.xyz - p0;
-        let facing0 = dot((object.model * vec4<f32>(in.n0, 0.0)).xyz, to_eye);
-        let facing1 = dot((object.model * vec4<f32>(in.n1, 0.0)).xyz, to_eye);
+        let view = to_eye(p0);
+        let facing0 = dot((object.model * vec4<f32>(in.n0, 0.0)).xyz, view);
+        let facing1 = dot((object.model * vec4<f32>(in.n1, 0.0)).xyz, view);
         if (facing0 * facing1 > 0.0) {
             out.clip = HIDDEN;
             return out;
@@ -367,7 +374,8 @@ fn vs_grid(@builtin(vertex_index) index: u32) -> GridVarying {
     let half_extent = frame.grid.y;
     let plate = frame.grid.zw + vec2<f32>(corner.along * 2.0 - 1.0, corner.side) * half_extent;
     // Slightly behind the plate as seen from the eye, so that parts resting on it cover it.
-    let gap = select(1.0, -1.0, frame.eye.z > frame.grid.x) * 0.0004 * half_extent;
+    let from_above = to_eye(vec3<f32>(plate, frame.grid.x)).z > 0.0;
+    let gap = select(1.0, -1.0, from_above) * 0.0004 * half_extent;
     var out: GridVarying;
     out.clip = frame.view_proj * vec4<f32>(plate, frame.grid.x + gap, 1.0);
     out.plate = plate;
