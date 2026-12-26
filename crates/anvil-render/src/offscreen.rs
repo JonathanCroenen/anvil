@@ -46,6 +46,10 @@ pub(crate) struct Image {
     pub pixels: Vec<u8>,
 }
 
+/// Serializes Vulkan/GL instance and device creation/teardown across independent
+/// `OffscreenRenderer` instances so concurrent driver init/destroy calls cannot race.
+static GPU_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+
 impl OffscreenRenderer {
     pub fn new() -> Self {
         Self::default()
@@ -133,16 +137,30 @@ impl OffscreenRenderer {
         let mut slot = self.gpu.lock().unwrap_or_else(PoisonError::into_inner);
         let gpu = match slot.take() {
             Some(gpu) if gpu.is_usable() => gpu,
-            _ => Gpu::new(self.software_only)?,
+            stale => {
+                let _lifecycle = GPU_LIFECYCLE_LOCK
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                drop(stale);
+                Gpu::new(self.software_only)?
+            }
         };
         let (result, error) = capture_errors(&gpu.device, || work(&gpu));
         if let Some(error) = error {
+            let _lifecycle = GPU_LIFECYCLE_LOCK
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            drop(gpu);
             return Err(anyhow!(error).context("GPU error while rendering"));
         }
         if gpu.is_usable() {
             *slot = Some(gpu);
             return result;
         }
+        let _lifecycle = GPU_LIFECYCLE_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(gpu);
         result.context("the GPU device failed while rendering")
     }
 }
