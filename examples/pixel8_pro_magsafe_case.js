@@ -292,6 +292,20 @@ if (printPose >= 0.5) {
         },
       ],
       sweep_forces_n: [0.5, 1.0, 1.5, 2.0, 3.0, 5.0],
+    })
+    .stress("kickstand_hinge_load", {
+      part: "kickstand",
+      force_n: [0, 3.0, 5.2],
+      point_mm: [magCenterX, hingeWorldY + legLen * Math.cos((alphaDeg * Math.PI) / 180), 0.5],
+      support: "auto",
+      description: "6.0 N symmetric desk reaction at the kickstand crossbar (~2.5x phone+case weight)",
+    })
+    .stress("case_screen_press", {
+      part: "case_body",
+      force_n: [0, 4.0, -4.5],
+      point_mm: [0, 45.0, 52.0],
+      support: "auto",
+      description: "6.0 N screen tap transmitted through the case body into the desk edge",
     });
 }
 
@@ -306,15 +320,18 @@ asm
   })
   .step("Print case body flat on bed", {
     parts: ["case_body"],
-    instruction: "Print `case_body` flat on its back (`print_pose = 1`) in PETG at 30% infill, 0.2 mm layers, zero supports required.",
+    instruction: "Print `case_body` flat on its back in PETG at 30% infill, 0.2 mm layers, zero supports required.",
+    slide_dir: [0, 0, 1],
   })
   .step("Hinge-pin the U-frame kickstand", {
     parts: ["kickstand"],
     hardware: ["2x M1.6x10 Stainless Dowel Pin"],
-    instruction: "Print `kickstand` flat at 80% infill, seat into the U-channel on `case_body`, align the hinge bores, and press one M1.6x10 pin into each knuckle.",
+    instruction: "Seat `kickstand` into the U-channel on `case_body`, align the hinge bores, and press one M1.6x10 pin into each knuckle.",
+    slide_dir: [0, 1, -0.3],
   })
   .step("Install MagSafe ring and phone", {
     parts: ["case_body", "kickstand"],
     hardware: ["1x MagSafe N52 Magnet Ring"],
     instruction: "Peel and seat the 55 mm MagSafe N52 ring into the recessed interior pocket (80 mm from bottom edge), then snap the Pixel 8 Pro into the 40-degree beveled bezel.",
+    slide_dir: [0, -0.5, 1.0],
   });

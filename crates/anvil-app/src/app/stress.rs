@@ -1,28 +1,44 @@
-//! Stress analysis of a single part, and its heatmap in the viewport.
+//! Curated & custom structural stress analysis for Stress mode.
 
-use super::AnvilApp;
+use super::{AnvilApp, WorkspaceMode};
+use crate::overlay::StressOverlay;
 use anvil_core::{LoadCase, StressAnalysis, SupportMode};
+use glam::Vec3;
 use std::collections::BTreeMap;
 
-/// Everything a stress analysis depends on.
+/// Everything a custom stress analysis depends on.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StressInputs {
-    part: String,
-    force_n: [f32; 3],
-    support: SupportMode,
+    pub part: String,
+    pub force_n: [f32; 3],
+    pub point_mm: Option<[f32; 3]>,
+    pub support: SupportMode,
     /// [`AnvilApp::design_gen`] of the analyzed design.
-    design_gen: u64,
+    pub design_gen: u64,
 }
 
 /// A finished stress analysis and what it was computed from.
 #[derive(Debug, Clone)]
 pub struct StressRun {
+    pub label: String,
+    pub description: Option<String>,
+    pub from_agent: bool,
     pub analysis: StressAnalysis,
-    inputs: StressInputs,
+    pub inputs: StressInputs,
+}
+
+/// One curated load case selectable with a single click in Stress mode.
+#[derive(Debug, Clone)]
+pub struct CuratedStressItem {
+    pub label: String,
+    pub description: Option<String>,
+    pub from_agent: bool,
+    pub load: LoadCase,
+    pub precomputed: Option<StressAnalysis>,
 }
 
 impl AnvilApp {
-    /// The part to analyze: the user's choice, or else the first printable part.
+    /// The part to analyze in custom mode: the user's choice, or else the first printable part.
     pub(crate) fn stress_part(&self) -> Option<&str> {
         let chosen = self.stress_part_choice.as_deref();
         chosen
@@ -32,28 +48,156 @@ impl AnvilApp {
             .map(|part| part.name.as_str())
     }
 
-    fn stress_inputs(&self) -> Option<StressInputs> {
+    fn custom_stress_inputs(&self) -> Option<StressInputs> {
         Some(StressInputs {
             part: self.stress_part()?.to_owned(),
             force_n: self.stress_force_n,
+            point_mm: None,
             support: self.stress_support,
             design_gen: self.design_gen,
         })
     }
 
+    /// Returns all curated stress views available for the current design:
+    /// 1. Any live analyses pushed by an MCP agent via `analyze_stress`,
+    /// 2. Any script-authored `.stress(...)` cases,
+    /// 3. A smart automatic default load case if neither exists.
+    pub(crate) fn curated_stress_items(&self) -> Vec<CuratedStressItem> {
+        let mut items = Vec::new();
+        for (label, analysis) in &self.agent_stress_results {
+            items.push(CuratedStressItem {
+                label: label.clone(),
+                description: Some("Prepared by MCP agent".into()),
+                from_agent: true,
+                load: LoadCase {
+                    part: analysis.report.part.clone(),
+                    force_n: analysis.report.force_n,
+                    point_mm: Some(analysis.report.load_point_mm),
+                    support: SupportMode::Auto,
+                },
+                precomputed: Some(analysis.clone()),
+            });
+        }
+        for case in &self.assembly.stress_cases {
+            items.push(CuratedStressItem {
+                label: humanize_case_name(&case.name),
+                description: case.description.clone(),
+                from_agent: false,
+                load: case.load.clone(),
+                precomputed: None,
+            });
+        }
+        if items.is_empty()
+            && let Some(part) = self.stress_part()
+        {
+            items.push(CuratedStressItem {
+                label: format!("{part} (10 N)"),
+                description: Some(format!(
+                    "Automatic 10 N bending load check on `{part}` with auto support"
+                )),
+                from_agent: false,
+                load: LoadCase {
+                    part: part.to_owned(),
+                    force_n: [0.0, -10.0, 0.0],
+                    point_mm: None,
+                    support: SupportMode::Auto,
+                },
+                precomputed: None,
+            });
+        }
+        items
+    }
+
+    /// Ensures Stress mode always displays a ready, up-to-date curated FEA heatmap immediately.
+    pub(crate) fn ensure_curated_stress_ready(&mut self) {
+        let items = self.curated_stress_items();
+        if items.is_empty() {
+            self.stress_run = None;
+            self.sync_stress_heatmap();
+            return;
+        }
+        let already_valid = self
+            .stress_run
+            .as_ref()
+            .is_some_and(|run| run.inputs.design_gen == self.design_gen);
+        if already_valid {
+            self.sync_stress_heatmap();
+            return;
+        }
+        let idx = self.selected_stress_idx.min(items.len() - 1);
+        self.select_curated_stress(idx);
+    }
+
+    /// Activates curated stress item `idx`, computing its FEA analysis if not precomputed.
+    pub(crate) fn select_curated_stress(&mut self, idx: usize) {
+        let items = self.curated_stress_items();
+        let Some(item) = items.get(idx).cloned() else {
+            return;
+        };
+        self.selected_stress_idx = idx;
+        self.stress_part_choice = Some(item.load.part.clone());
+        self.stress_force_n = item.load.force_n;
+        self.stress_support = item.load.support;
+        self.show_stress_heatmap = true;
+
+        let inputs = StressInputs {
+            part: item.load.part.clone(),
+            force_n: item.load.force_n,
+            point_mm: item.load.point_mm,
+            support: item.load.support,
+            design_gen: self.design_gen,
+        };
+        if let Some(analysis) = item.precomputed {
+            self.stress_run = Some(StressRun {
+                label: item.label,
+                description: item.description,
+                from_agent: item.from_agent,
+                analysis,
+                inputs,
+            });
+            self.stress_error = None;
+        } else {
+            match anvil_sim::analyze_stress(&self.assembly, &item.load) {
+                Ok(analysis) => {
+                    self.stress_run = Some(StressRun {
+                        label: item.label,
+                        description: item.description,
+                        from_agent: item.from_agent,
+                        analysis,
+                        inputs,
+                    });
+                    self.stress_error = None;
+                }
+                Err(err) => {
+                    self.stress_run = None;
+                    self.stress_error = Some(format!("{err:#}"));
+                }
+            }
+        }
+        self.sync_stress_heatmap();
+    }
+
+    /// Runs the custom stress load configured in the Stress inspector drawer.
     pub(crate) fn run_stress_analysis(&mut self) {
-        let Some(inputs) = self.stress_inputs() else {
+        let Some(inputs) = self.custom_stress_inputs() else {
             return;
         };
         let load = LoadCase {
             part: inputs.part.clone(),
             force_n: inputs.force_n,
-            point_mm: None,
+            point_mm: inputs.point_mm,
             support: inputs.support,
         };
         match anvil_sim::analyze_stress(&self.assembly, &load) {
             Ok(analysis) => {
-                self.stress_run = Some(StressRun { analysis, inputs });
+                let mag = Vec3::from(inputs.force_n).length();
+                self.stress_run = Some(StressRun {
+                    label: format!("Custom: {} ({mag:.1} N)", inputs.part),
+                    description: None,
+                    from_agent: false,
+                    analysis,
+                    inputs,
+                });
                 self.stress_error = None;
             }
             Err(err) => {
@@ -64,19 +208,20 @@ impl AnvilApp {
         self.sync_stress_heatmap();
     }
 
-    /// Whether the design or the load case changed since the shown analysis was made.
+    /// Whether the design changed since the active stress run was computed.
     pub(crate) fn stress_outdated(&self) -> bool {
         self.stress_run
             .as_ref()
-            .is_some_and(|run| self.stress_inputs().as_ref() != Some(&run.inputs))
+            .is_some_and(|run| run.inputs.design_gen != self.design_gen)
     }
 
-    /// Colors the analyzed part if the heatmap is on and the analysis is of the design on screen.
+    /// Colors the analyzed part while in Stress mode and the heatmap is enabled.
     pub(crate) fn sync_stress_heatmap(&mut self) {
-        let active = self
-            .stress_run
-            .as_ref()
+        let active = (self.mode == WorkspaceMode::Stress)
+            .then_some(self.stress_run.as_ref())
+            .flatten()
             .filter(|run| self.show_stress_heatmap && run.inputs.design_gen == self.design_gen);
+
         self.render_options.stress_heatmap = active.map(|run| {
             let severity = run.analysis.severity_per_triangle.clone();
             BTreeMap::from([(run.inputs.part.clone(), severity)])
@@ -89,14 +234,50 @@ impl AnvilApp {
         });
     }
 
-    /// Drops what was found for an older design. The report of another version of the same design
-    /// stays, as outdated, to compare with.
+    /// 3D force vector & support markers for the current Stress mode view.
+    pub(super) fn stress_overlay(&self) -> Option<StressOverlay> {
+        if self.mode != WorkspaceMode::Stress {
+            return None;
+        }
+        let run = self
+            .stress_run
+            .as_ref()
+            .filter(|r| r.inputs.design_gen == self.design_gen)?;
+        let report = &run.analysis.report;
+        Some(StressOverlay {
+            load_point_mm: Vec3::from(report.load_point_mm),
+            force_n: Vec3::from(report.force_n),
+            support_point_mm: Vec3::from(report.support_point_mm),
+            critical_point_mm: Vec3::from(report.critical_point_mm),
+        })
+    }
+
     pub(super) fn reset_stress(&mut self, switched: bool) {
         self.stress_error = None;
         if switched {
             self.stress_run = None;
             self.stress_part_choice = None;
+            self.selected_stress_idx = 0;
+            self.agent_stress_results.clear();
         }
-        self.sync_stress_heatmap();
+        if self.mode == WorkspaceMode::Stress {
+            self.ensure_curated_stress_ready();
+        } else {
+            self.sync_stress_heatmap();
+        }
     }
+}
+
+fn humanize_case_name(name: &str) -> String {
+    name.split(['_', '-'])
+        .filter(|s| !s.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }

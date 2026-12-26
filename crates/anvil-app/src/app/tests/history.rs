@@ -20,8 +20,8 @@ fn on_slider(gui: &mut Gui, share: f32) -> Pos2 {
     let value = format!("{:.1}", width(gui));
     let texts = gui.texts();
     let (.., pos) = texts.iter().find(|(text, ..)| *text == value).unwrap();
-    // The slider is on the left of its value, at the edge of the panel.
-    Pos2::new(8.0 + share * 100.0, pos.y)
+    // The slider rail lies directly to the left of its numeric value box.
+    Pos2::new(pos.x - 145.0 + share * 115.0, pos.y)
 }
 
 #[test]
@@ -232,14 +232,10 @@ fn typing_a_value_is_undone_at_once() {
 #[test]
 fn keys_and_buttons_undo_and_redo() {
     let mut gui = Gui::new(PLATE_JS);
-    let undo: [fn(&mut Gui); 2] = [
-        |gui| gui.press(Modifiers::COMMAND, Key::Z),
-        |gui| gui.click_text("Undo"),
-    ];
-    let redo: [fn(&mut Gui); 3] = [
+    let undo: [fn(&mut Gui); 1] = [|gui| gui.press(Modifiers::COMMAND, Key::Z)];
+    let redo: [fn(&mut Gui); 2] = [
         |gui| gui.press(REDO, Key::Z),
         |gui| gui.press(Modifiers::COMMAND, Key::Y),
-        |gui| gui.click_text("Redo"),
     ];
     // Nothing to undo or redo yet.
     undo.iter().chain(&redo).for_each(|act| act(&mut gui));
@@ -262,8 +258,9 @@ fn keys_and_buttons_undo_and_redo() {
 fn the_script_editor_keeps_its_own_undo() {
     let mut gui = Gui::new(PLATE_JS);
     set_param(&mut gui, "w", 30.0);
-    gui.app.left_tab = LeftTab::Script;
-    gui.click_at(Pos2::new(100.0, 300.0));
+    gui.app.cad_drawer_tab = CadDrawerTab::Script;
+    // Right-hand inspector drawer spans x ~= 1130..1440
+    gui.click_at(Pos2::new(1250.0, 300.0));
     assert!(gui.ctx.text_edit_focused());
     gui.frame_with(vec![Event::Text("typed".into())]);
     assert!(gui.app.script_editor.contains("typed"));
@@ -273,7 +270,7 @@ fn the_script_editor_keeps_its_own_undo() {
     }
 
     // Elsewhere, the keys act on the design again.
-    gui.click_at(Pos2::new(735.0, 470.0));
+    gui.click_at(Pos2::new(500.0, 470.0));
     assert!(!gui.ctx.text_edit_focused());
     gui.press(Modifiers::COMMAND, Key::Z);
     assert_eq!(width(&gui), 20.0);

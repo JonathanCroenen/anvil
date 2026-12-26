@@ -189,10 +189,17 @@ is simulated but not printed, such as a phone. Options:
 materials and returns the assembly for chaining. `name` must be non-empty and `qty` must be a
 positive integer (`>= 1`).
 
-`.step(title, { parts, instruction, hardware? })` adds one step to the assembly build guide and
-returns the assembly for chaining. `title` and `instruction` must be non-empty, `parts` is an
-array of non-empty part names (every named part must exist in the assembly), and optional
-`hardware` is an array of non-empty hardware item descriptions.
+`.step(title, { parts, instruction, hardware?, slide_dir? })` adds one step to the assembly build
+guide and returns the assembly for chaining. `title` and `instruction` must be non-empty, `parts`
+is an array of non-empty part names (every named part must exist in the assembly), optional
+`hardware` lists hardware descriptions, and optional `slide_dir: [x, y, z]` sets the insertion
+approach direction for animated assembly views.
+
+`.stress(name, { part, force_n, point_mm?, support?, description? })` declares a curated
+structural stress load case for the Stress view and returns the assembly for chaining. `force_n`
+is a non-zero `[fx, fy, fz]` vector in Newtons, optional `point_mm` overrides the load point in
+world mm, and `support` defaults to `"auto"` (`"bed_contact"`, `"min_x"`, `"max_x"`, `"min_y"`,
+`"max_y"`, `"min_z"`, `"max_z"`).
 
 ## Example
 

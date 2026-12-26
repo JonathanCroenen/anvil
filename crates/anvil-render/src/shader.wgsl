@@ -22,6 +22,8 @@ struct Frame {
     overhang: vec4<f32>,
     // Z, half extent, center x, center y.
     grid: vec4<f32>,
+    // Stage mode (0 = studio grid, 1 = print bed, 2 = tabletop), half_x, half_y, reserved.
+    stage: vec4<f32>,
 };
 
 struct Object {
@@ -164,10 +166,22 @@ fn shade(material: Surface, n: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     return material.albedo * light + (vec3<f32>(specular) + rim) * (1.0 - material.glow);
 }
 
+fn effective_overhang(baked_deg: f32, n: vec3<f32>, world: vec3<f32>) -> f32 {
+    if (frame.stage.x > 0.5 && frame.stage.x < 1.5) {
+        let down = -n.z;
+        if (down > 0.0 && world.z > frame.grid.x + 0.16) {
+            return degrees(asin(min(down, 1.0)));
+        }
+        return -1.0;
+    }
+    return baked_deg;
+}
+
 @fragment
 fn fs_solid(in: SolidVarying, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let n = normalize(select(-in.normal, in.normal, front));
-    return vec4<f32>(shade(surface(in.overhang_deg, in.stress), n, in.world), object.color.a);
+    let oh = effective_overhang(in.overhang_deg, n, in.world);
+    return vec4<f32>(shade(surface(oh, in.stress), n, in.world), object.color.a);
 }
 
 // Whether the section plane removes a surface point. A face that lies in the plane belongs to the
@@ -183,7 +197,8 @@ fn fs_solid_section(in: SolidVarying, @builtin(front_facing) front: bool) -> @lo
         discard;
     }
     let n = normalize(select(-in.normal, in.normal, front));
-    return vec4<f32>(shade(surface(in.overhang_deg, in.stress), n, in.world), object.color.a);
+    let oh = effective_overhang(in.overhang_deg, n, in.world);
+    return vec4<f32>(shade(surface(oh, in.stress), n, in.world), object.color.a);
 }
 
 // Feeds the stencil count of the surfaces that remain behind a pixel. Back faces add one and front
@@ -411,10 +426,76 @@ fn grid_line(plate: vec2<f32>, footprint: vec2<f32>, cell: f32, width_px: f32) -
     return max(line.x * visible.x, line.y * visible.y);
 }
 
+fn rounded_box_sdf(p: vec2<f32>, half_size: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - half_size + vec2<f32>(r);
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
 @fragment
 fn fs_grid(in: GridVarying) -> @location(0) vec4<f32> {
     let footprint = fwidth(in.plate);
     let scale = frame.viewport.z / 1.5;
+
+    // 1. Dedicated 3D printer PEI build plate
+    if (frame.stage.x > 0.5 && frame.stage.x < 1.5) {
+        let half_bed = frame.stage.yz;
+        let rel = in.plate - frame.grid.zw;
+        let sdf = rounded_box_sdf(rel, half_bed, 4.0);
+        let px = max(length(footprint), 1e-4);
+        if (sdf > px * 10.0) {
+            discard;
+        }
+        // Soft shadow right outside the PEI plate edge
+        if (sdf > 0.0) {
+            let shadow = (1.0 - smoothstep(0.0, px * 10.0, sdf)) * 0.42;
+            return vec4<f32>(srgb(vec3<f32>(0.02, 0.03, 0.05)), shadow);
+        }
+        let radial = length(rel / max(half_bed, vec2<f32>(1.0)));
+        var col = mix(vec3<f32>(0.155, 0.185, 0.235), vec3<f32>(0.105, 0.128, 0.168), clamp(radial * 0.72, 0.0, 1.0));
+        let minor = grid_line(rel, footprint, 10.0, 1.0 * scale) * 0.22;
+        let major = grid_line(rel, footprint, 50.0, 1.45 * scale) * 0.50;
+        col = mix(col, vec3<f32>(0.50, 0.58, 0.70), max(minor, major));
+
+        // Center origin crosshairs
+        let axis_x = 1.0 - smoothstep(0.5 * px, 1.8 * px, abs(rel.y));
+        let axis_y = 1.0 - smoothstep(0.5 * px, 1.8 * px, abs(rel.x));
+        col = mix(col, vec3<f32>(0.78, 0.30, 0.30), axis_x * 0.38);
+        col = mix(col, vec3<f32>(0.24, 0.68, 0.40), axis_y * 0.38);
+
+        // Front-of-bed accent strip along -Y edge
+        let front_strip = (1.0 - smoothstep(2.0, 3.6, rel.y + half_bed.y))
+            * (1.0 - smoothstep(half_bed.x * 0.28, half_bed.x * 0.32, abs(rel.x)));
+        col = mix(col, vec3<f32>(0.23, 0.51, 0.96), front_strip * 0.85);
+
+        // Crisp plate perimeter border
+        let border = 1.0 - smoothstep(0.6 * px, 2.2 * px, abs(sdf));
+        col = mix(col, vec3<f32>(0.42, 0.52, 0.68), border * 0.90);
+        return vec4<f32>(srgb(col), 0.98);
+    }
+
+    // 2. Grounded matte studio workbench tabletop for live physics
+    if (frame.stage.x >= 1.5) {
+        let half_table = frame.stage.yz;
+        let rel = in.plate - frame.grid.zw;
+        let sdf = rounded_box_sdf(rel, half_table, 12.0);
+        let px = max(length(footprint), 1e-4);
+        if (sdf > px * 12.0) {
+            discard;
+        }
+        if (sdf > 0.0) {
+            let shadow = (1.0 - smoothstep(0.0, px * 12.0, sdf)) * 0.38;
+            return vec4<f32>(srgb(vec3<f32>(0.02, 0.025, 0.035)), shadow);
+        }
+        let radial = length(rel / max(half_table, vec2<f32>(1.0)));
+        var col = mix(vec3<f32>(0.245, 0.258, 0.282), vec3<f32>(0.165, 0.178, 0.200), clamp(radial * 0.85, 0.0, 1.0));
+        let subtle_grid = grid_line(rel, footprint, 50.0, 1.0 * scale) * 0.12;
+        col = mix(col, vec3<f32>(0.48, 0.52, 0.60), subtle_grid);
+        let rim = 1.0 - smoothstep(0.8 * px, 2.6 * px, abs(sdf));
+        col = mix(col, vec3<f32>(0.38, 0.42, 0.49), rim * 0.75);
+        return vec4<f32>(srgb(col), 0.96);
+    }
+
+    // 3. Default infinite StudioGrid CAD plane
     let minor = grid_line(in.plate, footprint, 10.0, 1.0 * scale) * 0.30;
     let major = grid_line(in.plate, footprint, 50.0, 1.5 * scale) * 0.62;
     let radius = length(in.plate - frame.grid.zw) / frame.grid.y;
@@ -442,7 +523,16 @@ fn vs_screen(@builtin(vertex_index) index: u32) -> ScreenVarying {
 
 @fragment
 fn fs_backdrop(in: ScreenVarying) -> @location(0) vec4<f32> {
-    let top = vec3<f32>(0.965, 0.973, 0.984);
-    let bottom = vec3<f32>(0.835, 0.858, 0.886);
+    var top = vec3<f32>(0.965, 0.973, 0.984);
+    var bottom = vec3<f32>(0.835, 0.858, 0.886);
+    if (frame.stage.x > 0.5 && frame.stage.x < 1.5) {
+        // Dark workshop backdrop for 3D Print Bed mode
+        top = vec3<f32>(0.105, 0.128, 0.168);
+        bottom = vec3<f32>(0.058, 0.072, 0.098);
+    } else if (frame.stage.x >= 1.5) {
+        // Warm studio dark slate for Physics Tabletop mode
+        top = vec3<f32>(0.138, 0.155, 0.188);
+        bottom = vec3<f32>(0.078, 0.090, 0.114);
+    }
     return vec4<f32>(srgb(mix(top, bottom, clamp(in.uv.y, 0.0, 1.0))), 1.0);
 }

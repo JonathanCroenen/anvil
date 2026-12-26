@@ -9,6 +9,8 @@ mod overlay;
 mod panels;
 mod placement;
 mod strength;
+mod theme;
+mod viewcube;
 
 use anyhow::Result;
 use clap::Parser;

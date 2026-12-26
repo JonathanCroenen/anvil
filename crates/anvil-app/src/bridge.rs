@@ -3,7 +3,7 @@
 use crate::http::{HttpServer, Limits, Request, Response};
 use anvil_core::ipc::BridgeStateSnapshot;
 use anvil_core::{
-    Annotation, Assembly, BridgeCommand, BridgeResponse, ParamOverrides, SimResult,
+    Annotation, Assembly, BridgeCommand, BridgeResponse, ParamOverrides, SimResult, StressAnalysis,
     design_fingerprint, script_fingerprint,
 };
 use anyhow::{Result, anyhow};
@@ -22,12 +22,16 @@ pub struct BridgeSharedState {
     pub assembly: Arc<Assembly>,
     pub annotations: Vec<Annotation>,
     pub sim_result: Option<SimResult>,
+    /// Curated stress analyses pushed by MCP agents for the current design.
+    pub stress_results: Vec<(String, StressAnalysis)>,
     /// Incremented whenever script, params, or assembly change.
     pub assembly_rev: u64,
     /// Incremented whenever annotations change.
     pub annotations_rev: u64,
     /// Incremented whenever `sim_result` changes (set or cleared).
     pub sim_rev: u64,
+    /// Incremented whenever `stress_results` changes (pushed or cleared).
+    pub stress_rev: u64,
     /// Last command applied via MCP, shown as a subtle badge in the toolbar.
     pub last_mcp_event: Option<String>,
     pub last_mcp_update: Option<Instant>,
@@ -42,9 +46,11 @@ impl BridgeSharedState {
             assembly,
             annotations: Vec::new(),
             sim_result: None,
+            stress_results: Vec::new(),
             assembly_rev: 0,
             annotations_rev: 0,
             sim_rev: 0,
+            stress_rev: 0,
             last_mcp_event: None,
             last_mcp_update: None,
             egui_ctx: None,
@@ -67,11 +73,28 @@ impl BridgeSharedState {
         self.assembly = assembly;
         self.assembly_rev = self.assembly_rev.wrapping_add(1);
         self.set_sim_result(None);
+        self.clear_stress_results();
     }
 
     pub fn set_sim_result(&mut self, result: Option<SimResult>) {
         self.sim_result = result;
         self.sim_rev = self.sim_rev.wrapping_add(1);
+    }
+
+    pub fn push_stress_result(&mut self, label: String, analysis: StressAnalysis) {
+        if let Some(existing) = self.stress_results.iter_mut().find(|(l, _)| l == &label) {
+            existing.1 = analysis;
+        } else {
+            self.stress_results.push((label, analysis));
+        }
+        self.stress_rev = self.stress_rev.wrapping_add(1);
+    }
+
+    pub fn clear_stress_results(&mut self) {
+        if !self.stress_results.is_empty() {
+            self.stress_results.clear();
+            self.stress_rev = self.stress_rev.wrapping_add(1);
+        }
     }
 
     pub fn edit_annotations(&mut self, edit: impl FnOnce(&mut Vec<Annotation>)) {
@@ -232,6 +255,11 @@ pub fn handle_command(
             result,
             expected_design_hash,
         } => set_sim_result(shared, result, expected_design_hash.as_deref()),
+        BridgeCommand::SetStressResult {
+            label,
+            analysis,
+            expected_design_hash,
+        } => set_stress_result(shared, label, analysis, expected_design_hash.as_deref()),
         BridgeCommand::ClearAnnotations => {
             let mut state = lock_state(shared);
             state.edit_annotations(Vec::clear);
@@ -336,6 +364,32 @@ fn set_sim_result(
     state.set_sim_result(Some(result));
     state.record_mcp_event("SetSimResult");
     Ok("simulation result loaded")
+}
+
+fn set_stress_result(
+    shared: &Mutex<BridgeSharedState>,
+    label: Option<String>,
+    analysis: StressAnalysis,
+    expected_design_hash: Option<&str>,
+) -> Result<&'static str> {
+    let mut state = lock_state(shared);
+    if expected_design_hash
+        .is_some_and(|hash| hash != design_fingerprint(&state.script, &state.params))
+    {
+        return Err(anyhow!(
+            "the GUI shows another design than the one that was stress-analyzed"
+        ));
+    }
+    if state.assembly.part_by_name(&analysis.report.part).is_none() {
+        return Err(anyhow!(
+            "the stress result refers to unknown part '{}'",
+            analysis.report.part
+        ));
+    }
+    let name = label.unwrap_or_else(|| format!("{} stress", analysis.report.part));
+    state.push_stress_result(name, analysis);
+    state.record_mcp_event("SetStressResult");
+    Ok("stress result loaded")
 }
 
 pub fn lock_state(

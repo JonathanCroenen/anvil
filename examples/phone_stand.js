@@ -93,4 +93,16 @@ assembly("phone_stand")
       },
     ],
     sweep_forces_n: [1.0, 2.0, 3.0, 5.0],
+  })
+  .stress("backrest_push", {
+    part: "stand",
+    force_n: [0, 12, -4],
+    support: "bed_contact",
+    description: "12.6 N firm tap against the upper backrest while standing on a desk",
+  })
+  .stress("heavy_screen_press", {
+    part: "stand",
+    force_n: [0, 25, -8],
+    support: "bed_contact",
+    description: "26.2 N heavy press stress check above the gusset termination",
   });

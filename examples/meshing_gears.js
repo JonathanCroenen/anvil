@@ -100,4 +100,31 @@ assembly("meshing_gears")
     check_interference: true,
     min_clearance_mm: 0.15,
     contact_mode: "hybrid",
+  })
+  .stress("drive_tooth_load", {
+    part: "gear_drive",
+    force_n: [0, 15, 0],
+    support: "auto",
+    description: "15 N tangential tooth mesh load on the 16T drive gear",
+  })
+  .stress("driven_tooth_load", {
+    part: "gear_driven",
+    force_n: [0, -15, 0],
+    support: "auto",
+    description: "15 N reacting tooth load on the 24T driven gear",
+  })
+  .step("Place base plate", {
+    parts: ["base_plate"],
+    instruction: "Set `base_plate` flat on the workbench with both integral shaft posts facing up.",
+    slide_dir: [0, 0, -1],
+  })
+  .step("Slide drive gear onto left shaft", {
+    parts: ["gear_drive"],
+    instruction: "Drop the 16T orange `gear_drive` straight down onto the left mounting post.",
+    slide_dir: [0, 0, 1],
+  })
+  .step("Mesh driven gear onto right shaft", {
+    parts: ["gear_driven"],
+    instruction: "Align the 24T green `gear_driven` teeth with `gear_drive` and slide it onto the right post.",
+    slide_dir: [0, 0, 1],
   });

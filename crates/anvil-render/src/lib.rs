@@ -17,7 +17,9 @@ pub mod viewport;
 
 pub use eframe::egui_wgpu::wgpu;
 
-pub use camera::{OrbitCamera, ParseViewPresetError, RenderOptions, SectionPlane, ViewPreset};
+pub use camera::{
+    OrbitCamera, ParseViewPresetError, RenderOptions, SceneStage, SectionPlane, ViewPreset,
+};
 pub use frame::{part_transforms, visible_bounds};
 pub use offscreen::OffscreenRenderer;
 pub use pick::{PickHit, pick_surface, pick_visible_surface};

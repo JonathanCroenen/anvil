@@ -137,6 +137,25 @@ pub fn run_live_stepper(
     LiveSim::new(assembly, select_test(assembly, test_name, override_test)?)
 }
 
+/// Prepares an interactive simulation with joint motors optionally disabled so the user can grab
+/// or flick motorized mechanisms (such as meshing gears) freely by hand.
+pub fn run_live_stepper_with_motors(
+    assembly: &Assembly,
+    test_name: Option<&str>,
+    override_test: Option<SimTestDef>,
+    motors_enabled: bool,
+) -> Result<LiveSim> {
+    let test = select_test(assembly, test_name, override_test)?;
+    if motors_enabled {
+        return LiveSim::new(assembly, test);
+    }
+    let mut freehand = assembly.clone();
+    for joint in &mut freehand.joints {
+        joint.motor_velocity = None;
+    }
+    LiveSim::new(&freehand, test)
+}
+
 fn select_test(
     assembly: &Assembly,
     test_name: Option<&str>,

@@ -3,12 +3,14 @@
 use crate::geometry::{DisjointSets, Solid, WeldedMesh, surface_distance};
 use crate::measure::clearances_between;
 use anvil_core::{
-    Assembly, BED_CONTACT_TOLERANCE_MM, JointKind, MeshData, OVERHANG_ANGLE_TOLERANCE_DEG, Part,
-    PartPrintReport, PrintabilityReport,
+    Assembly, BED_CONTACT_TOLERANCE_MM, DEFAULT_PRINT_SPACING_MM, JointKind, MeshData,
+    OVERHANG_ANGLE_TOLERANCE_DEG, Part, PartPrintReport, Pose, PrintabilityReport,
 };
+use glam::{Mat4, Quat, Vec3};
 use rapier3d::math::{Pose as RPose, Vector};
 use rapier3d::parry::query::{Ray, RayCast};
 use rapier3d::parry::shape::Triangle;
+use std::collections::BTreeMap;
 
 const SEVERE_OVERHANG_DEG: f32 = 60.0;
 /// Overhanging area too small to be worth a warning.
@@ -37,11 +39,47 @@ pub fn analyze_printability(
     bed_size_mm: [f32; 3],
     min_clearance_mm: f32,
 ) -> PrintabilityReport {
+    analyze_printability_with_poses(
+        assembly,
+        None,
+        nozzle_mm,
+        overhang_angle_deg,
+        bed_size_mm,
+        min_clearance_mm,
+    )
+}
+
+/// Checks every printable part in the given print-bed `poses` (or its designed pose when `None`).
+pub fn analyze_printability_with_poses(
+    assembly: &Assembly,
+    poses: Option<&BTreeMap<String, Pose>>,
+    nozzle_mm: f32,
+    overhang_angle_deg: f32,
+    bed_size_mm: [f32; 3],
+    min_clearance_mm: f32,
+) -> PrintabilityReport {
+    let pose_of = |part: &Part| {
+        poses
+            .and_then(|map| map.get(&part.name).copied())
+            .unwrap_or(part.initial_pose)
+    };
     let parts: Vec<PartPrintReport> = assembly
         .printable_parts()
-        .map(|part| analyze_part(part, nozzle_mm, overhang_angle_deg, bed_size_mm))
+        .map(|part| {
+            analyze_part_at(
+                part,
+                pose_of(part),
+                nozzle_mm,
+                overhang_angle_deg,
+                bed_size_mm,
+            )
+        })
         .collect();
-    let clearances = clearances_between(assembly.printable_parts(), min_clearance_mm);
+    let clearances = if poses.is_some() {
+        Vec::new()
+    } else {
+        clearances_between(assembly.printable_parts(), min_clearance_mm)
+    };
     let fits_bed = parts.iter().all(|p| fits(p.size_mm, bed_size_mm));
 
     let mut warnings = Vec::new();
@@ -54,12 +92,22 @@ pub fn analyze_printability(
     let layout = assembly
         .printable_parts()
         .fold(anvil_core::Aabb3::empty(), |bounds, part| {
-            bounds.union(&world_mesh(part).bounds())
+            bounds.union(&world_mesh_at(part, pose_of(part)).bounds())
         });
-    if fits_bed && parts.len() > 1 && !fits(layout.size(), bed_size_mm) {
-        warnings.push(
-            "the parts fit the bed one by one, but not in their assembled layout".to_string(),
-        );
+    let layout_fits = if poses.is_some() {
+        layout.size()[0] <= bed_size_mm[0]
+            && layout.size()[1] <= bed_size_mm[1]
+            && layout.size()[2] <= bed_size_mm[2]
+    } else {
+        fits(layout.size(), bed_size_mm)
+    };
+    if fits_bed && parts.len() > 1 && !layout_fits {
+        warnings.push(if poses.is_some() {
+            "the parts fit the bed one by one, but the packed print plate exceeds bed bounds"
+                .to_string()
+        } else {
+            "the parts fit the bed one by one, but not in their assembled layout".to_string()
+        });
     }
     let mut welded = welded_pairs(assembly);
     for pair in &clearances {
@@ -81,11 +129,181 @@ pub fn analyze_printability(
         nozzle_mm,
         overhang_angle_deg,
         bed_size_mm,
-        fits_bed,
+        fits_bed: fits_bed && (poses.is_none() || layout_fits),
         total_filament_g: parts.iter().map(|p| p.mass_g).sum(),
         parts,
         clearances,
         warnings,
+    }
+}
+
+/// Computes an optimal FDM print-bed pose for every printable part: orients each part onto the
+/// face that minimizes overhangs and maximizes flat bed contact, drops it onto `Z = 0`, and
+/// shelf-packs all parts neatly around the bed origin `(0, 0)`.
+pub fn compute_optimal_print_layout(
+    assembly: &Assembly,
+    overhang_angle_deg: f32,
+    spacing_mm: f32,
+) -> BTreeMap<String, Pose> {
+    let spacing = if spacing_mm.is_finite() && spacing_mm >= 0.0 {
+        spacing_mm
+    } else {
+        DEFAULT_PRINT_SPACING_MM
+    };
+    let mut items: Vec<(&Part, Quat, [f32; 3], [f32; 3])> = assembly
+        .printable_parts()
+        .map(|part| {
+            let best_rot = best_print_rotation(part, overhang_angle_deg);
+            let rotated = part.mesh.transformed(Mat4::from_quat(best_rot));
+            let bounds = rotated.bounds();
+            (part, best_rot, bounds.min, bounds.size())
+        })
+        .collect();
+
+    if items.is_empty() {
+        return BTreeMap::new();
+    }
+
+    // Largest footprint first for compact shelf packing.
+    items.sort_by(|a, b| {
+        b.3[1]
+            .total_cmp(&a.3[1])
+            .then_with(|| b.3[0].total_cmp(&a.3[0]))
+            .then_with(|| a.0.name.cmp(&b.0.name))
+    });
+
+    let total_area: f32 = items
+        .iter()
+        .map(|(_, _, _, s)| (s[0] + spacing) * (s[1] + spacing))
+        .sum();
+    let max_width = items.iter().map(|(_, _, _, s)| s[0]).fold(0.0_f32, f32::max);
+    let target_row_width = total_area.sqrt().max(max_width);
+
+    let mut placements: Vec<(&Part, Quat, [f32; 3])> = Vec::with_capacity(items.len());
+    let mut cursor_x = 0.0_f32;
+    let mut cursor_y = 0.0_f32;
+    let mut row_depth = 0.0_f32;
+    let mut used_width = 0.0_f32;
+
+    for (part, rot, min_pt, size) in items {
+        if cursor_x > 0.0 && cursor_x + size[0] > target_row_width {
+            cursor_x = 0.0;
+            cursor_y += row_depth + spacing;
+            row_depth = 0.0;
+        }
+        let pos = [cursor_x - min_pt[0], cursor_y - min_pt[1], -min_pt[2]];
+        placements.push((part, rot, pos));
+        cursor_x += size[0] + spacing;
+        used_width = used_width.max(cursor_x - spacing);
+        row_depth = row_depth.max(size[1]);
+    }
+    let used_depth = cursor_y + row_depth;
+    let center_x = 0.5 * used_width;
+    let center_y = 0.5 * used_depth;
+
+    let mut poses = BTreeMap::new();
+    for (part, rot, pos) in placements {
+        poses.insert(
+            part.name.clone(),
+            Pose {
+                position: [pos[0] - center_x, pos[1] - center_y, pos[2]],
+                rotation: rot.normalize().to_array(),
+            },
+        );
+    }
+    poses
+}
+
+fn best_print_rotation(part: &Part, overhang_angle_deg: f32) -> Quat {
+    let base_rot = {
+        let q = Quat::from_array(part.initial_pose.rotation);
+        if q.is_finite() && q.length() > 1e-6 {
+            q.normalize()
+        } else {
+            Quat::IDENTITY
+        }
+    };
+    let world = part.mesh.transformed(Mat4::from_quat(base_rot));
+    let welded = WeldedMesh::new(&world);
+    if welded.is_empty() {
+        return base_rot;
+    }
+
+    // Gather candidate downward normals (in world-rotated frame): current -Z, cardinal axes, and
+    // the largest planar face directions of the mesh.
+    let mut candidates: Vec<Vec3> = vec![
+        -Vec3::Z,
+        Vec3::Z,
+        -Vec3::Y,
+        Vec3::Y,
+        -Vec3::X,
+        Vec3::X,
+    ];
+
+    let mut clusters: Vec<(Vec3, f64)> = Vec::new();
+    for i in 0..welded.indices.len() {
+        let tri = welded.triangle(i);
+        let Some(normal) = tri.normal() else {
+            continue;
+        };
+        let n = Vec3::new(normal.x, normal.y, normal.z).normalize_or_zero();
+        if n.length_squared() < 0.5 {
+            continue;
+        }
+        let area = f64::from(tri.area());
+        if let Some((_, total)) = clusters.iter_mut().find(|(dir, _)| dir.dot(n) > 0.999) {
+            *total += area;
+        } else {
+            clusters.push((n, area));
+        }
+    }
+    clusters.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (dir, _) in clusters.into_iter().take(10) {
+        if !candidates.iter().any(|c| c.dot(dir) > 0.999) {
+            candidates.push(dir);
+        }
+    }
+
+    let mut best_q = base_rot;
+    let mut best_cost = f64::INFINITY;
+    for (idx, down_dir) in candidates.into_iter().enumerate() {
+        let align = rotation_to_neg_z(down_dir);
+        let candidate_rot = (align * base_rot).normalize();
+        let mesh = part.mesh.transformed(Mat4::from_quat(candidate_rot));
+        let bounds = mesh.bounds();
+        let min_z = bounds.min[2];
+        let cand_welded = WeldedMesh::new(&mesh);
+        let faces = FaceAreas::new(&cand_welded, min_z, overhang_angle_deg);
+        let floating = floating_shells(&cand_welded, min_z).len() as f64;
+
+        // Strongly penalize severe overhangs & floating shells, reward flat bed contact, prefer
+        // lower Z height, and break near-ties in favor of the authored orientation.
+        let authored_bonus = if idx == 0 { -2.0 } else { 0.0 };
+        let cost = floating * 1.0e6
+            + faces.severe * 12.0
+            + faces.overhang * 2.5
+            - faces.bed_contact * 0.20
+            + f64::from(bounds.size()[2]) * 0.4
+            + authored_bonus;
+        if cost < best_cost {
+            best_cost = cost;
+            best_q = candidate_rot;
+        }
+    }
+    best_q
+}
+
+fn rotation_to_neg_z(normal: Vec3) -> Quat {
+    let n = normal.normalize_or_zero();
+    if n.length_squared() < 0.5 {
+        return Quat::IDENTITY;
+    }
+    if n.dot(-Vec3::Z) > 0.9999 {
+        Quat::IDENTITY
+    } else if n.dot(Vec3::Z) > 0.9999 {
+        Quat::from_rotation_x(std::f32::consts::PI)
+    } else {
+        Quat::from_rotation_arc(n, -Vec3::Z)
     }
 }
 
@@ -170,17 +388,18 @@ fn fits(size: [f32; 3], bed: [f32; 3]) -> bool {
     size[2] <= bed[2] && (within(size[0], size[1]) || within(size[1], size[0]))
 }
 
-fn world_mesh(part: &Part) -> MeshData {
-    part.mesh.transformed(part.initial_pose.to_mat4())
+fn world_mesh_at(part: &Part, pose: Pose) -> MeshData {
+    part.mesh.transformed(pose.to_mat4())
 }
 
-fn analyze_part(
+fn analyze_part_at(
     part: &Part,
+    pose: Pose,
     nozzle_mm: f32,
     overhang_angle_deg: f32,
     bed_size_mm: [f32; 3],
 ) -> PartPrintReport {
-    let mesh = world_mesh(part);
+    let mesh = world_mesh_at(part, pose);
     let bounds = mesh.bounds();
     let size_mm = bounds.size();
     let min_z = bounds.min[2];
@@ -686,5 +905,24 @@ mod tests {
             compute_overhang_severity_per_triangle(&mesh, 0.0, 45.0)
         );
         assert!((single(inverted).overhang_area_mm2 - 200.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn optimal_print_layout_lays_tilted_plate_flat_with_zero_overhang() {
+        let mut plate = part_at("plate", box_mesh([0.0; 3], [80.0, 50.0, 4.0]), [0.0; 3]);
+        plate.initial_pose = Pose::from_pos_euler_deg([0.0, 0.0, 10.0], [30.0, 0.0, 0.0]);
+        let scene = assembly(vec![plate], vec![]);
+        let before = analyze_printability(&scene, 0.4, 45.0, BED, 0.2);
+        assert!(before.parts[0].overhang_area_mm2 > 1000.0);
+
+        let poses = compute_optimal_print_layout(&scene, 45.0, 6.0);
+        let after = analyze_printability_with_poses(&scene, Some(&poses), 0.4, 45.0, BED, 0.2);
+        assert!(
+            after.parts[0].overhang_area_mm2 < 1.0,
+            "expected flat layout without overhang, got {:?}",
+            after.parts[0]
+        );
+        assert!(after.parts[0].bed_contact_area_mm2 > 3900.0);
+        assert!((after.parts[0].size_mm[2] - 4.0).abs() < 0.1);
     }
 }

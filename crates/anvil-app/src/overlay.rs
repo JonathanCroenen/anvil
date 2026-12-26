@@ -1,9 +1,13 @@
-//! 2D viewport overlays projected from 3D world coordinates (pins, measurements, HUD).
+//! 2D viewport overlays projected from 3D world coordinates (pins, measurements, force arrows,
+//! assembly insertion guides, and minimal status/hover toast).
 
 use crate::placement::Placement;
-use anvil_core::{Annotation, Assembly};
+use crate::theme::{
+    AMBER, BG_FLOATING, BORDER_STRONG, GREEN, RED, TEXT_MUTED, TEXT_PRIMARY,
+};
+use anvil_core::Annotation;
 use anvil_render::{OrbitCamera, PickHit};
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke, Vec2};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, Vec2};
 use glam::{Mat4, Vec3};
 
 /// Longest annotation text shown in full next to its pin, in characters.
@@ -25,28 +29,35 @@ impl ViewportTool {
             Self::Inspect => "Inspect",
             Self::Measure => "Measure",
             Self::Annotate => "Annotate",
-            Self::Poke => "Poke",
+            Self::Poke => "Impulse",
             Self::Grab => "Grab",
         }
     }
 
     pub fn hint(self) -> &'static str {
         match self {
-            Self::Inspect => "Click a surface to inspect coordinates, normal & part",
-            Self::Measure => "Click two 3D points to measure distance & deltas",
-            Self::Annotate => "Click a surface to place a pin for MCP agents",
-            Self::Poke => "Click a movable part to apply a live physics poke",
-            Self::Grab => "Drag a movable part to pull it through live physics",
+            Self::Inspect => "Click a surface to inspect coordinates & normal",
+            Self::Measure => "Click two points to measure 3D distance",
+            Self::Annotate => "Click a surface to pin an annotation for MCP agents",
+            Self::Poke => "Click any movable part to apply a live physics impulse",
+            Self::Grab => "Drag any movable part to pull or turn it live (Shift+drag orbits)",
         }
     }
+}
+
+/// 3D force vector, support anchor, and peak stress location drawn in Stress mode.
+#[derive(Debug, Clone, Copy)]
+pub struct StressOverlay {
+    pub load_point_mm: Vec3,
+    pub force_n: Vec3,
+    pub support_point_mm: Vec3,
+    pub critical_point_mm: Vec3,
 }
 
 pub struct OverlayData<'a> {
     pub camera: &'a OrbitCamera,
     pub rect: Rect,
     pub tool: ViewportTool,
-    pub active_view_label: &'a str,
-    pub assembly: &'a Assembly,
     /// Where the parts are drawn. Hits and annotations refer to their designed pose.
     pub placement: &'a Placement,
     pub inspect_hit: Option<&'a PickHit>,
@@ -56,6 +67,10 @@ pub struct OverlayData<'a> {
     pub pending_annotation: Option<&'a PickHit>,
     /// Point of a part that the user drags, and where it is pulled to, as drawn.
     pub grab_tether: Option<[Vec3; 2]>,
+    /// Optional stress load arrow & support markers shown in Stress mode.
+    pub stress_overlay: Option<StressOverlay>,
+    /// Optional insertion guide lines `[start_world, end_world]` shown during assembly animations.
+    pub assembly_guides: &'a [[Vec3; 2]],
     pub hover_part: Option<&'a str>,
     pub eval_error: Option<&'a str>,
     pub status_message: Option<(&'a str, bool)>,
@@ -63,9 +78,7 @@ pub struct OverlayData<'a> {
 
 /// Projects a 3D world-space point (mm) into `egui` viewport coordinates.
 ///
-/// Returns `None` when the point lies outside the `0..1` clip depth range. That range starts just in
-/// front of a perspective camera, and far behind the eye of an orthographic one, which shows what is
-/// there as well.
+/// Returns `None` when the point lies outside the `0..1` clip depth range.
 pub fn project_world_to_screen(world: Vec3, view_proj: Mat4, rect: Rect) -> Option<Pos2> {
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return None;
@@ -83,7 +96,8 @@ pub fn project_world_to_screen(world: Vec3, view_proj: Mat4, rect: Rect) -> Opti
     Some(Pos2::new(x, y))
 }
 
-/// Paints 3D-anchored annotations, measurement overlays, inspect markers, and the bottom-left HUD.
+/// Paints 3D-anchored annotations, measurement overlays, inspect markers, stress load arrows,
+/// assembly guides, and a minimal bottom-left toast/hover badge.
 pub fn draw_viewport_overlay(ui: &egui::Ui, data: &OverlayData<'_>) {
     let painter = ui.painter_at(data.rect);
     let vp = data.camera.view_proj(data.rect.aspect_ratio());
@@ -94,7 +108,24 @@ pub fn draw_viewport_overlay(ui: &egui::Ui, data: &OverlayData<'_>) {
         project_world_to_screen(p, vp, data.rect)
     };
 
-    // 1. Inspect marker + surface normal tick
+    // 1. Assembly insertion guide dashed vectors
+    for &[start, end] in data.assembly_guides {
+        if let (Some(sa), Some(sb)) = (
+            project_world_to_screen(start, vp, data.rect),
+            project_world_to_screen(end, vp, data.rect),
+        ) {
+            let cyan = Color32::from_rgb(56, 189, 248);
+            draw_dashed_line(&painter, sa, sb, Stroke::new(2.0, cyan), 6.0, 5.0);
+            painter.circle_filled(sb, 3.5, cyan);
+        }
+    }
+
+    // 2. Stress 3D force arrow, support pin, and peak stress indicator
+    if let Some(stress) = data.stress_overlay {
+        draw_stress_markers(&painter, stress, data.camera, vp, data.rect);
+    }
+
+    // 3. Inspect marker + surface normal tick
     if let Some(hit) = data.inspect_hit {
         let part = &hit.part_name;
         let p = data.placement.place_point(part, Vec3::from(hit.point_mm));
@@ -110,46 +141,46 @@ pub fn draw_viewport_overlay(ui: &egui::Ui, data: &OverlayData<'_>) {
             if let Some(screen_tip) = project_world_to_screen(p + n * tick_len, vp, data.rect) {
                 painter.line_segment([screen_p, screen_tip], Stroke::new(2.0, cyan));
             }
+            let [x, y, z] = hit.point_mm;
+            draw_pill_label(
+                &painter,
+                screen_p + Vec2::new(0.0, -20.0),
+                &format!("{part}  ({x:.1}, {y:.1}, {z:.1}) mm"),
+                BG_FLOATING,
+                cyan,
+                TEXT_PRIMARY,
+            );
         }
     }
 
-    // 2. Measure A -- B line + distance pill
-    let amber = Color32::from_rgb(251, 191, 36);
+    // 4. Measure A -- B line + distance pill
     let screen_a = data.measure_a.and_then(project_hit);
     let screen_b = data.measure_b.and_then(project_hit);
 
     if let (Some(sa), Some(sb), Some(ha), Some(hb)) =
         (screen_a, screen_b, data.measure_a, data.measure_b)
     {
-        painter.line_segment([sa, sb], Stroke::new(2.5, amber));
+        painter.line_segment([sa, sb], Stroke::new(2.5, AMBER));
         let dist = Vec3::from(ha.point_mm).distance(Vec3::from(hb.point_mm));
         let mid = Pos2::new(0.5 * (sa.x + sb.x), 0.5 * (sa.y + sb.y)) + Vec2::new(0.0, -14.0);
-        draw_pill_label(
-            &painter,
-            mid,
-            &format!("{dist:.2} mm"),
-            Color32::from_rgba_unmultiplied(15, 23, 42, 225),
-            amber,
-            Color32::WHITE,
-        );
+        draw_pill_label(&painter, mid, &format!("{dist:.2} mm"), BG_FLOATING, AMBER, Color32::WHITE);
     }
     if let Some(sa) = screen_a {
-        draw_pin_badge(&painter, sa, "A", amber, Color32::from_rgb(15, 23, 42));
+        draw_pin_badge(&painter, sa, "A", AMBER, Color32::from_rgb(15, 23, 42));
     }
     if let Some(sb) = screen_b {
-        draw_pin_badge(&painter, sb, "B", amber, Color32::from_rgb(15, 23, 42));
+        draw_pin_badge(&painter, sb, "B", AMBER, Color32::from_rgb(15, 23, 42));
     }
 
-    // 3. Pending annotation candidate pin
+    // 5. Pending annotation candidate pin
     if let Some(hit) = data.pending_annotation
         && let Some(pos) = project_hit(hit)
     {
-        let emerald = Color32::from_rgb(52, 211, 153);
-        painter.circle_stroke(pos, 10.0, Stroke::new(2.0, emerald));
-        draw_pin_badge(&painter, pos, "+", emerald, Color32::from_rgb(15, 23, 42));
+        painter.circle_stroke(pos, 10.0, Stroke::new(2.0, GREEN));
+        draw_pin_badge(&painter, pos, "+", GREEN, Color32::from_rgb(15, 23, 42));
     }
 
-    // 4. Saved annotation pins
+    // 6. Saved annotation pins
     let pointer = ui.ctx().pointer_hover_pos();
     for (idx, ann) in data.annotations.iter().enumerate() {
         let designed = Vec3::from(ann.point_mm);
@@ -174,14 +205,14 @@ pub fn draw_viewport_overlay(ui: &egui::Ui, data: &OverlayData<'_>) {
                 &painter,
                 pos + Vec2::new(14.0, -14.0),
                 &preview,
-                Color32::from_rgba_unmultiplied(15, 23, 42, 220),
+                BG_FLOATING,
                 fill,
-                Color32::from_rgb(226, 232, 240),
+                TEXT_PRIMARY,
             );
         }
     }
 
-    // 5. Spring between a dragged part and the pointer
+    // 7. Spring tether between a dragged part and the pointer
     if let Some([Some(held), Some(target)]) = data
         .grab_tether
         .map(|ends| ends.map(|p| project_world_to_screen(p, vp, data.rect)))
@@ -189,15 +220,94 @@ pub fn draw_viewport_overlay(ui: &egui::Ui, data: &OverlayData<'_>) {
         draw_tether(&painter, held, target);
     }
 
-    // 6. Bottom-left subtle HUD
-    draw_hud(&painter, data);
+    // 8. Minimal bottom-left hover / error / status toast (stays out of the way when idle!)
+    draw_minimal_toast(&painter, data);
 }
 
-fn projection_label(camera: &OrbitCamera) -> &'static str {
-    if camera.orthographic {
-        "Ortho"
-    } else {
-        "Persp"
+fn draw_stress_markers(
+    painter: &egui::Painter,
+    stress: StressOverlay,
+    camera: &OrbitCamera,
+    vp: Mat4,
+    rect: Rect,
+) {
+    let dir = stress.force_n.normalize_or_zero();
+    let mag = stress.force_n.length();
+    if dir.length_squared() > 0.5 && mag > 1e-4 {
+        let arrow_len = (camera.distance * 0.14).clamp(12.0, 55.0);
+        let tail_world = stress.load_point_mm - dir * arrow_len;
+        if let (Some(tail), Some(tip)) = (
+            project_world_to_screen(tail_world, vp, rect),
+            project_world_to_screen(stress.load_point_mm, vp, rect),
+        ) {
+            let shade = Color32::from_rgba_premultiplied(10, 14, 22, 180);
+            painter.line_segment([tail, tip], Stroke::new(5.5, shade));
+            painter.line_segment([tail, tip], Stroke::new(3.0, RED));
+            // Arrowhead at tip
+            let v = tip - tail;
+            let len = v.length();
+            if len > 6.0 {
+                let fwd = v / len;
+                let perp = Vec2::new(-fwd.y, fwd.x);
+                let head = 10.0;
+                let p1 = tip - fwd * head + perp * (head * 0.45);
+                let p2 = tip - fwd * head - perp * (head * 0.45);
+                painter.add(egui::Shape::convex_polygon(
+                    vec![tip, p1, p2],
+                    RED,
+                    Stroke::new(1.0, Color32::WHITE),
+                ));
+            }
+            draw_pill_label(
+                painter,
+                tail + Vec2::new(0.0, -14.0),
+                &format!("Load {mag:.1} N"),
+                BG_FLOATING,
+                RED,
+                Color32::WHITE,
+            );
+        }
+    }
+
+    if let Some(sup) = project_world_to_screen(stress.support_point_mm, vp, rect) {
+        painter.circle_filled(sup, 5.5, GREEN);
+        painter.circle_stroke(sup, 5.5, Stroke::new(1.5, Color32::WHITE));
+        draw_pill_label(
+            painter,
+            sup + Vec2::new(0.0, 16.0),
+            "Support",
+            BG_FLOATING,
+            GREEN,
+            TEXT_PRIMARY,
+        );
+    }
+
+    if let Some(crit) = project_world_to_screen(stress.critical_point_mm, vp, rect) {
+        painter.circle_stroke(crit, 8.5, Stroke::new(2.0, AMBER));
+        painter.circle_filled(crit, 3.0, AMBER);
+    }
+}
+
+fn draw_dashed_line(
+    painter: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    stroke: Stroke,
+    dash: f32,
+    gap: f32,
+) {
+    let delta = b - a;
+    let total = delta.length();
+    if total < 1.0 {
+        return;
+    }
+    let dir = delta / total;
+    let step = dash + gap;
+    let mut d = 0.0;
+    while d < total {
+        let end = (d + dash).min(total);
+        painter.line_segment([a + dir * d, a + dir * end], stroke);
+        d += step;
     }
 }
 
@@ -247,48 +357,43 @@ fn draw_pill_label(
     fg: Color32,
 ) {
     let galley = painter.layout_no_wrap(text.to_owned(), FontId::proportional(11.5), fg);
-    let pad = Vec2::new(6.0, 3.0);
+    let pad = Vec2::new(7.0, 3.5);
     let rect = Rect::from_center_size(anchor, galley.size() + pad * 2.0);
-    painter.rect_filled(rect, 4.0, bg);
-    painter.rect_stroke(rect, 4.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    painter.rect_filled(rect, CornerRadius::same(6), bg);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
     painter.galley(rect.min + pad, galley, fg);
 }
 
-fn draw_hud(painter: &egui::Painter, data: &OverlayData<'_>) {
-    let margin = 10.0;
+fn draw_minimal_toast(painter: &egui::Painter, data: &OverlayData<'_>) {
+    let margin = 12.0;
     let mut lines: Vec<(String, Color32)> = Vec::new();
 
     if let Some(err) = data.eval_error {
         let short = err.lines().next().unwrap_or(err);
-        lines.push((
-            format!("Script error: {short}"),
-            Color32::from_rgb(248, 113, 113),
-        ));
+        lines.push((format!("Script error: {short}"), RED));
     }
     if let Some((msg, is_err)) = data.status_message {
-        let color = if is_err {
-            Color32::from_rgb(248, 113, 113)
-        } else {
-            Color32::from_rgb(134, 239, 172)
-        };
-        lines.push((msg.to_owned(), color));
+        lines.push((msg.to_owned(), if is_err { RED } else { GREEN }));
     }
-
-    let hover = data
-        .hover_part
-        .map_or_else(String::new, |p| format!("  |  Hover: {p}"));
-    let main_line = format!(
-        "Tool: {}  |  View: {} ({})  |  Parts: {}{hover}",
-        data.tool.label(),
-        data.active_view_label,
-        projection_label(data.camera),
-        data.assembly.parts.len(),
-    );
-    lines.push((main_line, Color32::from_rgb(226, 232, 240)));
-    lines.push((
-        data.tool.hint().to_owned(),
-        Color32::from_rgb(148, 163, 184),
-    ));
+    if let Some(part) = data.hover_part {
+        lines.push((part.to_owned(), TEXT_PRIMARY));
+    }
+    if lines.is_empty() {
+        // Subtle 1-line tool hint only when actively using Measure/Annotate/Impulse
+        if matches!(
+            data.tool,
+            ViewportTool::Measure | ViewportTool::Annotate | ViewportTool::Poke
+        ) {
+            lines.push((data.tool.hint().to_owned(), TEXT_MUTED));
+        } else {
+            return;
+        }
+    }
 
     let font = FontId::proportional(11.5);
     let galleys: Vec<_> = lines
@@ -303,22 +408,18 @@ fn draw_hud(painter: &egui::Painter, data: &OverlayData<'_>) {
     let total_h: f32 = galleys.iter().map(|(g, _)| g.size().y).sum::<f32>()
         + line_gap * galleys.len().saturating_sub(1) as f32;
 
-    let pad = Vec2::new(10.0, 7.0);
+    let pad = Vec2::new(10.0, 6.0);
     let box_size = Vec2::new(max_w + pad.x * 2.0, total_h + pad.y * 2.0);
     let box_min = Pos2::new(
         data.rect.left() + margin,
         data.rect.bottom() - margin - box_size.y,
     );
     let box_rect = Rect::from_min_size(box_min, box_size);
-    painter.rect_filled(
-        box_rect,
-        6.0,
-        Color32::from_rgba_unmultiplied(15, 23, 42, 205),
-    );
+    painter.rect_filled(box_rect, CornerRadius::same(8), BG_FLOATING);
     painter.rect_stroke(
         box_rect,
-        6.0,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(71, 85, 105, 160)),
+        CornerRadius::same(8),
+        Stroke::new(1.0, BORDER_STRONG),
         egui::StrokeKind::Inside,
     );
 
@@ -336,7 +437,6 @@ mod tests {
 
     #[test]
     fn previews_cut_long_text_between_characters() {
-        // Byte 25 is in the middle of a character.
         let long = "é°–…".repeat(10);
         assert!(!long.is_char_boundary(25));
         assert_eq!(preview_text(&long), format!("{}é...", "é°–…".repeat(6)));
@@ -356,7 +456,6 @@ mod tests {
         assert!((projected.x - rect.center().x).abs() < 1e-3);
         assert!((projected.y - rect.center().y).abs() < 1e-3);
 
-        // A point behind the camera does not project.
         let behind = camera.eye_position() + camera.basis().2 * 50.0;
         assert!(project_world_to_screen(behind, vp, rect).is_none());
     }
@@ -378,7 +477,6 @@ mod tests {
             let (x, y) = (0.3 * visible_mm, -0.2 * visible_mm);
             let expected = rect.center() + Vec2::new(x, -y) * points_per_mm;
 
-            // The eye is at `distance`, so the last depths are beside and behind it.
             for depth in [-1000.0, 0.0, 0.5 * distance, distance, distance + 1000.0] {
                 let world = camera.target + right * x + up * y + back * depth;
                 let shown = project_world_to_screen(world, vp, rect)
@@ -389,7 +487,6 @@ mod tests {
                 );
             }
 
-            // The depth range still ends somewhere.
             for depth in [-1.0e6, 1.0e6] {
                 let world = camera.target + back * depth;
                 assert!(project_world_to_screen(world, vp, rect).is_none());

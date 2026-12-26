@@ -1,4 +1,4 @@
-use crate::types::{Annotation, ParamOverrides, SimResult};
+use crate::types::{Annotation, ParamOverrides, SimResult, StressAnalysis};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_BRIDGE_PORT: u16 = 27842;
@@ -60,6 +60,15 @@ pub enum BridgeCommand {
     SetSimResult {
         result: SimResult,
         /// Optional design fingerprint guard so simulation results are never applied to a
+        /// different design open in the GUI.
+        #[serde(default)]
+        expected_design_hash: Option<String>,
+    },
+    SetStressResult {
+        #[serde(default)]
+        label: Option<String>,
+        analysis: StressAnalysis,
+        /// Optional design fingerprint guard so stress results are never applied to a
         /// different design open in the GUI.
         #[serde(default)]
         expected_design_hash: Option<String>,

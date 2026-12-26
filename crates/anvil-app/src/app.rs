@@ -1,22 +1,27 @@
-//! Native `eframe` + `wgpu` CAD studio application.
+//! Native `eframe` + `wgpu` CAD studio application with dedicated workspace modes
+//! (`CAD`, `Print`, `Physics`, `Stress`, `Assembly`) and an interactive 3D ViewCube.
 
 use crate::bridge::{BridgeServer, BridgeSharedState, is_different_design, lock_state};
 use crate::cli::{OpenArgs, write_file};
 use crate::examples::{BUILT_IN_EXAMPLES, BuiltInExample, default_example};
 use crate::overlay::{OverlayData, ViewportTool, draw_viewport_overlay};
-use crate::panels::{FileDialogState, LeftTab, RightTab, SectionAxis};
+use crate::panels::{CadDrawerTab, FileDialogState, SectionAxis};
 use crate::placement::Placement;
+use crate::theme::apply_studio_theme;
+use crate::viewcube::{CameraTransition, ViewCubeAction, draw_viewcube, preset_yaw_pitch};
 use anvil_core::{
     Annotation, Assembly, ContactMode, DEFAULT_PRINT_SPACING_MM, ExportFormat, ExportLayout,
-    ParamOverrides, PrintabilityReport, SimResult, SimTestDef, SupportMode,
+    ParamOverrides, Pose, PrintabilityReport, SimResult, SimTestDef, StressAnalysis, SupportMode,
 };
 use anvil_render::{
-    OrbitCamera, PickHit, RenderOptions, SectionPlane, ViewPreset, ViewportRenderer, show_viewport,
+    OrbitCamera, PickHit, RenderOptions, SceneStage, SectionPlane, ViewPreset, ViewportRenderer,
+    show_viewport, visible_bounds,
 };
 use anvil_sim::LiveSim;
 use anyhow::{Context, Result};
 use eframe::egui;
 use glam::Vec3;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -32,15 +37,57 @@ use grab::ActiveGrab;
 use history::History;
 use stress::StressRun;
 
-const STATUS_DURATION: Duration = Duration::from_secs(6);
-/// Longest time a poke pushes.
+const STATUS_DURATION: Duration = Duration::from_secs(5);
 const POKE_DURATION_S: f32 = 0.04;
-/// Speed of the poking finger. A part that reaches it moves away from the finger, which ends the
-/// push, so light parts are nudged instead of thrown.
 const POKE_SPEED_M_S: f32 = 1.0;
-/// Evaluations of a local edit before it gives up on a design that MCP keeps changing.
 const EDIT_ATTEMPTS: usize = 3;
 const SUPERSEDED: &str = "An MCP client changed the design at the same moment. Review it and try again.";
+
+/// Dedicated top-bar workspace modes, each with tailored 3D staging and minimal viewport controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkspaceMode {
+    /// Default parametric CAD geometry inspection, parameters, section & explode.
+    #[default]
+    Cad,
+    /// Dedicated 3D printer build plate with optimal print orientation & accurate overhang heatmap.
+    Print,
+    /// Interactive live physics tabletop with Grab, Impulse, Motors toggle & Reset.
+    Physics,
+    /// Curated FEA structural & FDM layer-line stress showcase with 3D load/support markers.
+    Stress,
+    /// Step-by-step animated assembly guide directly in the 3D viewport.
+    Assembly,
+}
+
+impl WorkspaceMode {
+    pub const ALL: [Self; 5] = [
+        Self::Cad,
+        Self::Print,
+        Self::Physics,
+        Self::Stress,
+        Self::Assembly,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cad => "CAD",
+            Self::Print => "Print",
+            Self::Physics => "Physics",
+            Self::Stress => "Stress",
+            Self::Assembly => "Assembly",
+        }
+    }
+
+    pub fn drawer_title(self) -> &'static str {
+        match self {
+            Self::Cad => "Inspector",
+            Self::Print => "Print Details",
+            Self::Physics => "Physics Details",
+            Self::Stress => "Custom Load",
+            Self::Assembly => "Parts & BOM",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeStatus {
@@ -52,65 +99,64 @@ pub enum BridgeStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoseSource {
     Design,
+    PrintBed,
     LiveSim,
     Keyframe,
+    AssemblyAnim,
 }
 
-/// What acts on the parts of the live simulation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveSession {
-    /// The selected test, with its scripted pushes.
     Test,
-    /// Pokes and drags only.
     Poke,
 }
 
-/// A push that a click applies to a part of the live simulation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActivePoke {
     pub part: String,
-    /// Where the part is pushed, in its own frame (mm).
     pub local_point: Vec3,
     pub force_n: Vec3,
     pub remaining_s: f32,
 }
 
-/// A physics test running on its own thread.
 pub struct SimRun {
-    /// [`AnvilApp::design_gen`] when the run started.
     design_gen: u64,
     rx: mpsc::Receiver<Result<SimResult, String>>,
 }
 
-/// Everything a printability report depends on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PrintInputs {
     nozzle_mm: f32,
     overhang_deg: f32,
     bed_mm: [f32; 3],
     clearance_mm: f32,
+    auto_orient: bool,
     design_gen: u64,
 }
 
-/// Why a design is evaluated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Intent {
-    /// The current design was edited.
     Edit,
-    /// Another file or example was opened.
     Open,
 }
 
-/// What became of a locally evaluated design.
 enum Commit {
     Applied,
-    /// The script failed; nothing changed.
     Invalid(String),
-    /// MCP changed the design first. Its version is shown and the local one is dropped.
     Superseded,
 }
 
 pub struct AnvilApp {
+    pub(crate) mode: WorkspaceMode,
+    /// Whether the collapsible contextual inspector drawer is open.
+    pub(crate) drawer_open: bool,
+    pub(crate) cad_drawer_tab: CadDrawerTab,
+    /// Remembered CAD settings restored when returning from other modes.
+    pub(crate) cad_show_payloads: bool,
+    pub(crate) cad_show_grid: bool,
+    pub(crate) cad_explode_factor: f32,
+    pub(crate) cad_tool: ViewportTool,
+
     pub(crate) script_editor: String,
     pub(crate) active_script: String,
     pub(crate) current_file: Option<PathBuf>,
@@ -121,62 +167,61 @@ pub struct AnvilApp {
 
     // Undo state
     pub(crate) history: History,
-    /// Tells the scripts apart that were opened from different places. An edited script stays the
-    /// same document.
     document_id: u64,
     last_document_id: u64,
-    /// The parameter that the user is dragging or typing, once that has changed the design.
     param_gesture: Option<String>,
 
+    // Camera & rendering
     pub(crate) camera: OrbitCamera,
+    pub(crate) camera_transition: Option<CameraTransition>,
     pub(crate) active_view_label: String,
     pub(crate) render_options: RenderOptions,
     pub(crate) section_enabled: bool,
     pub(crate) section_axis: SectionAxis,
     pub(crate) section_offset: f32,
 
-    pub(crate) left_panel_open: bool,
-    pub(crate) right_panel_open: bool,
-    pub(crate) left_tab: LeftTab,
-    pub(crate) right_tab: RightTab,
-
+    // MCP bridge state
     pub(crate) shared: Arc<Mutex<BridgeSharedState>>,
     _bridge_server: Option<BridgeServer>,
     pub(crate) bridge_status: BridgeStatus,
     pub(crate) seen_assembly_rev: u64,
     pub(crate) seen_annotations_rev: u64,
     pub(crate) seen_sim_rev: u64,
+    pub(crate) seen_stress_rev: u64,
     pub(crate) last_mcp_event: Option<String>,
     pub(crate) last_mcp_update: Option<Instant>,
 
-    // Physics state
+    // Physics mode state
     pub(crate) selected_test_idx: usize,
-    /// Contact mode chosen by the user, which wins over that of the selected test.
     pub(crate) contact_mode_override: Option<ContactMode>,
     pub(crate) pose_source: PoseSource,
     pub(crate) live_sim: Option<LiveSim>,
     pub(crate) live_session: LiveSession,
     pub(crate) live_playing: bool,
+    /// When `false` (default in interactive Physics mode), joint motors are disengaged so the user
+    /// can grab or flick gear trains and mechanisms freely by hand.
+    pub(crate) live_motors_enabled: bool,
     pub(crate) live_error: Option<String>,
-    /// Incremented whenever the design changes, to tell results of older designs apart.
     pub(crate) design_gen: u64,
-    /// The physics test running in the background.
     pub(crate) sim_run: Option<SimRun>,
     pub(crate) sim_result: Option<SimResult>,
     pub(crate) keyframe_idx: usize,
     pub(crate) playback_playing: bool,
     pub(crate) playback_time_s: f32,
 
-    // Printability state
+    // Print mode state
     pub(crate) print_nozzle_mm: f32,
     pub(crate) print_overhang_deg: f32,
     pub(crate) print_bed_mm: [f32; 3],
     pub(crate) print_clearance_mm: f32,
-    /// The latest report and what it was computed from.
+    pub(crate) print_auto_orient: bool,
+    pub(crate) print_show_heatmap: bool,
+    pub(crate) print_layout_poses: Option<BTreeMap<String, Pose>>,
     pub(crate) print_report: Option<(PrintabilityReport, PrintInputs)>,
 
-    // Stress analysis state
-    /// Part chosen by the user; see [`AnvilApp::stress_part`].
+    // Stress mode state
+    pub(crate) agent_stress_results: Vec<(String, StressAnalysis)>,
+    pub(crate) selected_stress_idx: usize,
     pub(crate) stress_part_choice: Option<String>,
     pub(crate) stress_force_n: [f32; 3],
     pub(crate) stress_support: SupportMode,
@@ -184,15 +229,15 @@ pub struct AnvilApp {
     pub(crate) stress_run: Option<StressRun>,
     pub(crate) stress_error: Option<String>,
 
-    // Build instructions state
-    /// Whether the viewport shows the selected build step.
-    pub(crate) build_preview: bool,
-    /// Index of the selected build step.
+    // Assembly mode state
     pub(crate) build_step: usize,
-    /// The part that the preview highlighted.
+    pub(crate) assembly_anim_t: f32,
+    pub(crate) assembly_autoplay: bool,
+    pub(crate) assembly_dwell_s: f32,
+    pub(crate) assembly_guides: Vec<[Vec3; 2]>,
     preview_highlight: Option<String>,
 
-    // Viewport interaction tools. Stored picks are on the parts in their designed pose.
+    // Viewport interaction tools
     pub(crate) active_tool: ViewportTool,
     pub(crate) inspect_hit: Option<PickHit>,
     pub(crate) measure_a: Option<PickHit>,
@@ -208,9 +253,8 @@ pub struct AnvilApp {
     pub(crate) hover_part: Option<String>,
     pub(crate) last_hover_pos: Option<egui::Pos2>,
 
-    // Modal dialogs & status notifications
+    // Modal dialogs & transient status notifications
     pub(crate) dialog: Option<FileDialogState>,
-    /// Why the action of the open dialog failed.
     pub(crate) dialog_error: Option<String>,
     pub(crate) status_banner: Option<(String, bool, Instant)>,
 }
@@ -229,11 +273,11 @@ pub fn launch_gui(args: OpenArgs) -> Result<()> {
         }
     };
 
-    let (assembly, eval_error) = match anvil_cad::evaluate_script(&initial_script, &ParamOverrides::new())
-    {
-        Ok(asm) => (Arc::new(asm), None),
-        Err(err) => (Arc::new(Assembly::default()), Some(format!("{err:#}"))),
-    };
+    let (assembly, eval_error) =
+        match anvil_cad::evaluate_script(&initial_script, &ParamOverrides::new()) {
+            Ok(asm) => (Arc::new(asm), None),
+            Err(err) => (Arc::new(Assembly::default()), Some(format!("{err:#}"))),
+        };
 
     let shared = Arc::new(Mutex::new(BridgeSharedState::new(
         initial_script.clone(),
@@ -258,7 +302,7 @@ pub fn launch_gui(args: OpenArgs) -> Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Anvil CAD")
+            .with_title("Anvil CAD Studio")
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([900.0, 600.0]),
         ..eframe::NativeOptions::default()
@@ -277,7 +321,7 @@ pub fn launch_gui(args: OpenArgs) -> Result<()> {
     let mut startup_slot = Some(startup);
 
     eframe::run_native(
-        "Anvil CAD",
+        "Anvil CAD Studio",
         native_options,
         Box::new(move |cc| {
             let render_state = cc
@@ -285,7 +329,7 @@ pub fn launch_gui(args: OpenArgs) -> Result<()> {
                 .as_ref()
                 .expect("eframe runs on wgpu");
             ViewportRenderer::install(render_state);
-            configure_cad_visuals(&cc.egui_ctx);
+            apply_studio_theme(&cc.egui_ctx);
 
             let bundle = startup_slot
                 .take()
@@ -307,22 +351,6 @@ struct StartupBundle {
     bridge_status: BridgeStatus,
 }
 
-fn configure_cad_visuals(ctx: &egui::Context) {
-    ctx.set_theme(egui::ThemePreference::Dark);
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = egui::Color32::from_rgb(18, 22, 30);
-    visuals.window_fill = egui::Color32::from_rgb(22, 27, 37);
-    visuals.faint_bg_color = egui::Color32::from_rgb(26, 32, 44);
-    visuals.extreme_bg_color = egui::Color32::from_rgb(13, 17, 23);
-    visuals.selection.bg_fill = egui::Color32::from_rgb(37, 99, 235);
-    visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(147, 197, 253));
-    visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(24, 30, 41);
-    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(31, 39, 53);
-    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(44, 55, 74);
-    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(51, 65, 85);
-    ctx.set_visuals_of(egui::Theme::Dark, visuals);
-}
-
 impl AnvilApp {
     fn new(ctx: &egui::Context, bundle: StartupBundle) -> Self {
         lock_state(&bundle.shared).set_egui_ctx(ctx.clone());
@@ -332,8 +360,20 @@ impl AnvilApp {
         camera.fit_bounds(&bundle.assembly.bounds());
 
         let initial_offset = Self::default_section_offset(&bundle.assembly, SectionAxis::Z);
+        let render_options = RenderOptions {
+            show_gizmo: false,
+            ..RenderOptions::default()
+        };
 
         Self {
+            mode: WorkspaceMode::Cad,
+            drawer_open: true,
+            cad_drawer_tab: CadDrawerTab::Parameters,
+            cad_show_payloads: true,
+            cad_show_grid: true,
+            cad_explode_factor: 0.0,
+            cad_tool: ViewportTool::Inspect,
+
             script_editor: bundle.initial_script.clone(),
             active_script: bundle.initial_script,
             current_file: bundle.current_file,
@@ -348,16 +388,12 @@ impl AnvilApp {
             param_gesture: None,
 
             camera,
+            camera_transition: None,
             active_view_label: "Iso".into(),
-            render_options: RenderOptions::default(),
+            render_options,
             section_enabled: false,
             section_axis: SectionAxis::Z,
             section_offset: initial_offset,
-
-            left_panel_open: true,
-            right_panel_open: true,
-            left_tab: LeftTab::Parameters,
-            right_tab: RightTab::Physics,
 
             shared: bundle.shared,
             _bridge_server: bundle.bridge_server,
@@ -365,6 +401,7 @@ impl AnvilApp {
             seen_assembly_rev: 0,
             seen_annotations_rev: 0,
             seen_sim_rev: 0,
+            seen_stress_rev: 0,
             last_mcp_event: None,
             last_mcp_update: None,
 
@@ -372,8 +409,9 @@ impl AnvilApp {
             contact_mode_override: None,
             pose_source: PoseSource::Design,
             live_sim: None,
-            live_session: LiveSession::Test,
+            live_session: LiveSession::Poke,
             live_playing: false,
+            live_motors_enabled: false,
             live_error: None,
             design_gen: 0,
             sim_run: None,
@@ -386,8 +424,13 @@ impl AnvilApp {
             print_overhang_deg: 45.0,
             print_bed_mm: [220.0, 220.0, 220.0],
             print_clearance_mm: 0.2,
+            print_auto_orient: true,
+            print_show_heatmap: true,
+            print_layout_poses: None,
             print_report: None,
 
+            agent_stress_results: Vec::new(),
+            selected_stress_idx: 0,
             stress_part_choice: None,
             stress_force_n: [0.0, -10.0, 0.0],
             stress_support: SupportMode::Auto,
@@ -395,8 +438,11 @@ impl AnvilApp {
             stress_run: None,
             stress_error: None,
 
-            build_preview: false,
             build_step: 0,
+            assembly_anim_t: 1.0,
+            assembly_autoplay: false,
+            assembly_dwell_s: 0.0,
+            assembly_guides: Vec::new(),
             preview_highlight: None,
 
             active_tool: ViewportTool::Inspect,
@@ -418,6 +464,210 @@ impl AnvilApp {
             dialog_error: None,
             status_banner: None,
         }
+    }
+
+    /// Switches to `next_mode`, configuring the dedicated 3D stage, overlays, tools, and drawer.
+    pub(crate) fn set_mode(&mut self, next_mode: WorkspaceMode) {
+        if self.mode == next_mode {
+            return;
+        }
+        // Save CAD preferences before leaving CAD mode.
+        if self.mode == WorkspaceMode::Cad {
+            self.cad_show_payloads = self.render_options.show_payloads;
+            self.cad_show_grid = self.render_options.show_grid;
+            self.cad_explode_factor = self.render_options.explode_factor;
+            if matches!(
+                self.active_tool,
+                ViewportTool::Inspect | ViewportTool::Measure | ViewportTool::Annotate
+            ) {
+                self.cad_tool = self.active_tool;
+            }
+        }
+        if self.mode == WorkspaceMode::Physics {
+            self.live_playing = false;
+            self.playback_playing = false;
+            self.release_parts();
+        }
+        if self.mode == WorkspaceMode::Assembly {
+            self.assembly_autoplay = false;
+        }
+
+        self.mode = next_mode;
+        self.apply_mode_stage(true);
+    }
+
+    /// Applies the visual stage, poses, overlays, and tools for the current [`WorkspaceMode`].
+    pub(crate) fn apply_mode_stage(&mut self, refit_camera: bool) {
+        // Reset mode-exclusive overrides cleanly.
+        self.render_options.show_gizmo = false;
+        self.render_options.stress_heatmap = None;
+        self.render_options.stress_fields = None;
+        self.render_options.part_opacity_overrides = None;
+        self.assembly_guides.clear();
+
+        match self.mode {
+            WorkspaceMode::Cad => {
+                self.render_options.stage = SceneStage::StudioGrid;
+                self.render_options.show_grid = self.cad_show_grid;
+                self.render_options.show_payloads = self.cad_show_payloads;
+                self.render_options.explode_factor = self.cad_explode_factor;
+                self.render_options.overhang_heatmap = false;
+                self.render_options.pose_overrides = None;
+                self.pose_source = PoseSource::Design;
+                self.sync_section_plane();
+                self.active_tool = self.cad_tool;
+                self.sync_build_preview();
+            }
+            WorkspaceMode::Print => {
+                self.drawer_open = false;
+                self.render_options.stage = SceneStage::PrintBed {
+                    size_mm: [self.print_bed_mm[0], self.print_bed_mm[1]],
+                };
+                self.render_options.show_grid = true;
+                self.render_options.show_payloads = false;
+                self.render_options.explode_factor = 0.0;
+                self.render_options.section_plane = None;
+                self.render_options.overhang_heatmap = self.print_show_heatmap;
+                self.render_options.overhang_angle_deg = self.print_overhang_deg;
+                self.active_tool = ViewportTool::Inspect;
+                self.refresh_print_plate();
+                if refit_camera {
+                    self.fit_print_bed_camera();
+                }
+                return;
+            }
+            WorkspaceMode::Physics => {
+                self.drawer_open = false;
+                let table_z = self.physics_table_z();
+                self.render_options.stage = SceneStage::Tabletop { z_mm: table_z };
+                self.render_options.show_grid = true;
+                self.render_options.show_payloads = true;
+                self.render_options.explode_factor = 0.0;
+                self.render_options.section_plane = None;
+                self.render_options.overhang_heatmap = false;
+                if !matches!(self.active_tool, ViewportTool::Grab | ViewportTool::Poke) {
+                    self.active_tool = ViewportTool::Grab;
+                }
+                // Start the live interactive sandbox ready on the table immediately.
+                if self.live_sim.is_none() {
+                    if self.start_live_sim(LiveSession::Poke) {
+                        self.live_playing = true;
+                    }
+                } else {
+                    self.show_live_sim();
+                    self.live_playing = true;
+                }
+            }
+            WorkspaceMode::Stress => {
+                self.drawer_open = false;
+                self.render_options.stage = SceneStage::StudioGrid;
+                self.render_options.show_grid = true;
+                self.render_options.show_payloads = false;
+                self.render_options.explode_factor = 0.0;
+                self.render_options.section_plane = None;
+                self.render_options.overhang_heatmap = false;
+                self.render_options.pose_overrides = None;
+                self.pose_source = PoseSource::Design;
+                self.active_tool = ViewportTool::Inspect;
+                self.ensure_curated_stress_ready();
+            }
+            WorkspaceMode::Assembly => {
+                self.drawer_open = false;
+                self.render_options.stage = SceneStage::StudioGrid;
+                self.render_options.show_grid = true;
+                self.render_options.show_payloads = false;
+                self.render_options.explode_factor = 0.0;
+                self.render_options.section_plane = None;
+                self.render_options.overhang_heatmap = false;
+                self.pose_source = PoseSource::AssemblyAnim;
+                self.active_tool = ViewportTool::Inspect;
+                self.select_build_step(self.build_step);
+            }
+        }
+
+        if refit_camera {
+            self.fit_camera();
+        }
+    }
+
+    fn physics_table_z(&self) -> f32 {
+        let test = self.current_sim_test();
+        if let Some(z) = test.ground_z_mm {
+            return z;
+        }
+        let printable = self.assembly.printable_bounds();
+        if printable.is_valid() {
+            printable.min[2]
+        } else {
+            let all = self.assembly.bounds();
+            if all.is_valid() { all.min[2] } else { 0.0 }
+        }
+    }
+
+    pub(crate) fn has_motorized_joints(&self) -> bool {
+        self.assembly
+            .joints
+            .iter()
+            .any(|j| j.motor_velocity.is_some())
+    }
+
+    pub(crate) fn set_live_motors_enabled(&mut self, enabled: bool) {
+        if self.live_motors_enabled == enabled {
+            return;
+        }
+        self.live_motors_enabled = enabled;
+        if self.mode == WorkspaceMode::Physics || self.live_sim.is_some() {
+            let was_playing = self.live_playing;
+            let session = if enabled {
+                LiveSession::Test
+            } else {
+                LiveSession::Poke
+            };
+            if self.start_live_sim(session) {
+                self.live_playing = was_playing || self.mode == WorkspaceMode::Physics;
+            }
+        }
+    }
+
+    /// Computes optimal (or as-designed) print-bed poses and refreshes the printability report.
+    pub(crate) fn refresh_print_plate(&mut self) {
+        let poses = if self.print_auto_orient {
+            anvil_sim::compute_optimal_print_layout(
+                &self.assembly,
+                self.print_overhang_deg,
+                DEFAULT_PRINT_SPACING_MM,
+            )
+        } else {
+            anvil_core::compute_print_layout_poses(&self.assembly, false, DEFAULT_PRINT_SPACING_MM)
+        };
+        let report = anvil_sim::analyze_printability_with_poses(
+            &self.assembly,
+            Some(&poses),
+            self.print_nozzle_mm,
+            self.print_overhang_deg,
+            self.print_bed_mm,
+            self.print_clearance_mm,
+        );
+        self.print_layout_poses = Some(poses.clone());
+        self.print_report = Some((report, self.print_inputs()));
+        if self.mode == WorkspaceMode::Print {
+            self.pose_source = PoseSource::PrintBed;
+            self.render_options.pose_overrides = Some(poses);
+            self.render_options.stage = SceneStage::PrintBed {
+                size_mm: [self.print_bed_mm[0], self.print_bed_mm[1]],
+            };
+            self.render_options.overhang_angle_deg = self.print_overhang_deg;
+            self.render_options.overhang_heatmap = self.print_show_heatmap;
+        }
+    }
+
+    fn fit_print_bed_camera(&mut self) {
+        let mut bounds = visible_bounds(&self.assembly, &self.render_options);
+        let hx = 0.5 * self.print_bed_mm[0];
+        let hy = 0.5 * self.print_bed_mm[1];
+        bounds.expand_point([-hx, -hy, 0.0]);
+        bounds.expand_point([hx, hy, 10.0]);
+        self.camera.fit_bounds(&bounds);
     }
 
     pub(crate) fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -452,7 +702,8 @@ impl AnvilApp {
     }
 
     pub(crate) fn sync_section_plane(&mut self) {
-        self.render_options.section_plane = if self.section_enabled {
+        self.render_options.section_plane = if self.section_enabled && self.mode == WorkspaceMode::Cad
+        {
             Some(SectionPlane::new(
                 self.section_axis.unit_vec(),
                 self.section_offset,
@@ -462,14 +713,28 @@ impl AnvilApp {
         };
     }
 
-    pub(crate) fn set_camera_preset(&mut self, preset: ViewPreset, label: &str) {
-        self.camera.set_view(&preset);
-        self.camera.fit_bounds(&self.assembly.bounds());
+    pub(crate) fn snap_camera_to(&mut self, yaw: f32, pitch: f32, label: &str) {
+        self.camera_transition = Some(CameraTransition::to_angles(&self.camera, yaw, pitch));
         self.active_view_label = label.to_owned();
     }
 
+    pub(crate) fn set_camera_preset(&mut self, preset: ViewPreset, label: &str) {
+        let (yaw, pitch) = preset_yaw_pitch(preset);
+        self.snap_camera_to(yaw, pitch, label);
+        self.fit_camera();
+    }
+
     pub(crate) fn fit_camera(&mut self) {
-        self.camera.fit_bounds(&self.assembly.bounds());
+        if self.mode == WorkspaceMode::Print {
+            self.fit_print_bed_camera();
+            return;
+        }
+        let bounds = visible_bounds(&self.assembly, &self.render_options);
+        if bounds.is_valid() {
+            self.camera.fit_bounds(&bounds);
+        } else {
+            self.camera.fit_bounds(&self.assembly.bounds());
+        }
     }
 
     pub(crate) fn show_dialog(&mut self, dialog: FileDialogState) {
@@ -508,12 +773,39 @@ impl AnvilApp {
         include_payloads: bool,
         layout: ExportLayout,
     ) -> Result<String, String> {
+        // When exporting Print layout with Auto-Orient active, export the exact optimal print-bed
+        // orientations shown in Print mode.
+        let oriented: Option<Assembly> = if layout == ExportLayout::Print && self.print_auto_orient
+        {
+            let poses = self.print_layout_poses.clone().unwrap_or_else(|| {
+                anvil_sim::compute_optimal_print_layout(
+                    &self.assembly,
+                    self.print_overhang_deg,
+                    DEFAULT_PRINT_SPACING_MM,
+                )
+            });
+            let mut copy = (*self.assembly).clone();
+            for part in &mut copy.parts {
+                if let Some(&pose) = poses.get(&part.name) {
+                    part.initial_pose = pose;
+                }
+            }
+            Some(copy)
+        } else {
+            None
+        };
+        let target_asm = oriented.as_ref().unwrap_or(&self.assembly);
+        let export_layout = if oriented.is_some() {
+            ExportLayout::Assembled
+        } else {
+            layout
+        };
         let bytes = anvil_core::export_assembly_with_layout(
-            &self.assembly,
+            target_asm,
             path,
             format,
             include_payloads,
-            layout,
+            export_layout,
             DEFAULT_PRINT_SPACING_MM,
         )
         .map_err(|err| format!("Export failed: {err:#}"))?;
@@ -527,8 +819,6 @@ impl AnvilApp {
         Ok(format!("Exported {}", path.display()))
     }
 
-    /// Replaces the design by a script with default parameters. A script that fails to evaluate
-    /// leaves everything as it was.
     fn open_design(
         &mut self,
         script: String,
@@ -548,8 +838,6 @@ impl AnvilApp {
         }
     }
 
-    /// Evaluates the text in the script editor with the current parameters. An error keeps the last
-    /// valid design.
     pub(crate) fn evaluate_script_text(&mut self) {
         let text = self.script_editor.clone();
         for _ in 0..EDIT_ATTEMPTS {
@@ -565,7 +853,6 @@ impl AnvilApp {
                     return;
                 }
                 Commit::Superseded => {
-                    // The user's text stays available for another evaluation.
                     self.script_editor = text.clone();
                     if self.active_script != base_script {
                         break;
@@ -576,14 +863,10 @@ impl AnvilApp {
         self.set_status(SUPERSEDED, true);
     }
 
-    /// Applies a parameter edit to the active design. Parameters that MCP changed since the last
-    /// frame are kept. An error keeps the last valid design and its parameters.
     pub(crate) fn edit_params(&mut self, edit: impl Fn(&mut ParamOverrides)) {
         self.edit_params_during(None, edit);
     }
 
-    /// Like [`Self::edit_params`], while the user drags or types the value of the parameter
-    /// `gesture`. Undo reverts everything that happened during the gesture at once.
     pub(crate) fn edit_params_during(
         &mut self,
         gesture: Option<&str>,
@@ -610,7 +893,6 @@ impl AnvilApp {
         self.set_status(SUPERSEDED, true);
     }
 
-    /// Evaluates a design and, if that succeeds, shows it here and on the bridge.
     fn commit_design(&mut self, script: String, params: ParamOverrides, intent: Intent) -> Commit {
         let assembly = match anvil_cad::evaluate_script(&script, &params) {
             Ok(assembly) => Arc::new(assembly),
@@ -629,8 +911,6 @@ impl AnvilApp {
         Commit::Applied
     }
 
-    /// Publishes a design on the bridge, unless MCP changed the design there since the last poll.
-    /// Annotations belong to a design, so they are cleared when it is `switched` for another one.
     #[must_use]
     fn sync_to_bridge(
         &mut self,
@@ -646,6 +926,7 @@ impl AnvilApp {
         st.replace_design(script.to_owned(), params.clone(), Arc::clone(assembly));
         self.seen_assembly_rev = st.assembly_rev;
         self.seen_sim_rev = st.sim_rev;
+        self.seen_stress_rev = st.stress_rev;
         if switched {
             st.edit_annotations(Vec::clear);
             self.seen_annotations_rev = st.annotations_rev;
@@ -654,9 +935,6 @@ impl AnvilApp {
         true
     }
 
-    /// Edits the annotations on the bridge and here. The edit applies to the latest list, including
-    /// changes by MCP. Returns whether it was applied: annotations refer to the design on screen, so
-    /// nothing happens when MCP has already replaced it.
     pub(crate) fn sync_annotations_to_bridge(
         &mut self,
         edit: impl FnOnce(&mut Vec<Annotation>),
@@ -675,7 +953,6 @@ impl AnvilApp {
         false
     }
 
-    /// Shows an evaluated assembly and drops everything that was derived from the previous one.
     fn apply_new_assembly(&mut self, assembly: Arc<Assembly>, switched: bool, refit_camera: bool) {
         self.assembly = assembly;
         self.design_gen += 1;
@@ -703,33 +980,31 @@ impl AnvilApp {
         self.playback_time_s = 0.0;
         self.pose_source = PoseSource::Design;
         self.render_options.pose_overrides = None;
+        self.print_layout_poses = None;
+
         if switched {
             self.print_report = None;
-            self.build_preview = false;
             self.build_step = 0;
+            self.assembly_autoplay = false;
+            self.live_motors_enabled = false;
         }
         self.reset_stress(switched);
-        self.select_build_step(self.build_step);
 
-        // Picked points may not be on the surface of the new geometry.
         self.inspect_hit = None;
         self.measure_a = None;
         self.measure_b = None;
         self.pending_annotation = None;
         self.last_hover_pos = None;
 
-        if refit_camera || switched {
-            self.camera.fit_bounds(&self.assembly.bounds());
-            self.section_offset = Self::default_section_offset(&self.assembly, self.section_axis);
-            self.sync_section_plane();
-        }
+        self.section_offset = Self::default_section_offset(&self.assembly, self.section_axis);
+        self.apply_mode_stage(refit_camera || switched);
     }
 
-    /// Pulls updates pushed by MCP commands via the localhost bridge.
     fn poll_bridge_updates(&mut self) {
         let mut new_design: Option<(String, ParamOverrides, Arc<Assembly>)> = None;
         let mut new_annotations: Option<Vec<Annotation>> = None;
         let mut new_sim: Option<Option<SimResult>> = None;
+        let mut new_stress: Option<Vec<(String, StressAnalysis)>> = None;
 
         {
             let st = lock_state(&self.shared);
@@ -752,12 +1027,14 @@ impl AnvilApp {
                 self.seen_sim_rev = st.sim_rev;
                 new_sim = Some(st.sim_result.clone());
             }
+            if st.stress_rev != self.seen_stress_rev {
+                self.seen_stress_rev = st.stress_rev;
+                new_stress = Some(st.stress_results.clone());
+            }
         }
 
         if let Some((script, params, assembly)) = new_design {
             let before = self.snapshot();
-            // The editor may hold unevaluated text, which only another script replaces. That script
-            // has nothing to do with the open file, so saving must not overwrite it.
             if script != self.active_script {
                 self.script_editor = script.clone();
                 self.active_script = script;
@@ -776,10 +1053,18 @@ impl AnvilApp {
         }
         if let Some(sim_result) = new_sim {
             let has_result = sim_result.is_some();
-            self.load_sim_result(sim_result);
             if has_result {
-                self.right_panel_open = true;
-                self.right_tab = RightTab::Physics;
+                self.set_mode(WorkspaceMode::Physics);
+            }
+            self.load_sim_result(sim_result);
+        }
+        if let Some(stress_results) = new_stress {
+            let had_new = !stress_results.is_empty();
+            self.agent_stress_results = stress_results;
+            if had_new {
+                let latest = self.agent_stress_results.len() - 1;
+                self.set_mode(WorkspaceMode::Stress);
+                self.select_curated_stress(latest);
             }
         }
     }
@@ -791,7 +1076,6 @@ impl AnvilApp {
             .map_or(ContactMode::Hybrid, |t| t.contact_mode)
     }
 
-    /// The contact mode in effect: the user's choice, or else that of the selected test.
     pub(crate) fn contact_mode(&self) -> ContactMode {
         self.contact_mode_override
             .unwrap_or_else(|| self.script_contact_mode())
@@ -821,22 +1105,26 @@ impl AnvilApp {
         test
     }
 
-    /// Makes a live simulation of the selected test available, continuing one that already runs.
     fn ensure_live_sim(&mut self) -> bool {
         let unused_poke_session = self.live_session == LiveSession::Poke
             && self.active_poke.is_none()
             && self.active_grab.is_none();
         match &self.live_sim {
-            Some(sim) if !(unused_poke_session && sim.time_s() == 0.0) => {
+            Some(sim) if !(unused_poke_session && sim.time_s() == 0.0 && self.live_motors_enabled) => {
                 self.show_live_sim();
                 true
             }
-            _ => self.start_live_sim(LiveSession::Test),
+            _ => {
+                let session = if self.live_motors_enabled {
+                    LiveSession::Test
+                } else {
+                    LiveSession::Poke
+                };
+                self.start_live_sim(session)
+            }
         }
     }
 
-    /// Makes a live simulation available in which only pokes and drags move the parts. One that has
-    /// scripted pushes left starts over without them.
     fn ensure_poke_session(&mut self) -> bool {
         let pushes_end_s = self
             .current_sim_test()
@@ -858,8 +1146,9 @@ impl AnvilApp {
         if session == LiveSession::Poke {
             test.pushes.clear();
         }
+        let motors = self.live_motors_enabled;
         self.release_parts();
-        match anvil_sim::run_live_stepper(&self.assembly, None, Some(test)) {
+        match anvil_sim::run_live_stepper_with_motors(&self.assembly, None, Some(test), motors) {
             Ok(sim) => {
                 self.live_sim = Some(sim);
                 self.live_session = session;
@@ -876,13 +1165,11 @@ impl AnvilApp {
         }
     }
 
-    /// Ends pokes and drags.
     fn release_parts(&mut self) {
         self.active_poke = None;
         self.active_grab = None;
     }
 
-    /// Shows the parts where the live simulation has them, instead of a keyframe.
     fn show_live_sim(&mut self) {
         if let Some(sim) = &self.live_sim {
             self.playback_playing = false;
@@ -910,7 +1197,6 @@ impl AnvilApp {
         };
         let mut left = dt;
         if let Some(poke) = &mut self.active_poke {
-            // Splitting the step makes the push last exactly as long as intended.
             let push_s = poke.remaining_s.min(dt);
             if let Some(pose) = sim.current_poses().get(&poke.part) {
                 let point = pose.to_mat4().transform_point3(poke.local_point);
@@ -931,14 +1217,21 @@ impl AnvilApp {
     }
 
     pub(crate) fn reset_live_sim(&mut self) {
-        self.live_playing = false;
         self.live_error = None;
         self.release_parts();
         self.playback_playing = false;
+        self.sim_result = None;
+        self.keyframe_idx = 0;
         if let Some(sim) = &mut self.live_sim {
             sim.reset();
             self.show_live_sim();
+            self.live_playing = self.mode == WorkspaceMode::Physics;
+        } else if self.mode == WorkspaceMode::Physics {
+            if self.start_live_sim(LiveSession::Poke) {
+                self.live_playing = true;
+            }
         } else {
+            self.live_playing = false;
             self.pose_source = PoseSource::Design;
             self.render_options.pose_overrides = None;
         }
@@ -949,7 +1242,15 @@ impl AnvilApp {
         self.live_playing = false;
         self.live_error = None;
         self.release_parts();
-        if self.pose_source == PoseSource::LiveSim {
+        if self.mode == WorkspaceMode::Physics {
+            if self.start_live_sim(if self.live_motors_enabled {
+                LiveSession::Test
+            } else {
+                LiveSession::Poke
+            }) {
+                self.live_playing = true;
+            }
+        } else if self.pose_source == PoseSource::LiveSim {
             self.pose_source = PoseSource::Design;
             self.render_options.pose_overrides = None;
         }
@@ -971,7 +1272,6 @@ impl AnvilApp {
         ctx: &egui::Context,
         run: impl FnOnce() -> Result<SimResult, String> + Send + 'static,
     ) {
-        /// Wakes the GUI when the thread ends, also by a panic.
         struct RepaintOnDrop(egui::Context);
         impl Drop for RepaintOnDrop {
             fn drop(&mut self) {
@@ -984,7 +1284,6 @@ impl AnvilApp {
         let spawned = std::thread::Builder::new()
             .name("anvil-sim-runner".into())
             .spawn(move || {
-                // Locals drop in reverse order, so the channel closes before the GUI looks at it.
                 let _repaint = repaint;
                 let tx = tx;
                 let _ = tx.send(run());
@@ -1059,23 +1358,11 @@ impl AnvilApp {
             overhang_deg: self.print_overhang_deg,
             bed_mm: self.print_bed_mm,
             clearance_mm: self.print_clearance_mm,
+            auto_orient: self.print_auto_orient,
             design_gen: self.design_gen,
         }
     }
 
-    pub(crate) fn run_printability_analysis(&mut self) {
-        let report = anvil_sim::analyze_printability(
-            &self.assembly,
-            self.print_nozzle_mm,
-            self.print_overhang_deg,
-            self.print_bed_mm,
-            self.print_clearance_mm,
-        );
-        self.render_options.overhang_angle_deg = self.print_overhang_deg;
-        self.print_report = Some((report, self.print_inputs()));
-    }
-
-    /// Whether the design or a setting changed since the shown printability report was made.
     pub(crate) fn print_report_outdated(&self) -> bool {
         self.print_report
             .as_ref()
@@ -1109,6 +1396,17 @@ impl AnvilApp {
     fn step_simulations(&mut self, ctx: &egui::Context) {
         let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.05);
 
+        if let Some(transition) = &mut self.camera_transition {
+            let done = transition.step(&mut self.camera, dt);
+            if done {
+                self.camera_transition = None;
+            } else {
+                ctx.request_repaint();
+            }
+        }
+
+        self.step_assembly_animation(ctx, dt);
+
         if self.live_playing {
             self.advance_live_sim(dt);
             ctx.request_repaint();
@@ -1136,7 +1434,6 @@ impl AnvilApp {
         }
     }
 
-    /// `hit` and `ray_dir` are in the view as drawn.
     fn handle_viewport_click(
         &mut self,
         ctx: &egui::Context,
@@ -1163,8 +1460,6 @@ impl AnvilApp {
             ViewportTool::Annotate => {
                 if let Some(h) = hit {
                     self.pending_annotation = Some(drawn.designed_hit(h));
-                    self.right_panel_open = true;
-                    self.right_tab = RightTab::Tools;
                 }
             }
             ViewportTool::Poke => {
@@ -1173,25 +1468,22 @@ impl AnvilApp {
                     ctx.request_repaint();
                 }
             }
-            // Parts are grabbed by dragging.
             ViewportTool::Grab => {}
         }
     }
 
-    /// Starts pushing the live simulation where `hit` is on the part as `drawn`.
     fn poke(&mut self, drawn: &Placement, hit: &PickHit, ray_dir: Option<Vec3>) {
         let name = &hit.part_name;
         let Some(part) = self.assembly.part_by_name(name) else {
             return;
         };
         if part.fixed {
-            self.last_poke_feedback = Some(format!("`{name}` is fixed and cannot be poked"));
+            self.set_status(format!("`{name}` is fixed and cannot be pushed"), false);
             return;
         }
         let mass_kg = part.stats.mass_g / 1000.0;
         let to_local = part.initial_pose.to_mat4().inverse();
 
-        // Push inward into the clicked surface (along -normal, aligned with viewing ray).
         let mut push_dir = -Vec3::from(hit.normal).normalize_or_zero();
         if let Some(rd) = ray_dir
             && push_dir.dot(rd) < 0.0
@@ -1204,8 +1496,6 @@ impl AnvilApp {
         let designed_point = drawn.designed_point(name, Vec3::from(hit.point_mm));
         let designed_dir = drawn.designed_dir(name, push_dir);
 
-        // The simulation may have the part in another pose than the exploded view or keyframe that
-        // was clicked.
         if !self.ensure_poke_session() {
             return;
         }
@@ -1220,18 +1510,15 @@ impl AnvilApp {
             remaining_s: (POKE_SPEED_M_S * mass_kg / self.poke_force_n).min(POKE_DURATION_S),
         });
         self.live_playing = true;
-        self.last_poke_feedback = Some(format!(
-            "Poked `{name}` with {:.1} N at ({:.1}, {:.1}, {:.1}) mm",
-            self.poke_force_n, designed_point.x, designed_point.y, designed_point.z,
-        ));
+        let msg = format!("Applied {:.1} N impulse to `{name}`", self.poke_force_n);
+        self.last_poke_feedback = Some(msg.clone());
+        self.set_status(msg, false);
     }
 
     pub(crate) fn built_in_examples(&self) -> &'static [BuiltInExample] {
         BUILT_IN_EXAMPLES
     }
 
-    /// Repaints an otherwise idle window when a status message expires or the age of the latest MCP
-    /// command changes.
     fn schedule_timed_repaints(&self, ctx: &egui::Context) {
         if let Some((_, _, shown_at)) = &self.status_banner
             && let Some(left) = STATUS_DURATION.checked_sub(shown_at.elapsed())
@@ -1246,6 +1533,34 @@ impl AnvilApp {
         }
     }
 
+    fn handle_viewcube_action(&mut self, action: ViewCubeAction, ctx: &egui::Context) {
+        match action {
+            ViewCubeAction::None => {}
+            ViewCubeAction::Snap { yaw, pitch, label } => {
+                self.snap_camera_to(yaw, pitch, &label);
+                ctx.request_repaint();
+            }
+            ViewCubeAction::Orbit { dx, dy } => {
+                self.camera_transition = None;
+                self.camera.orbit(dx, dy);
+                self.active_view_label = "Orbit".into();
+                ctx.request_repaint();
+            }
+            ViewCubeAction::Home => {
+                self.set_camera_preset(ViewPreset::Iso, "Iso");
+                ctx.request_repaint();
+            }
+            ViewCubeAction::Fit => {
+                self.fit_camera();
+                ctx.request_repaint();
+            }
+            ViewCubeAction::ToggleOrtho => {
+                self.camera.orthographic = !self.camera.orthographic;
+                ctx.request_repaint();
+            }
+        }
+    }
+
     /// Draws one frame of the application.
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
@@ -1255,45 +1570,48 @@ impl AnvilApp {
         self.handle_history_keys(&ctx);
         self.step_simulations(&ctx);
 
-        // Top toolbar
+        // Minimal studio top header bar with the 5 dedicated mode tabs
         egui::Panel::top("anvil_top_toolbar")
             .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(crate::theme::BG_TOPBAR)
+                    .stroke(egui::Stroke::new(1.0, crate::theme::BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(14, 7)),
+            )
             .show(ui, |ui| {
                 self.draw_top_toolbar(ui);
             });
 
-        // Left side panel: Parameters | Script | Parts
-        let mut left_open = self.left_panel_open;
-        egui::Panel::left("anvil_left_panel")
+        // Single collapsible contextual inspector drawer on the right (keeps the 3D viewport dominant)
+        let mut drawer_open = self.drawer_open;
+        egui::Panel::right("anvil_inspector_drawer")
             .resizable(true)
             .default_size(310.0)
-            .min_size(220.0)
-            .max_size(640.0)
-            .show_collapsible(ui, &mut left_open, |ui| {
-                self.draw_left_panel(ui);
+            .min_size(250.0)
+            .max_size(520.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(crate::theme::BG_DRAWER)
+                    .stroke(egui::Stroke::new(1.0, crate::theme::BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::same(12)),
+            )
+            .show_collapsible(ui, &mut drawer_open, |ui| {
+                self.draw_inspector_drawer(ui);
             });
-        self.left_panel_open = left_open;
+        self.drawer_open = drawer_open;
 
-        // Right side panel: Physics | Printability | Stress | Build It | Tools
-        let mut right_open = self.right_panel_open;
-        egui::Panel::right("anvil_right_panel")
-            .resizable(true)
-            .default_size(350.0)
-            .min_size(240.0)
-            .max_size(560.0)
-            .show_collapsible(ui, &mut right_open, |ui| {
-                self.draw_right_panel(ui);
-            });
-        self.right_panel_open = right_open;
-        self.sync_build_preview();
-
-        // Central 3D viewport (always added last)
+        // Central 3D viewport (full bleed, always added last)
+        let mut viewport_rect = egui::Rect::NOTHING;
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let prev_camera = self.camera;
             let mut view =
                 show_viewport(ui, &self.assembly, &mut self.camera, &self.render_options);
+            viewport_rect = view.response.rect;
+
             self.update_grab(ui, &mut view, prev_camera);
             if self.camera != prev_camera && view.response.dragged() {
+                self.camera_transition = None;
                 self.active_view_label = "Orbit".into();
             }
 
@@ -1324,12 +1642,11 @@ impl AnvilApp {
                 Placement::designed()
             };
             let status = self.active_status().map(|(m, e)| (m.to_owned(), e));
+            let stress_overlay = self.stress_overlay();
             let overlay = OverlayData {
                 camera: &self.camera,
                 rect: view.response.rect,
                 tool: self.active_tool,
-                active_view_label: &self.active_view_label,
-                assembly: &self.assembly,
                 placement: &placement,
                 inspect_hit: self.inspect_hit.as_ref(),
                 measure_a: self.measure_a.as_ref(),
@@ -1337,12 +1654,21 @@ impl AnvilApp {
                 annotations: &self.annotations,
                 pending_annotation: self.pending_annotation.as_ref(),
                 grab_tether: self.grab_tether(),
+                stress_overlay,
+                assembly_guides: &self.assembly_guides,
                 hover_part: self.hover_part.as_deref(),
                 eval_error: self.eval_error.as_deref(),
                 status_message: status.as_ref().map(|(m, e)| (m.as_str(), *e)),
             };
             draw_viewport_overlay(ui, &overlay);
         });
+
+        // Interactive 3D ViewCube in the viewport's top-right corner
+        let cube_action = draw_viewcube(&ctx, viewport_rect, &self.camera);
+        self.handle_viewcube_action(cube_action, &ctx);
+
+        // Mode-specific floating viewport controls & info cards
+        self.draw_viewport_docks(&ctx, viewport_rect);
 
         // File / Export modal windows
         self.draw_dialogs(&ctx);

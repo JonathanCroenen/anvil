@@ -501,6 +501,18 @@ pub struct AssemblyStep {
     pub parts: Vec<String>,
     #[serde(default)]
     pub hardware: Vec<String>,
+    /// Optional slide-in approach direction (in world coordinates) for animated assembly views.
+    #[serde(default)]
+    pub slide_dir: Option<[f32; 3]>,
+}
+
+/// Curated structural stress load case authored by a script or agent.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct StressCaseDef {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub load: LoadCase,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -515,6 +527,8 @@ pub struct Assembly {
     pub bom: Vec<BomItem>,
     #[serde(default)]
     pub build_steps: Vec<AssemblyStep>,
+    #[serde(default)]
+    pub stress_cases: Vec<StressCaseDef>,
 }
 
 impl Assembly {
@@ -600,6 +614,7 @@ impl Assembly {
                     instruction,
                     parts: vec![part.name.clone()],
                     hardware: Vec::new(),
+                    slide_dir: part.explode_dir,
                 }
             })
             .collect()

@@ -18,6 +18,9 @@ mod topology;
 mod test_meshes;
 
 pub use measure::{check_clearances, measure_between_parts};
-pub use physics::{LiveSim, run_live_stepper, run_simulation};
-pub use printability::{analyze_printability, compute_overhang_severity_per_triangle};
+pub use physics::{LiveSim, run_live_stepper, run_live_stepper_with_motors, run_simulation};
+pub use printability::{
+    analyze_printability, analyze_printability_with_poses, compute_optimal_print_layout,
+    compute_overhang_severity_per_triangle,
+};
 pub use stress::analyze_stress;

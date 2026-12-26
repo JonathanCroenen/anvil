@@ -695,26 +695,45 @@ impl AnvilMcpServer {
             point_mm: request.point_mm,
             support: request.support.unwrap_or(SupportMode::Auto),
         };
-        let assembly = self.assembly().await?;
+        let (assembly, design_hash) = {
+            let state = self.state.read().await;
+            let design = state
+                .design
+                .as_ref()
+                .ok_or_else(|| anyhow!("no design loaded yet; call set_script first"))?;
+            (
+                Arc::clone(&design.assembly),
+                anvil_core::design_fingerprint(&design.script, &design.params),
+            )
+        };
         let renderer = self.renderer.clone();
-        let (report, heatmap) = blocking(move || {
+        let (analysis, heatmap) = blocking(move || {
             let analysis = anvil_sim::analyze_stress(&assembly, &load)?;
             let heatmap = render_plan.map(|plan| {
                 plan.render(
                     &renderer,
                     &assembly,
                     &analysis.report.part,
-                    analysis.severity_per_triangle,
-                    analysis.stress_field,
+                    analysis.severity_per_triangle.clone(),
+                    analysis.stress_field.clone(),
                 )
             });
-            Ok((analysis.report, heatmap))
+            Ok((analysis, heatmap))
         })
         .await?;
 
-        let Value::Object(mut fields) = serde_json::to_value(report)? else {
+        let Value::Object(mut fields) = serde_json::to_value(&analysis.report)? else {
             return Err(anyhow!("the stress report is not a JSON object").into());
         };
+        let [fx, fy, fz] = analysis.report.force_n;
+        let mag = (fx * fx + fy * fy + fz * fz).sqrt();
+        let label = format!("{} ({mag:.1} N)", analysis.report.part);
+        let command = BridgeCommand::SetStressResult {
+            label: Some(label),
+            analysis,
+            expected_design_hash: Some(design_hash),
+        };
+        insert_sync(&mut fields, self.bridge.send(command).await);
         let mut image = None;
         match heatmap {
             Some(Ok(rendered)) => {

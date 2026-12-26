@@ -374,6 +374,20 @@ impl SectionPlane {
     }
 }
 
+/// Visual stage / backdrop environment behind the assembly.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SceneStage {
+    /// Clean light studio backdrop with infinite 10 mm / 50 mm CAD grid (default).
+    #[default]
+    StudioGrid,
+    /// Real 3D printer PEI build plate of `size_mm` ([width_x, depth_y]) centered at (0, 0, 0)
+    /// against a dark workshop backdrop.
+    PrintBed { size_mm: [f32; 2] },
+    /// Grounded matte workbench / desk tabletop at `z_mm` for interactive live physics.
+    Tabletop { z_mm: f32 },
+}
+
 /// What to draw and from where.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -393,6 +407,10 @@ pub struct RenderOptions {
     /// Build-plate grid (10 mm minor, 50 mm major) and origin axes. The grid lies at Z = 0, or
     /// under the assembly when that reaches below zero.
     pub show_grid: bool,
+    /// Whether to draw the bottom-left XYZ orientation triad in the renderer overlay.
+    pub show_gizmo: bool,
+    /// Dedicated stage backdrop & ground plate (CAD grid, 3D print bed, or physics tabletop).
+    pub stage: SceneStage,
     pub show_payloads: bool,
     /// Colors faces that overhang by more than `overhang_angle_deg`, yellow at the threshold to
     /// red for horizontal ceilings. Judged in the designed pose, with faces resting on a part's
@@ -435,6 +453,8 @@ impl Default for RenderOptions {
             section_plane: None,
             explode_factor: 0.0,
             show_grid: true,
+            show_gizmo: true,
+            stage: SceneStage::StudioGrid,
             show_payloads: true,
             overhang_heatmap: false,
             overhang_angle_deg: 45.0,

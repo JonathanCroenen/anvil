@@ -1,0 +1,714 @@
+//! Mode-specific floating viewport docks and overlay cards.
+//!
+//! Each workspace mode surfaces only its core controls cleanly inside the viewport so the 3D scene
+//! stays front-and-center and secondary details stay tucked inside the collapsible drawer.
+
+use super::{FileDialogState, SectionAxis, safe_stem};
+use crate::app::{AnvilApp, WorkspaceMode};
+use crate::overlay::ViewportTool;
+use crate::strength::{Safety, format_safety_factor};
+use crate::theme::{
+    ACCENT, ACCENT_HOVER, ACCENT_SURFACE, AMBER, AMBER_SURFACE, BG_PILL, BORDER_SUBTLE, GREEN,
+    GREEN_SURFACE, RED, RED_SURFACE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, dock_divider,
+    dock_toggle, floating_card_frame, floating_dock_frame, primary_button, status_pill,
+};
+use anvil_core::{ExportFormat, ExportLayout};
+use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
+
+const HEATMAP_STOPS: [Color32; 5] = [
+    Color32::from_rgb(46, 82, 158),
+    Color32::from_rgb(31, 173, 199),
+    Color32::from_rgb(166, 217, 56),
+    Color32::from_rgb(245, 133, 26),
+    Color32::from_rgb(235, 31, 31),
+];
+
+impl AnvilApp {
+    /// Renders mode-specific floating viewport controls over `viewport_rect`.
+    pub(crate) fn draw_viewport_docks(&mut self, ctx: &egui::Context, viewport_rect: Rect) {
+        if viewport_rect.width() < 260.0 || viewport_rect.height() < 180.0 {
+            return;
+        }
+
+        // Top-left mode summary card (Stress legend / Print summary / Annotation input popup)
+        match self.mode {
+            WorkspaceMode::Stress => self.draw_stress_floating_card(ctx, viewport_rect),
+            WorkspaceMode::Print => self.draw_print_floating_badge(ctx, viewport_rect),
+            WorkspaceMode::Cad if self.pending_annotation.is_some() => {
+                self.draw_annotation_composer(ctx, viewport_rect);
+            }
+            _ => {}
+        }
+
+        // Bottom-center primary floating action dock tailored to the active mode
+        let bottom_anchor = Pos2::new(viewport_rect.center().x, viewport_rect.bottom() - 14.0);
+        egui::Area::new(egui::Id::unique("anvil_viewport_bottom_dock"))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(bottom_anchor)
+            .interactable(true)
+            .show(ctx, |ui| match self.mode {
+                WorkspaceMode::Cad => self.draw_cad_dock(ui),
+                WorkspaceMode::Print => self.draw_print_dock(ui),
+                WorkspaceMode::Physics => self.draw_physics_dock(ui),
+                WorkspaceMode::Stress => self.draw_stress_dock(ui),
+                WorkspaceMode::Assembly => self.draw_assembly_step_card(ui, viewport_rect.width()),
+            });
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 1. CAD mode floating dock
+    // -----------------------------------------------------------------------------------------
+
+    fn draw_cad_dock(&mut self, ui: &mut egui::Ui) {
+        floating_dock_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                for tool in [
+                    ViewportTool::Inspect,
+                    ViewportTool::Measure,
+                    ViewportTool::Annotate,
+                ] {
+                    if dock_toggle(ui, self.active_tool == tool, tool.label())
+                        .on_hover_text(tool.hint())
+                        .clicked()
+                    {
+                        self.active_tool = tool;
+                    }
+                }
+
+                if self.active_tool == ViewportTool::Measure
+                    && (self.measure_a.is_some() || self.measure_b.is_some())
+                    && ui.button("Clear").clicked()
+                {
+                    self.measure_a = None;
+                    self.measure_b = None;
+                }
+
+                dock_divider(ui);
+
+                if dock_toggle(ui, self.section_enabled, "Section")
+                    .on_hover_text("Slice the model with an interactive section plane")
+                    .clicked()
+                {
+                    self.section_enabled = !self.section_enabled;
+                    if self.section_enabled {
+                        self.section_offset =
+                            Self::default_section_offset(&self.assembly, self.section_axis);
+                    }
+                    self.sync_section_plane();
+                }
+
+                if self.section_enabled {
+                    for axis in [SectionAxis::X, SectionAxis::Y, SectionAxis::Z] {
+                        if dock_toggle(ui, self.section_axis == axis, axis.label()).clicked() {
+                            self.section_axis = axis;
+                            self.section_offset = Self::default_section_offset(&self.assembly, axis);
+                            self.sync_section_plane();
+                        }
+                    }
+                    let range = self.section_offset_range();
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.section_offset, range)
+                                .show_value(false)
+                                .max_decimals(1),
+                        )
+                        .on_hover_text(format!("Section offset: {:.1} mm", self.section_offset))
+                        .changed()
+                    {
+                        self.sync_section_plane();
+                    }
+                }
+
+                dock_divider(ui);
+
+                ui.label(RichText::new("Explode").size(11.5).color(TEXT_SECONDARY));
+                ui.add(
+                    egui::Slider::new(&mut self.render_options.explode_factor, 0.0..=1.0)
+                        .show_value(false)
+                        .max_decimals(2),
+                );
+
+                dock_divider(ui);
+
+                if dock_toggle(ui, self.render_options.show_payloads, "Payloads")
+                    .on_hover_text("Show or hide reference payload objects")
+                    .clicked()
+                {
+                    self.render_options.show_payloads = !self.render_options.show_payloads;
+                }
+                if dock_toggle(ui, self.render_options.show_grid, "Grid")
+                    .on_hover_text("Toggle build grid")
+                    .clicked()
+                {
+                    self.render_options.show_grid = !self.render_options.show_grid;
+                }
+            });
+        });
+    }
+
+    fn draw_annotation_composer(&mut self, ctx: &egui::Context, viewport_rect: Rect) {
+        let Some(hit) = self.pending_annotation.clone() else {
+            return;
+        };
+        let pos = Pos2::new(viewport_rect.left() + 14.0, viewport_rect.top() + 14.0);
+        egui::Area::new(egui::Id::unique("anvil_annotation_composer"))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .fixed_pos(pos)
+            .interactable(true)
+            .show(ctx, |ui| {
+                floating_card_frame().show(ui, |ui| {
+                    ui.set_max_width(300.0);
+                    let [x, y, z] = hit.point_mm;
+                    ui.label(
+                        RichText::new(format!(
+                            "Pin note on {} ({x:.1}, {y:.1}, {z:.1} mm)",
+                            hit.part_name
+                        ))
+                        .size(12.0)
+                        .strong()
+                        .color(GREEN),
+                    );
+                    ui.add_space(4.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.annotation_draft)
+                            .hint_text("Describe change for MCP agent...")
+                            .desired_width(270.0),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, "Add Pin").clicked() || enter {
+                            self.add_annotation_from_draft();
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.pending_annotation = None;
+                            self.annotation_draft.clear();
+                        }
+                    });
+                });
+            });
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 2. Print mode floating dock & top-left summary pill
+    // -----------------------------------------------------------------------------------------
+
+    fn draw_print_floating_badge(&mut self, ctx: &egui::Context, viewport_rect: Rect) {
+        let Some((report, _)) = &self.print_report else {
+            return;
+        };
+        let pos = Pos2::new(viewport_rect.left() + 14.0, viewport_rect.top() + 14.0);
+        let fits = report.fits_bed;
+        let bed = self.print_bed_mm;
+        let filament = report.total_filament_g;
+        let max_oh = report
+            .parts
+            .iter()
+            .map(|p| p.overhang_percent)
+            .fold(0.0_f32, f32::max);
+        let warn_count = report.warnings.len()
+            + report.parts.iter().map(|p| p.warnings.len()).sum::<usize>();
+
+        egui::Area::new(egui::Id::unique("anvil_print_badge"))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .fixed_pos(pos)
+            .interactable(true)
+            .show(ctx, |ui| {
+                floating_card_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if fits {
+                            status_pill(
+                                ui,
+                                &format!("FITS {:.0}x{:.0} mm", bed[0], bed[1]),
+                                GREEN,
+                                GREEN_SURFACE,
+                            );
+                        } else {
+                            status_pill(ui, "EXCEEDS BED", RED, RED_SURFACE);
+                        }
+                        ui.label(
+                            RichText::new(format!("{filament:.1} g"))
+                                .size(12.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(format!("Max overhang {max_oh:.1}%"))
+                                .size(11.5)
+                                .color(if max_oh > 5.0 { AMBER } else { TEXT_SECONDARY }),
+                        );
+                        if warn_count > 0 {
+                            status_pill(
+                                ui,
+                                &format!("{warn_count} note{}", if warn_count == 1 { "" } else { "s" }),
+                                AMBER,
+                                AMBER_SURFACE,
+                            );
+                        }
+                    });
+                });
+            });
+    }
+
+    fn draw_print_dock(&mut self, ui: &mut egui::Ui) {
+        floating_dock_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                if dock_toggle(ui, self.print_show_heatmap, "Overhang Heatmap")
+                    .on_hover_text("Highlight faces steeper than the overhang angle threshold")
+                    .clicked()
+                {
+                    self.print_show_heatmap = !self.print_show_heatmap;
+                    self.render_options.overhang_heatmap = self.print_show_heatmap;
+                }
+
+                if dock_toggle(ui, self.print_auto_orient, "Auto-Orient")
+                    .on_hover_text(
+                        "Automatically lay each part flat on the face with minimal overhangs",
+                    )
+                    .clicked()
+                {
+                    self.print_auto_orient = !self.print_auto_orient;
+                    self.refresh_print_plate();
+                }
+
+                dock_divider(ui);
+
+                if primary_button(ui, "Export STL").clicked() {
+                    self.show_dialog(FileDialogState::Export {
+                        format: ExportFormat::Stl,
+                        path: format!("{}_print.stl", safe_stem(&self.assembly.name)),
+                        include_payloads: false,
+                        layout: ExportLayout::Print,
+                    });
+                }
+                if dock_toggle(ui, false, "Export 3MF").clicked() {
+                    self.show_dialog(FileDialogState::Export {
+                        format: ExportFormat::ThreeMf,
+                        path: format!("{}_print.3mf", safe_stem(&self.assembly.name)),
+                        include_payloads: false,
+                        layout: ExportLayout::Print,
+                    });
+                }
+            });
+        });
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 3. Physics mode floating dock (Grab | Impulse | Motors | Play/Pause | Reset | Run Test)
+    // -----------------------------------------------------------------------------------------
+
+    fn draw_physics_dock(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        floating_dock_frame().show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                // Optional compact keyframe scrubber right above the main controls when a test result is loaded
+                if let Some(res) = self.sim_result.clone()
+                    && !res.keyframes.is_empty()
+                {
+                    ui.horizontal(|ui| {
+                        let (badge, fg, bg) = if res.passed {
+                            ("PASS", GREEN, GREEN_SURFACE)
+                        } else {
+                            ("FAIL", RED, RED_SURFACE)
+                        };
+                        status_pill(ui, badge, fg, bg);
+                        let play_lbl = if self.playback_playing { "Pause" } else { "Replay" };
+                        if ui.small_button(play_lbl).clicked() {
+                            self.playback_playing = !self.playback_playing;
+                            if self.playback_playing {
+                                self.live_playing = false;
+                                ctx.request_repaint();
+                            }
+                        }
+                        let max_idx = res.keyframes.len() - 1;
+                        let mut idx = self.keyframe_idx.min(max_idx);
+                        if ui
+                            .add(egui::Slider::new(&mut idx, 0..=max_idx).show_value(false))
+                            .changed()
+                        {
+                            self.playback_playing = false;
+                            self.select_keyframe(idx);
+                        }
+                        let t = res.keyframes[idx].time_s;
+                        ui.label(
+                            RichText::new(format!("{t:.2}s"))
+                                .monospace()
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
+                    ui.add_space(4.0);
+                }
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    if dock_toggle(ui, self.active_tool == ViewportTool::Grab, "Grab")
+                        .on_hover_text("Drag any movable part live on the table (Shift+drag orbits)")
+                        .clicked()
+                    {
+                        self.active_tool = ViewportTool::Grab;
+                    }
+                    if dock_toggle(ui, self.active_tool == ViewportTool::Poke, "Impulse")
+                        .on_hover_text("Click any movable part to apply a crisp impulse")
+                        .clicked()
+                    {
+                        self.active_tool = ViewportTool::Poke;
+                    }
+                    if self.active_tool == ViewportTool::Poke {
+                        ui.add(
+                            egui::DragValue::new(&mut self.poke_force_n)
+                                .range(0.5..=50.0)
+                                .speed(0.25)
+                                .max_decimals(1)
+                                .suffix(" N"),
+                        )
+                        .on_hover_text("Impulse force magnitude");
+                    }
+
+                    if self.has_motorized_joints() {
+                        dock_divider(ui);
+                        let motor_lbl = if self.live_motors_enabled {
+                            "Motors: On"
+                        } else {
+                            "Motors: Off"
+                        };
+                        if dock_toggle(ui, self.live_motors_enabled, motor_lbl)
+                            .on_hover_text(
+                                "Turn motors off to spin gears & linkages freely by hand; turn on to run scripted motors",
+                            )
+                            .clicked()
+                        {
+                            self.set_live_motors_enabled(!self.live_motors_enabled);
+                            ctx.request_repaint();
+                        }
+                    }
+
+                    dock_divider(ui);
+
+                    let play_label = if self.live_playing { "Pause" } else { "Play" };
+                    if dock_toggle(ui, self.live_playing, play_label).clicked() {
+                        if self.live_playing {
+                            self.live_playing = false;
+                        } else {
+                            self.play_live_sim();
+                            ctx.request_repaint();
+                        }
+                    }
+
+                    if primary_button(ui, "Reset")
+                        .on_hover_text("Reset all parts to their starting positions on the table")
+                        .clicked()
+                    {
+                        self.reset_live_sim();
+                        ctx.request_repaint();
+                    }
+
+                    if !self.assembly.tests.is_empty() {
+                        dock_divider(ui);
+                        let running = self.sim_run.is_some();
+                        let label = if running { "Testing..." } else { "Run Test" };
+                        if ui
+                            .add_enabled(
+                                !running,
+                                egui::Button::new(RichText::new(label).size(12.5))
+                                    .fill(BG_PILL)
+                                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(Vec2::new(0.0, 28.0)),
+                            )
+                            .on_hover_text("Run full scripted physics test & tipping sweep")
+                            .clicked()
+                        {
+                            self.start_background_sim_test(&ctx);
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 4. Stress mode floating legend card & curated load selector dock
+    // -----------------------------------------------------------------------------------------
+
+    fn draw_stress_floating_card(&mut self, ctx: &egui::Context, viewport_rect: Rect) {
+        let Some(run) = &self.stress_run else {
+            return;
+        };
+        let report = &run.analysis.report;
+        let pos = Pos2::new(viewport_rect.left() + 14.0, viewport_rect.top() + 14.0);
+
+        egui::Area::new(egui::Id::unique("anvil_stress_legend_card"))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .fixed_pos(pos)
+            .interactable(false)
+            .show(ctx, |ui| {
+                floating_card_frame().show(ui, |ui| {
+                    ui.set_max_width(290.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&run.label)
+                                .size(13.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        if run.from_agent {
+                            status_pill(ui, "Agent", ACCENT_HOVER, ACCENT_SURFACE);
+                        }
+                    });
+                    if let Some(desc) = &run.description {
+                        ui.label(RichText::new(desc).size(11.5).color(TEXT_SECONDARY));
+                    }
+                    ui.add_space(6.0);
+
+                    let (sf_fg, sf_bg) = safety_colors(report.safety_factor);
+                    let (lsf_fg, lsf_bg) = safety_colors(report.layer_safety_factor);
+                    ui.horizontal(|ui| {
+                        status_pill(
+                            ui,
+                            &format!("SF {}", format_safety_factor(report.safety_factor)),
+                            sf_fg,
+                            sf_bg,
+                        );
+                        status_pill(
+                            ui,
+                            &format!(
+                                "Layer SF {}",
+                                format_safety_factor(report.layer_safety_factor)
+                            ),
+                            lsf_fg,
+                            lsf_bg,
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Peak {:.1} / {:.1} MPa  ·  Layer {:.1} / {:.1} MPa",
+                            report.max_stress_mpa,
+                            report.effective_yield_mpa,
+                            report.max_layer_peel_mpa,
+                            report.effective_layer_yield_mpa
+                        ))
+                        .size(11.0)
+                        .monospace()
+                        .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(6.0);
+                    draw_colorbar(ui, 250.0);
+                });
+            });
+    }
+
+    fn draw_stress_dock(&mut self, ui: &mut egui::Ui) {
+        let items = self.curated_stress_items();
+        floating_dock_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                for (idx, item) in items.iter().enumerate() {
+                    let active = self.selected_stress_idx == idx
+                        && self
+                            .stress_run
+                            .as_ref()
+                            .is_some_and(|r| r.label == item.label);
+                    let title = if item.from_agent {
+                        format!("★ {}", item.label)
+                    } else {
+                        item.label.clone()
+                    };
+                    if dock_toggle(ui, active, &title)
+                        .on_hover_text(
+                            item.description
+                                .as_deref()
+                                .unwrap_or("Show this curated FEA stress load case"),
+                        )
+                        .clicked()
+                    {
+                        self.select_curated_stress(idx);
+                    }
+                }
+
+                if !items.is_empty() {
+                    dock_divider(ui);
+                }
+
+                if dock_toggle(ui, self.show_stress_heatmap, "Heatmap").clicked() {
+                    self.show_stress_heatmap = !self.show_stress_heatmap;
+                    self.sync_stress_heatmap();
+                }
+
+                if dock_toggle(ui, self.drawer_open, "Custom Load...")
+                    .on_hover_text("Open custom force vector & support settings")
+                    .clicked()
+                {
+                    self.drawer_open = !self.drawer_open;
+                }
+            });
+        });
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 5. Assembly mode floating interactive step card
+    // -----------------------------------------------------------------------------------------
+
+    fn draw_assembly_step_card(&mut self, ui: &mut egui::Ui, viewport_width: f32) {
+        let steps = self.assembly.effective_build_steps();
+        floating_card_frame().show(ui, |ui| {
+            let max_w = (viewport_width - 80.0).clamp(320.0, 560.0);
+            ui.set_max_width(max_w);
+
+            let Some(step) = steps.get(self.build_step) else {
+                ui.label(RichText::new("No printable parts to assemble.").color(TEXT_MUTED));
+                return;
+            };
+
+            ui.horizontal(|ui| {
+                status_pill(
+                    ui,
+                    &format!("STEP {} / {}", self.build_step + 1, steps.len()),
+                    ACCENT_HOVER,
+                    ACCENT_SURFACE,
+                );
+                ui.label(
+                    RichText::new(&step.title)
+                        .size(14.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+            });
+
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(&step.instruction)
+                    .size(12.5)
+                    .color(TEXT_SECONDARY),
+            );
+
+            if !step.hardware.is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for hw in &step.hardware {
+                        status_pill(ui, hw, AMBER, AMBER_SURFACE);
+                    }
+                });
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let idx = self.build_step;
+                let last = steps.len().saturating_sub(1);
+
+                if ui
+                    .add_enabled(
+                        idx > 0,
+                        egui::Button::new("◀ Prev")
+                            .fill(BG_PILL)
+                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(Vec2::new(66.0, 28.0)),
+                    )
+                    .clicked()
+                {
+                    self.assembly_autoplay = false;
+                    self.select_build_step(idx - 1);
+                }
+
+                if dock_toggle(ui, false, "↻ Replay")
+                    .on_hover_text("Replay this step's slide-in animation")
+                    .clicked()
+                {
+                    self.replay_build_step();
+                }
+
+                let play_lbl = if self.assembly_autoplay {
+                    "❚❚ Pause"
+                } else {
+                    "▶ Play All"
+                };
+                if dock_toggle(ui, self.assembly_autoplay, play_lbl)
+                    .on_hover_text("Animate through all assembly steps automatically")
+                    .clicked()
+                {
+                    self.toggle_assembly_autoplay();
+                }
+
+                if ui
+                    .add_enabled(
+                        idx < last,
+                        egui::Button::new(RichText::new("Next ▶").strong().color(if idx < last {
+                            Color32::WHITE
+                        } else {
+                            TEXT_MUTED
+                        }))
+                        .fill(if idx < last { ACCENT } else { BG_PILL })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if idx < last {
+                                ACCENT_HOVER
+                            } else {
+                                BORDER_SUBTLE
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(Vec2::new(72.0, 28.0)),
+                    )
+                    .clicked()
+                {
+                    self.assembly_autoplay = false;
+                    self.select_build_step(idx + 1);
+                }
+            });
+        });
+    }
+}
+
+fn safety_colors(sf: f32) -> (Color32, Color32) {
+    match Safety::of(sf) {
+        Safety::Safe => (GREEN, GREEN_SURFACE),
+        Safety::Marginal => (AMBER, AMBER_SURFACE),
+        Safety::Failing => (RED, RED_SURFACE),
+    }
+}
+
+pub(crate) fn draw_colorbar(ui: &mut egui::Ui, width: f32) {
+    let width = width.min(ui.available_width().max(80.0));
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 10.0), egui::Sense::hover());
+    let mut mesh = egui::Mesh::default();
+    let intervals = (HEATMAP_STOPS.len() - 1) as f32;
+    for (index, &color) in HEATMAP_STOPS.iter().enumerate() {
+        let x = egui::lerp(rect.x_range(), index as f32 / intervals);
+        mesh.colored_vertex(Pos2::new(x, rect.top()), color);
+        mesh.colored_vertex(Pos2::new(x, rect.bottom()), color);
+        if index > 0 {
+            let base = (index as u32 - 1) * 2;
+            mesh.add_triangle(base, base + 2, base + 1);
+            mesh.add_triangle(base + 1, base + 2, base + 3);
+        }
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0, BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("0%").size(10.0).color(TEXT_MUTED));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new("100% yield").size(10.0).color(TEXT_MUTED));
+        });
+    });
+}

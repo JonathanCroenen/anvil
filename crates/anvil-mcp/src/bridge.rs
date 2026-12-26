@@ -60,6 +60,7 @@ fn command_timeout(command: &BridgeCommand) -> Duration {
         BridgeCommand::Ping
         | BridgeCommand::GetState
         | BridgeCommand::SetSimResult { .. }
+        | BridgeCommand::SetStressResult { .. }
         | BridgeCommand::ClearAnnotations => FAST_TIMEOUT,
     }
 }

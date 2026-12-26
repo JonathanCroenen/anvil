@@ -1,6 +1,6 @@
 //! CPU-side description of one frame: part placement, uniforms, draw order and line art.
 
-use crate::camera::{OrbitCamera, RenderOptions};
+use crate::camera::{OrbitCamera, RenderOptions, SceneStage};
 use crate::geometry::{EdgeInstance, section_contour, transformed_bounds};
 use crate::overlay::{AXIS_COLORS, LineInstance, push_gizmo, push_label};
 use anvil_core::{Aabb3, Assembly, OVERHANG_ANGLE_TOLERANCE_DEG, Part, Pose, StressField};
@@ -38,6 +38,8 @@ pub(crate) struct FrameUniform {
     overhang: [f32; 4],
     /// Z, half extent, center x, center y.
     grid: [f32; 4],
+    /// Stage mode (0 = studio grid, 1 = print bed, 2 = tabletop), half_x, half_y, reserved.
+    stage: [f32; 4],
 }
 
 #[repr(C)]
@@ -306,13 +308,13 @@ impl FrameData {
         let cut = section.map_or([0.0; 4], |(axis, offset)| {
             cut_square(axis, offset, &centers, initial)
         });
-        let grid = grid_uniform(assembly, initial, opts, &whole, diagonal);
+        let (grid, stage, show_stage_plate) = stage_uniforms(assembly, initial, opts, &whole, diagonal);
         let mut scene_lines = Vec::new();
-        if opts.show_grid {
+        if opts.show_grid && matches!(opts.stage, SceneStage::StudioGrid) {
             push_origin_axes(&mut scene_lines, diagonal, scale);
         }
         let mut overlay_lines = Vec::new();
-        if size[0].min(size[1]) >= MIN_GIZMO_VIEW_PX {
+        if opts.show_gizmo && size[0].min(size[1]) >= MIN_GIZMO_VIEW_PX {
             push_gizmo(&mut overlay_lines, camera, scale);
         }
         if let Some(label) = label {
@@ -338,13 +340,14 @@ impl FrameData {
                     0.0,
                 ],
                 grid,
+                stage,
             },
             objects,
             draws,
             contours,
             scene_lines,
             overlay_lines,
-            show_grid: opts.show_grid,
+            show_grid: show_stage_plate,
             section: section.is_some(),
             shows_cut: section.is_some_and(|(axis, offset)| {
                 if camera.orthographic {
@@ -385,23 +388,41 @@ fn cut_square(axis: Vec3, offset: f32, centers: &[Vec3], initial: &[Aabb3]) -> [
     on_plane.extend(0.5 * reach.diagonal()).to_array()
 }
 
-/// The grid height depends on the designed pose only, so it holds still during a simulation.
-fn grid_uniform(
+/// Computes ground plane quad geometry and stage shader parameters.
+fn stage_uniforms(
     assembly: &Assembly,
     initial: &[Aabb3],
     opts: &RenderOptions,
     whole: &Aabb3,
     diagonal: f32,
-) -> [f32; 4] {
-    let lowest = explode_offsets(&assembly.parts, initial, opts.explode_factor)
-        .iter()
-        .zip(initial)
-        .zip(&assembly.parts)
-        .filter(|((_, b), part)| b.is_valid() && is_shown(part, opts))
-        .map(|((offset, b), _)| b.min[2] + offset.z)
-        .fold(0.0, f32::min);
-    let center = whole.center();
-    [lowest, (diagonal * 1.6).max(120.0), center[0], center[1]]
+) -> ([f32; 4], [f32; 4], bool) {
+    match opts.stage {
+        SceneStage::StudioGrid => {
+            let lowest = explode_offsets(&assembly.parts, initial, opts.explode_factor)
+                .iter()
+                .zip(initial)
+                .zip(&assembly.parts)
+                .filter(|((_, b), part)| b.is_valid() && is_shown(part, opts))
+                .map(|((offset, b), _)| b.min[2] + offset.z)
+                .fold(0.0, f32::min);
+            let center = whole.center();
+            let grid = [lowest, (diagonal * 1.6).max(120.0), center[0], center[1]];
+            (grid, [0.0, 0.0, 0.0, 0.0], opts.show_grid)
+        }
+        SceneStage::PrintBed { size_mm } => {
+            let hx = (0.5 * size_mm[0]).max(25.0);
+            let hy = (0.5 * size_mm[1]).max(25.0);
+            let extent = hx.max(hy) * 1.18;
+            let grid = [0.0, extent, 0.0, 0.0];
+            (grid, [1.0, hx, hy, 0.0], true)
+        }
+        SceneStage::Tabletop { z_mm } => {
+            let center = whole.center();
+            let half = (diagonal * 1.65).max(160.0);
+            let grid = [z_mm, half * 1.12, center[0], center[1]];
+            (grid, [2.0, half, half, 0.0], true)
+        }
+    }
 }
 
 fn push_origin_axes(out: &mut Vec<LineInstance>, diagonal: f32, scale: f32) {

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::bridge::handle_command;
-use crate::examples::{MESHING_GEARS_JS, PHONE_STAND_JS};
+use crate::examples::MESHING_GEARS_JS;
 use anvil_core::{BridgeCommand, BridgeResponse, PartMotionSummary, Pose, PushDef, SimKeyframe};
 use anvil_render::pick_visible_surface;
 use eframe::egui::{Color32, Pos2, Shape};
@@ -114,15 +114,6 @@ impl Gui {
         found
             .unwrap_or_else(|| panic!("no `{text}` in {texts:?}"))
             .1
-    }
-
-    /// The line in the corner of the viewport that starts with the active tool.
-    fn hud(&mut self) -> String {
-        let mut texts = self.texts().into_iter();
-        texts
-            .find(|(text, ..)| text.starts_with("Tool: "))
-            .unwrap()
-            .0
     }
 
     fn move_to(&mut self, pos: Pos2) -> egui::FullOutput {
@@ -343,7 +334,7 @@ impl Drop for TempDir {
 #[test]
 fn idle_parameter_tab_changes_neither_params_nor_sim_result() {
     let mut gui = Gui::new(OFF_GRID_JS);
-    gui.app.left_tab = LeftTab::Parameters;
+    gui.app.cad_drawer_tab = CadDrawerTab::Parameters;
     for _ in 0..3 {
         gui.frame();
     }
@@ -650,13 +641,14 @@ fn crashed_simulation_is_reported_and_wakes_the_window() {
 #[test]
 fn physics_panel_lists_missed_expectations_and_warnings() {
     let mut gui = Gui::new(PLATE_JS);
-    gui.app.right_tab = RightTab::Physics;
+    gui.app.set_mode(WorkspaceMode::Physics);
+    gui.app.drawer_open = true;
     let failures = [
         "'body' moved 0.00 mm, expected at least 5.00 mm",
         "second failure",
     ];
     let warning = "motor on joint 'hinge' ('body') produced almost no motion";
-    let titles = ["Expectation Failures (2)", "Warnings (1)"];
+    let titles = ["Expectation failures (2):", "Warnings (1):"];
     let shows_any_title = |gui: &mut Gui| {
         let texts = gui.texts();
         texts
@@ -673,48 +665,43 @@ fn physics_panel_lists_missed_expectations_and_warnings() {
         expectation_failures: failures.map(String::from).to_vec(),
         ..sim_result("body", &[])
     }));
-    let red = gui.text_color("FAIL");
-    let amber = Color32::from_rgb(251, 191, 36);
+    let red = crate::theme::RED;
+    let amber = crate::theme::AMBER;
     assert_eq!(gui.text_color(titles[0]), red);
     for failure in failures {
-        assert_eq!(gui.text_color(&format!("! {failure}")), red);
+        assert_eq!(gui.text_color(&format!("• {failure}")), red);
     }
     assert_eq!(gui.text_color(titles[1]), amber);
-    assert_eq!(gui.text_color(&format!("! {warning}")), amber);
+    assert_eq!(gui.text_color(&format!("• {warning}")), amber);
 
     gui.app.load_sim_result(None);
     assert!(!shows_any_title(&mut gui));
 }
 
 // ---------------------------------------------------------------------------------------------
-// Viewport tools
+// Viewport tools & ViewCube
 // ---------------------------------------------------------------------------------------------
 
 #[test]
 fn ortho_button_changes_only_the_projection() {
     let mut gui = Gui::new(PLATE_JS);
-    assert!(gui.hud().contains("View: Iso (Persp)"));
     let perspective = gui.app.camera;
     assert!(!perspective.orthographic);
 
-    gui.click_text("Ortho");
+    gui.click_text("Persp");
     let orthographic = OrbitCamera {
         orthographic: true,
         ..perspective
     };
     assert_eq!(gui.app.camera, orthographic);
-    assert!(gui.hud().contains("View: Iso (Ortho)"));
 
-    // The projection outlasts other views, fitting and other designs.
-    gui.click_text("Front");
+    // The projection outlasts fitting and loading another design.
     gui.click_text("Fit");
-    assert!(gui.hud().contains("View: Front (Ortho)"));
     gui.app.load_example(&BUILT_IN_EXAMPLES[1]);
     assert!(gui.app.camera.orthographic);
 
     gui.click_text("Ortho");
     assert!(!gui.app.camera.orthographic);
-    assert!(gui.hud().contains("View: Front (Persp)"));
 }
 
 #[test]
@@ -852,18 +839,14 @@ fn fixed_parts_cannot_be_poked() {
     gui.app.active_tool = ViewportTool::Poke;
     gui.click(Vec3::new(62.0, 0.0, 500.0), -Vec3::Z);
     assert!(gui.app.live_sim.is_none() && !gui.app.live_playing);
-    assert!(
-        gui.app
-            .last_poke_feedback
-            .as_ref()
-            .unwrap()
-            .contains("fixed")
-    );
+    let (msg, _) = gui.app.active_status().unwrap();
+    assert!(msg.contains("fixed"), "{msg}");
 }
 
 #[test]
 fn scripted_pushes_run_on_play_and_stop_for_pokes() {
     let mut gui = Gui::new(PUSHED_JS);
+    gui.app.live_motors_enabled = true;
     let displacement =
         |gui: &Gui| gui.app.live_sim.as_ref().unwrap().motion_summaries()[0].max_displacement_mm;
     let run = |gui: &mut Gui| {
@@ -879,7 +862,6 @@ fn scripted_pushes_run_on_play_and_stop_for_pokes() {
         gui.app.active_tool = ViewportTool::Poke;
         gui.click(Vec3::new(62.0, 500.0, 10.0), -Vec3::Y);
     };
-    // The wall is fixed, so this starts nothing.
     click_poke(&mut gui);
     assert_eq!(gui.app.live_session, LiveSession::Test);
 
@@ -892,7 +874,6 @@ fn scripted_pushes_run_on_play_and_stop_for_pokes() {
     run(&mut gui);
     assert!(displacement(&gui) < 1.0, "{}", displacement(&gui));
 
-    // Pausing and playing continues with pokes; after a reset, the scripted test runs again.
     gui.app.live_playing = false;
     gui.app.play_live_sim();
     assert_eq!(gui.app.live_session, LiveSession::Poke);
@@ -1032,6 +1013,7 @@ fn failed_dialogs_stay_open_with_the_typed_path() {
 fn export_dialog_offers_a_print_plate() {
     let dir = TempDir::new("export_layout");
     let mut gui = Gui::new(PUSHED_JS);
+    gui.app.print_auto_orient = false;
     let expected = |gui: &Gui, layout| {
         let assembly = &gui.app.assembly;
         let spacing = DEFAULT_PRINT_SPACING_MM;
@@ -1046,15 +1028,13 @@ fn export_dialog_offers_a_print_plate() {
         ("print.stl", Some("Print Plate"), &print_plate),
         ("assembled.stl", Some("Assembled"), &assembled),
     ] {
-        gui.click_text("Export STL");
         let file = dir.0.join(name);
-        match &mut gui.app.dialog {
-            Some(FileDialogState::Export { path, layout, .. }) => {
-                *path = file.display().to_string();
-                assert_eq!(*layout, ExportLayout::Assembled);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
+        gui.app.show_dialog(FileDialogState::Export {
+            format: ExportFormat::Stl,
+            path: file.display().to_string(),
+            include_payloads: false,
+            layout: ExportLayout::Assembled,
+        });
         if let Some(choice) = choice {
             gui.click_text(choice);
         }
@@ -1074,10 +1054,9 @@ fn printability_report_is_outdated_by_any_input() {
         |app| app.edit_params(|p| _ = p.insert("w".to_owned(), 30.0)),
     ];
     let mut gui = Gui::new(PLATE_JS);
-    gui.app.right_tab = RightTab::Printability;
     assert!(!gui.app.print_report_outdated());
     for edit in edits {
-        gui.app.run_printability_analysis();
+        gui.app.refresh_print_plate();
         gui.frame();
         assert!(!gui.app.print_report_outdated());
         edit(&mut gui.app);
@@ -1091,11 +1070,18 @@ fn printability_report_is_outdated_by_any_input() {
 #[test]
 fn parts_tab_shows_the_collider_of_every_part() {
     let mut gui = Gui::new(MESHING_GEARS_JS);
-    gui.app.left_tab = LeftTab::Parts;
-    let kinds: Vec<&str> = vec!["auto_vhacd", "compound_convex", "compound_convex"];
+    gui.app.cad_drawer_tab = CadDrawerTab::Parts;
+    let kinds: Vec<&str> = vec![
+        "Collider: auto_vhacd",
+        "Collider: compound_convex",
+        "Collider: compound_convex",
+    ];
     let texts = gui.texts();
-    let shown = texts.iter().map(|(text, ..)| text.as_str());
-    let shown: Vec<&str> = shown.filter(|text| kinds.contains(text)).collect();
+    let shown: Vec<&str> = texts
+        .iter()
+        .map(|(text, ..)| text.as_str())
+        .filter(|text| kinds.contains(text))
+        .collect();
     assert_eq!(shown, kinds);
 }
 
@@ -1121,22 +1107,69 @@ fn timed_messages_wake_an_idle_window() {
 }
 
 #[test]
-fn built_in_examples_open_and_draw() {
+fn built_in_examples_open_and_draw_across_all_modes() {
     let mut gui = Gui::new(PLATE_JS);
-    for (example, script) in BUILT_IN_EXAMPLES
-        .iter()
-        .zip([PHONE_STAND_JS, MESHING_GEARS_JS])
-    {
+    for example in BUILT_IN_EXAMPLES {
         gui.app.load_example(example);
-        for tab in [LeftTab::Parameters, LeftTab::Script, LeftTab::Parts] {
-            gui.app.left_tab = tab;
+        for mode in WorkspaceMode::ALL {
+            gui.app.set_mode(mode);
+            gui.frame();
+        }
+        gui.app.set_mode(WorkspaceMode::Cad);
+        gui.app.drawer_open = true;
+        for tab in [CadDrawerTab::Parameters, CadDrawerTab::Parts, CadDrawerTab::Script] {
+            gui.app.cad_drawer_tab = tab;
             gui.frame();
         }
         assert_eq!(gui.app.active_example_id, Some(example.id));
-        assert_eq!(gui.app.active_script, script);
+        assert_eq!(gui.app.active_script, example.script);
         assert!(gui.app.params.is_empty());
         gui.assert_consistent();
     }
+}
+
+#[test]
+fn physics_mode_opens_ready_on_tabletop_with_freehand_gears() {
+    let mut gui = Gui::new(MESHING_GEARS_JS);
+    gui.click_text("Physics");
+    assert_eq!(gui.app.mode, WorkspaceMode::Physics);
+    assert!(matches!(gui.app.render_options.stage, SceneStage::Tabletop { .. }));
+    assert_eq!(gui.app.active_tool, ViewportTool::Grab);
+    assert!(!gui.app.live_motors_enabled, "freehand by default so user controls gears");
+    assert!(gui.app.live_playing && gui.app.live_sim.is_some());
+
+    // Advance without touching: gears stay stationary instead of spinning at fixed motor speed.
+    for _ in 0..30 {
+        gui.app.advance_live_sim(1.0 / 60.0);
+    }
+    let summary = gui.app.live_sim.as_ref().unwrap().motion_summaries();
+    assert!(summary[1].total_rotation_deg < 0.5 && summary[2].total_rotation_deg < 0.5);
+
+    // Turning Motors: On drives the gear train.
+    gui.click_text("Motors: Off");
+    assert!(gui.app.live_motors_enabled);
+    for _ in 0..30 {
+        gui.app.advance_live_sim(1.0 / 60.0);
+    }
+    let driven = gui.app.live_sim.as_ref().unwrap().motion_summaries();
+    assert!(driven[1].total_rotation_deg > 20.0 && driven[2].total_rotation_deg > 10.0);
+}
+
+#[test]
+fn print_mode_auto_orients_parts_onto_print_bed() {
+    let mut gui = Gui::new(crate::examples::PIXEL8_PRO_CASE_JS);
+    gui.click_text("Print");
+    assert_eq!(gui.app.mode, WorkspaceMode::Print);
+    assert!(matches!(gui.app.render_options.stage, SceneStage::PrintBed { .. }));
+    assert!(gui.app.render_options.overhang_heatmap);
+    assert!(!gui.app.render_options.show_payloads);
+    let (report, _) = gui.app.print_report.as_ref().expect("auto printability report");
+    assert!(report.fits_bed);
+    assert!(
+        report.parts.iter().all(|p| p.overhang_percent < 2.0),
+        "expected flat auto-oriented parts with minimal overhang, got {:?}",
+        report.parts
+    );
 }
 
 #[test]
@@ -1152,7 +1185,7 @@ fn toolbar_controls_stay_inside_the_window() {
     let toolbar: Vec<_> = rects
         .filter(|rect| rect.is_positive() && rect.bottom() < toolbar_bottom)
         .collect();
-    assert!(toolbar.len() > 20, "{toolbar:?}");
+    assert!(toolbar.len() >= 10, "{toolbar:?}");
     for rect in toolbar {
         assert!(rect.right() <= 1440.0, "{rect:?}");
     }

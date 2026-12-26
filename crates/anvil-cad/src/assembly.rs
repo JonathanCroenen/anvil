@@ -5,8 +5,9 @@ use crate::bindings::{Entry, define, script_class};
 use crate::geom::{Solid, rotation_xyz_deg};
 use crate::runtime::HostRef;
 use anvil_core::{
-    Assembly, AssemblyStep, BomItem, ColliderHint, JointDef, JointKind, Material,
+    Assembly, AssemblyStep, BomItem, ColliderHint, JointDef, JointKind, LoadCase, Material,
     MotionExpectation, ParamDef, ParamOverrides, Part, PartStats, Pose, PushDef, SimTestDef,
+    StressCaseDef, SupportMode,
 };
 use anyhow::{Result as AnyResult, bail, ensure};
 use glam::DQuat;
@@ -62,7 +63,14 @@ pub const ASSEMBLY_METHODS: &[Entry] = &[
     ),
     ("test(name, opts?)", add_test),
     ("bom(name, qty, { spec?, notes? }?)", add_bom),
-    ("step(title, { parts, instruction, hardware? })", add_step),
+    (
+        "step(title, { parts, instruction, hardware?, slide_dir? })",
+        add_step,
+    ),
+    (
+        "stress(name, { part, force_n, point_mm?, support?, description? })",
+        add_stress,
+    ),
 ];
 
 fn param<'js>(a: &Args<'js>) -> Result<Value<'js>> {
@@ -510,7 +518,7 @@ fn add_bom<'js>(a: &Args<'js>) -> Result<Value<'js>> {
 
 fn add_step<'js>(a: &Args<'js>) -> Result<Value<'js>> {
     let title = a.string(0, "title")?;
-    let keys = &["parts", "instruction", "hardware"];
+    let keys = &["parts", "instruction", "hardware", "slide_dir"];
     let o = a.opts(1, &format!("step({title:?})"), keys)?;
     if title.trim().is_empty() {
         return Err(o.error("`title` must not be empty"));
@@ -531,13 +539,51 @@ fn add_step<'js>(a: &Args<'js>) -> Result<Value<'js>> {
             return Err(o.error(format!("`hardware[{i}]` must not be empty")));
         }
     }
+    let slide_dir = f32_vec(&o, "slide_dir")?;
     let step = AssemblyStep {
         title,
         instruction,
         parts,
         hardware,
+        slide_dir,
     };
     a.host.assembly.borrow_mut().build_steps.push(step);
+    Ok(a.this.clone())
+}
+
+fn add_stress<'js>(a: &Args<'js>) -> Result<Value<'js>> {
+    let name = a.string(0, "name")?;
+    let keys = &["part", "force_n", "point_mm", "support", "description"];
+    let o = a.opts(1, &format!("stress({name:?})"), keys)?;
+    if name.trim().is_empty() {
+        return Err(o.error("`name` must not be empty"));
+    }
+    let part = o.require("part", o.string("part")?)?;
+    if part.trim().is_empty() {
+        return Err(o.error("`part` must not be empty"));
+    }
+    let force_n = o.require("force_n", f32_vec(&o, "force_n")?)?;
+    if force_n.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>() <= 1e-12 {
+        return Err(o.error("`force_n` must be a non-zero force vector"));
+    }
+    let point_mm = f32_vec(&o, "point_mm")?;
+    let support: SupportMode = o.choice("support")?.unwrap_or_default();
+    let description = o.string("description")?;
+    let case = StressCaseDef {
+        name,
+        description,
+        load: LoadCase {
+            part,
+            force_n,
+            point_mm,
+            support,
+        },
+    };
+    let mut assembly = a.host.assembly.borrow_mut();
+    if assembly.stress_cases.iter().any(|c| c.name == case.name) {
+        return Err(o.error("a stress case with this name already exists"));
+    }
+    assembly.stress_cases.push(case);
     Ok(a.this.clone())
 }
 
@@ -590,6 +636,9 @@ pub fn finish(mut assembly: Assembly, overrides: &ParamOverrides) -> AnyResult<A
         for part_name in &step.parts {
             require_part(format!("step({:?})", step.title), "part", part_name)?;
         }
+    }
+    for case in &assembly.stress_cases {
+        require_part(format!("stress({:?})", case.name), "part", &case.load.part)?;
     }
 
     let teeth = |name: &str| {

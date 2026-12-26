@@ -1003,3 +1003,52 @@ fn contact_compliance_is_not_a_jam_unless_the_joint_disables_contact() {
         assert_eq!(jammed, [(0, 2)], "{contact_mode:?}");
     }
 }
+
+#[test]
+fn freehand_gears_stay_still_until_grabbed_and_turn_in_sync() {
+    let mut base = part("base", box_mesh([-40.0, -30.0, 0.0], [80.0, 30.0, 5.0]));
+    base.fixed = true;
+    let drive = part("drive", box_mesh([-16.0, -16.0, 6.0], [16.0, 16.0, 14.0]));
+    let driven = part("driven", box_mesh([24.0, -24.0, 6.0], [72.0, 24.0, 14.0]));
+    let mut shaft_a = joint("shaft_a", JointKind::Revolute, "base", "drive");
+    shaft_a.anchor = [0.0, 0.0, 10.0];
+    shaft_a.axis = [0.0, 0.0, 1.0];
+    shaft_a.motor_velocity = Some(std::f32::consts::PI);
+    shaft_a.motor_max_force = Some(2.0);
+
+    let mut shaft_b = joint("shaft_b", JointKind::Revolute, "base", "driven");
+    shaft_b.anchor = [48.0, 0.0, 10.0];
+    shaft_b.axis = [0.0, 0.0, 1.0];
+
+    let mut mesh = joint("mesh", JointKind::Gear, "drive", "driven");
+    mesh.anchor = [16.0, 0.0, 10.0];
+    mesh.axis = [0.0, 0.0, 1.0];
+    mesh.gear_ratio = Some(-16.0 / 24.0);
+
+    let scene = assembly(vec![base, drive, driven], vec![shaft_a, shaft_b, mesh]);
+    let mut sim = run_live_stepper_with_motors(&scene, None, Some(mechanism_test()), false).unwrap();
+
+    // Without input, freehand gears remain stationary (motor is off).
+    for _ in 0..30 {
+        sim.step(1.0 / 60.0);
+    }
+    let idle = sim.motion_summaries();
+    assert!(
+        idle[1].total_rotation_deg < 0.5 && idle[2].total_rotation_deg < 0.5,
+        "idle gears moved: {idle:?}"
+    );
+
+    // Grabbing and pulling a point on the drive gear rotates BOTH gears in exact ratio!
+    let local_anchor = sim.world_to_local("drive", [14.0, 0.0, 10.0]).unwrap();
+    for _ in 0..45 {
+        assert!(sim.apply_spring_drag("drive", local_anchor, [10.0, 14.0, 10.0], 80.0, 1.0));
+        sim.step(1.0 / 60.0);
+    }
+    let moved = sim.motion_summaries();
+    assert!(moved[1].total_rotation_deg > 10.0, "drive didn't turn: {moved:?}");
+    let expected_driven = moved[1].total_rotation_deg * (16.0 / 24.0);
+    assert!(
+        (moved[2].total_rotation_deg - expected_driven).abs() < 3.0,
+        "driven gear out of sync: {moved:?}"
+    );
+}

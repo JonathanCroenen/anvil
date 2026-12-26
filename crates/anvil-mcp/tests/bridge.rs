@@ -104,7 +104,8 @@ impl Gui {
                 self.state.params = params;
             }
             (BridgeCommand::UpdateParams { params, .. }, _) => self.state.params.extend(params),
-            (BridgeCommand::SetSimResult { .. }, _) => {}
+            (BridgeCommand::SetSimResult { .. }, _)
+            | (BridgeCommand::SetStressResult { .. }, _) => {}
             (BridgeCommand::ClearAnnotations, _) => self.state.annotations.clear(),
         }
         BridgeResponse::Ok {
