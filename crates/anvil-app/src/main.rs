@@ -8,6 +8,7 @@ mod http;
 mod overlay;
 mod panels;
 mod placement;
+mod strength;
 
 use anyhow::Result;
 use clap::Parser;
@@ -104,6 +105,36 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 summary.out_path.display(),
                 summary.bytes
             );
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Commands::Stress(args)) => {
+            init_tracing(false);
+            let output = cli::run_stress(&args)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&output.report)?);
+            } else {
+                print!("{}", cli::format_stress_report(&output.report));
+                if let (Some(out), Some(bytes)) = (&args.out, output.heatmap_bytes) {
+                    println!("Heatmap -> {} ({bytes} bytes)", out.display());
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Commands::Guide(args)) => {
+            init_tracing(false);
+            let guide = cli::run_guide(&args)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&guide)?);
+            } else if let Some(out) = &args.out {
+                println!(
+                    "Build guide of `{}` ({} steps) -> {}",
+                    guide.assembly,
+                    guide.steps.len(),
+                    out.display()
+                );
+            } else {
+                print!("{}", guide.markdown);
+            }
             Ok(ExitCode::SUCCESS)
         }
     }

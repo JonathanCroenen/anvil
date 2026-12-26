@@ -1,12 +1,16 @@
 //! CLI argument definitions (`clap`) and headless subcommand runners.
 
+use crate::strength::{Safety, format_safety_factor};
 use anvil_core::{
-    Assembly, ContactMode, DEFAULT_BRIDGE_PORT, DEFAULT_PRINT_SPACING_MM, ExportFormat,
-    ExportLayout, ParamOverrides, PrintabilityReport, SimResult,
+    Assembly, AssemblyStep, BomItem, ContactMode, DEFAULT_BRIDGE_PORT, DEFAULT_PRINT_SPACING_MM,
+    ExportFormat, ExportLayout, LoadCase, ParamOverrides, PrintabilityReport, SimResult,
+    StressReport, SupportMode,
 };
 use anvil_render::{OffscreenRenderer, RenderOptions, SectionPlane, ViewPreset};
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
+use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -38,6 +42,13 @@ pub enum Commands {
     Check(CheckArgs),
     /// Export an assembly to binary STL or 3MF.
     Export(ExportArgs),
+    /// Estimate the stress in one part under a static load, and its safety factors in the plane of
+    /// the print layers and across them.
+    ///
+    /// Succeeds whenever the part could be analyzed, also when it is expected to fail.
+    Stress(StressArgs),
+    /// Generate the build guide: printed parts, hardware and assembly steps.
+    Guide(GuideArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -86,6 +97,21 @@ pub enum CliView {
     Top,
     Bottom,
     Sheet,
+}
+
+impl From<CliView> for ViewPreset {
+    /// Single view that stands for `view`, which is the first one of a sheet.
+    fn from(view: CliView) -> Self {
+        match view {
+            CliView::Iso | CliView::Sheet => ViewPreset::Iso,
+            CliView::Front => ViewPreset::Front,
+            CliView::Back => ViewPreset::Back,
+            CliView::Left => ViewPreset::Left,
+            CliView::Right => ViewPreset::Right,
+            CliView::Top => ViewPreset::Top,
+            CliView::Bottom => ViewPreset::Bottom,
+        }
+    }
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +181,36 @@ impl From<CliExportLayout> for ExportLayout {
         match layout {
             CliExportLayout::Assembled => ExportLayout::Assembled,
             CliExportLayout::Print => ExportLayout::Print,
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+#[value(rename_all = "snake_case")]
+pub enum CliSupport {
+    /// The joint that holds the part, or else its lowest face.
+    Auto,
+    /// Lowest face, resting on the bed or desk.
+    BedContact,
+    MinX,
+    MaxX,
+    MinY,
+    MaxY,
+    MinZ,
+    MaxZ,
+}
+
+impl From<CliSupport> for SupportMode {
+    fn from(support: CliSupport) -> Self {
+        match support {
+            CliSupport::Auto => SupportMode::Auto,
+            CliSupport::BedContact => SupportMode::BedContact,
+            CliSupport::MinX => SupportMode::MinX,
+            CliSupport::MaxX => SupportMode::MaxX,
+            CliSupport::MinY => SupportMode::MinY,
+            CliSupport::MaxY => SupportMode::MaxY,
+            CliSupport::MinZ => SupportMode::MinZ,
+            CliSupport::MaxZ => SupportMode::MaxZ,
         }
     }
 }
@@ -271,6 +327,54 @@ pub struct ExportArgs {
     pub params: Vec<(String, f64)>,
 }
 
+#[derive(Args, Debug, Clone)]
+pub struct StressArgs {
+    /// Path to the `.js` CAD script.
+    pub file: PathBuf,
+    /// Name of the part to analyze.
+    #[arg(long)]
+    pub part: String,
+    /// Force on the part `X,Y,Z` in N, in world directions.
+    #[arg(long, value_name = "X,Y,Z", allow_hyphen_values = true, value_parser = parse_vec3)]
+    pub force: [f32; 3],
+    /// Where the force acts `X,Y,Z` in world mm (defaults to the end opposite the support).
+    #[arg(long, value_name = "X,Y,Z", allow_hyphen_values = true, value_parser = parse_vec3)]
+    pub point: Option<[f32; 3]>,
+    /// Where the part is held.
+    #[arg(long, value_enum, default_value_t = CliSupport::Auto)]
+    pub support: CliSupport,
+    /// Render the assembly to this PNG file, with the part colored by stress.
+    #[arg(long, value_name = "HEATMAP.png")]
+    pub out: Option<PathBuf>,
+    /// Camera preset of the heatmap, or `sheet` for a 2x2 contact sheet.
+    #[arg(long, value_enum, default_value_t = CliView::Iso)]
+    pub view: CliView,
+    /// Use an orthographic (parallel) projection for the heatmap instead of perspective.
+    #[arg(long = "ortho")]
+    pub orthographic: bool,
+    /// Print the full [`StressReport`] as JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Override a script parameter (`key=value`). Repeatable.
+    #[arg(long = "param", value_parser = parse_param_override, action = ArgAction::Append)]
+    pub params: Vec<(String, f64)>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct GuideArgs {
+    /// Path to the `.js` CAD script.
+    pub file: PathBuf,
+    /// Write the guide to this Markdown file instead of printing it.
+    #[arg(long, value_name = "GUIDE.md")]
+    pub out: Option<PathBuf>,
+    /// Print the hardware, the steps and the Markdown text as JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Override a script parameter (`key=value`). Repeatable.
+    #[arg(long = "param", value_parser = parse_param_override, action = ArgAction::Append)]
+    pub params: Vec<(String, f64)>,
+}
+
 pub fn parse_param_override(raw: &str) -> Result<(String, f64), String> {
     let (key, val) = raw
         .split_once('=')
@@ -307,6 +411,16 @@ pub fn parse_bed_size(raw: &str) -> Result<[f32; 3], String> {
         dims[i] = v;
     }
     Ok(dims)
+}
+
+fn parse_vec3(raw: &str) -> Result<[f32; 3], String> {
+    let invalid = || format!("expected three finite numbers `X,Y,Z` (e.g. `0,-10,0`), got `{raw}`");
+    let numbers: Vec<f32> = raw
+        .split(',')
+        .map(parse_finite)
+        .collect::<Result<_, _>>()
+        .map_err(|_| invalid())?;
+    numbers.try_into().map_err(|_| invalid())
 }
 
 fn parse_finite(raw: &str) -> Result<f32, String> {
@@ -393,17 +507,7 @@ pub fn run_render(args: &RenderArgs) -> Result<RenderOutputSummary> {
         let center = assembly.bounds().center()[axis.index()];
         SectionPlane::new(axis.unit_vec(), args.section_offset.unwrap_or(center))
     });
-    let view_preset = match args.view {
-        CliView::Iso | CliView::Sheet => ViewPreset::Iso,
-        CliView::Front => ViewPreset::Front,
-        CliView::Back => ViewPreset::Back,
-        CliView::Left => ViewPreset::Left,
-        CliView::Right => ViewPreset::Right,
-        CliView::Top => ViewPreset::Top,
-        CliView::Bottom => ViewPreset::Bottom,
-    };
     let opts = RenderOptions {
-        view: view_preset,
         width: args.width,
         height: args.height,
         section_plane,
@@ -416,26 +520,44 @@ pub fn run_render(args: &RenderArgs) -> Result<RenderOutputSummary> {
         ..RenderOptions::default()
     };
 
-    let renderer = OffscreenRenderer::new();
-    let png_bytes = if args.view == CliView::Sheet {
-        renderer.render_contact_sheet(&assembly, &ViewPreset::CONTACT_SHEET, &opts)?
-    } else {
-        renderer.render_png(&assembly, &opts)?
-    };
-
-    if let Some(parent) = args.out.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&args.out, &png_bytes)
-        .with_context(|| format!("failed writing PNG to {}", args.out.display()))?;
-
+    let bytes = render_to_file(&assembly, args.view, opts, &args.out)?;
     Ok(RenderOutputSummary {
-        bytes: png_bytes.len(),
+        bytes,
         assembly_name: assembly.name,
         out_path: args.out.clone(),
     })
+}
+
+/// Renders `view` of an assembly to a PNG file and returns its size in bytes.
+fn render_to_file(
+    assembly: &Assembly,
+    view: CliView,
+    opts: RenderOptions,
+    out: &Path,
+) -> Result<usize> {
+    let opts = RenderOptions {
+        view: view.into(),
+        ..opts
+    };
+    let renderer = OffscreenRenderer::new();
+    let png = if view == CliView::Sheet {
+        renderer.render_contact_sheet(assembly, &ViewPreset::CONTACT_SHEET, &opts)?
+    } else {
+        renderer.render_png(assembly, &opts)?
+    };
+    write_file(out, &png)?;
+    Ok(png.len())
+}
+
+/// Writes a file, creating the directories that lead to it.
+pub fn write_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
+    let create_parent = || match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => std::fs::create_dir_all(parent),
+        _ => Ok(()),
+    };
+    create_parent()
+        .and_then(|()| std::fs::write(path, contents))
+        .with_context(|| format!("failed writing {}", path.display()))
 }
 
 pub fn run_sim(args: &SimArgs) -> Result<SimResult> {
@@ -511,6 +633,122 @@ pub fn run_export(args: &ExportArgs) -> Result<ExportOutputSummary> {
         assembly_name: assembly.name,
         out_path: args.out.clone(),
     })
+}
+
+#[derive(Debug, Clone)]
+pub struct StressOutput {
+    pub report: StressReport,
+    /// Size in bytes of the heatmap written to `--out`.
+    pub heatmap_bytes: Option<usize>,
+}
+
+pub fn run_stress(args: &StressArgs) -> Result<StressOutput> {
+    let assembly = load_and_evaluate(&args.file, &args.params)?;
+    let load = LoadCase {
+        part: args.part.clone(),
+        force_n: args.force,
+        point_mm: args.point,
+        support: args.support.into(),
+    };
+    let analysis = anvil_sim::analyze_stress(&assembly, &load)?;
+    let heatmap_bytes = match &args.out {
+        Some(out) => {
+            let severity = BTreeMap::from([(load.part, analysis.severity_per_triangle)]);
+            let opts = RenderOptions {
+                width: 1024,
+                height: 768,
+                orthographic: args.orthographic,
+                stress_heatmap: Some(severity),
+                ..RenderOptions::default()
+            };
+            Some(render_to_file(&assembly, args.view, opts, out)?)
+        }
+        None => None,
+    };
+    Ok(StressOutput {
+        report: analysis.report,
+        heatmap_bytes,
+    })
+}
+
+/// Everything needed to build an assembly, as printed by `anvil guide --json`.
+#[derive(Debug, Clone, Serialize)]
+pub struct BuildGuide {
+    pub assembly: String,
+    pub bom: Vec<BomItem>,
+    pub steps: Vec<AssemblyStep>,
+    pub markdown: String,
+}
+
+pub fn run_guide(args: &GuideArgs) -> Result<BuildGuide> {
+    let assembly = load_and_evaluate(&args.file, &args.params)?;
+    let guide = BuildGuide {
+        steps: assembly.effective_build_steps(),
+        markdown: assembly.build_guide_markdown(),
+        assembly: assembly.name,
+        bom: assembly.bom,
+    };
+    if let Some(out) = &args.out {
+        write_file(out, &guide.markdown)?;
+    }
+    Ok(guide)
+}
+
+pub fn format_stress_report(report: &StressReport) -> String {
+    let point = |[x, y, z]: [f32; 3]| format!("({x:.1}, {y:.1}, {z:.1})");
+    let mut out = String::new();
+    let weakest = report.safety_factor.min(report.layer_safety_factor);
+    let badge = match Safety::of(weakest) {
+        Safety::Safe => "SAFE",
+        Safety::Marginal => "MARGINAL",
+        Safety::Failing => "FAILS",
+    };
+    let _ = writeln!(
+        out,
+        "[{badge}] `{}` ({}, {:.0}% infill) under {} N",
+        report.part,
+        report.material,
+        report.infill * 100.0,
+        point(report.force_n)
+    );
+    let _ = writeln!(
+        out,
+        "  Load at {} mm, held at {} mm",
+        point(report.load_point_mm),
+        point(report.support_point_mm)
+    );
+    for (name, stress, strength, factor) in [
+        (
+            "Peak von Mises stress",
+            report.max_stress_mpa,
+            report.effective_yield_mpa,
+            report.safety_factor,
+        ),
+        (
+            "Peak Z-layer peel",
+            report.max_layer_peel_mpa,
+            report.effective_layer_yield_mpa,
+            report.layer_safety_factor,
+        ),
+    ] {
+        let _ = writeln!(
+            out,
+            "  {name}: {stress:.2} of {strength:.1} MPa, safety factor {}",
+            format_safety_factor(factor)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  Critical point: {} mm",
+        point(report.critical_point_mm)
+    );
+    if !report.warnings.is_empty() {
+        let _ = writeln!(out, "Warnings ({}):", report.warnings.len());
+        for warning in &report.warnings {
+            let _ = writeln!(out, "  ! {warning}");
+        }
+    }
+    out
 }
 
 pub fn format_sim_summary(result: &SimResult) -> String {
@@ -821,6 +1059,57 @@ mod tests {
                     resolve_export_format(&args.out, args.format).unwrap(),
                     ExportFormat::ThreeMf
                 );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // stress with negative components
+        let cli = Cli::try_parse_from([
+            "anvil",
+            "stress",
+            "stand.js",
+            "--part",
+            "stand",
+            "--force",
+            "-1.5,-10,0",
+            "--point",
+            "-4, 0, 30",
+            "--support",
+            "min_x",
+            "--out",
+            "heat.png",
+            "--view",
+            "right",
+            "--ortho",
+            "--json",
+            "--param",
+            "width=80",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Stress(args)) => {
+                assert_eq!(args.part, "stand");
+                assert_eq!(args.force, [-1.5, -10.0, 0.0]);
+                assert_eq!(args.point, Some([-4.0, 0.0, 30.0]));
+                assert_eq!(args.support, CliSupport::MinX);
+                assert_eq!(args.out.as_deref(), Some(Path::new("heat.png")));
+                assert_eq!(args.view, CliView::Right);
+                assert!(args.orthographic && args.json);
+                assert_eq!(args.params, vec![("width".into(), 80.0)]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // guide
+        let cli = Cli::try_parse_from([
+            "anvil", "guide", "stand.js", "--out", "GUIDE.md", "--json", "--param", "width=80",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Guide(args)) => {
+                assert_eq!(args.out.as_deref(), Some(Path::new("GUIDE.md")));
+                assert!(args.json);
+                assert_eq!(args.params, vec![("width".into(), 80.0)]);
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -1313,6 +1602,192 @@ mod tests {
         let w = u32::from_be_bytes(png[16..20].try_into().unwrap());
         let h = u32::from_be_bytes(png[20..24].try_into().unwrap());
         assert_eq!((w, h), (256, 256));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn stress_args(args: &[&str]) -> Result<StressArgs, String> {
+        let cli = Cli::try_parse_from(["anvil", "stress"].iter().chain(args));
+        match cli.map_err(|err| err.to_string())?.command {
+            Some(Commands::Stress(args)) => Ok(args),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// Writes a cantilever that sticks out of a wall along X, and returns its path.
+    fn write_beam(dir: &Path) -> String {
+        let file = dir.join("beam.js");
+        let script = r#"
+            const len = param("len", 60, { min: 20, max: 200 });
+            assembly("bracket")
+              .part("beam", box(len, 10, 10), { material: "PLA", infill: 1.0 })
+              .part("foot", box(10, 10, 10).translate(0, 30, 0))
+              .bom("M4x16 bolt", 2, { spec: "ISO 4762" })
+              .step("Bolt the beam", { parts: ["beam"], instruction: "Tighten both bolts." })
+              .step("Place the foot", { parts: ["foot"], instruction: "Slide it under." });"#;
+        std::fs::write(&file, script).unwrap();
+        file.to_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn stress_reads_every_support_and_needs_a_part_and_a_force() {
+        for (name, mode) in [
+            ("auto", SupportMode::Auto),
+            ("bed_contact", SupportMode::BedContact),
+            ("min_x", SupportMode::MinX),
+            ("max_x", SupportMode::MaxX),
+            ("min_y", SupportMode::MinY),
+            ("max_y", SupportMode::MaxY),
+            ("min_z", SupportMode::MinZ),
+            ("max_z", SupportMode::MaxZ),
+        ] {
+            let args = ["a.js", "--part", "p", "--force", "0,0,-1", "--support", name];
+            let support = stress_args(&args).unwrap().support;
+            assert_eq!(SupportMode::from(support), mode, "{name}");
+        }
+        let defaults = stress_args(&["a.js", "--part", "p", "--force", "0,0,-1"]).unwrap();
+        assert_eq!(defaults.support, CliSupport::Auto);
+        assert_eq!(defaults.view, CliView::Iso);
+        assert!(defaults.point.is_none() && defaults.out.is_none());
+
+        assert!(stress_args(&["a.js", "--part", "p"]).is_err());
+        assert!(stress_args(&["a.js", "--force", "0,0,-1"]).is_err());
+        for vector in ["", "1", "1,2", "1,2,3,4", "1,x,3", "1,,3", "NaN,0,0", "0,inf,0"] {
+            let error = stress_args(&["a.js", "--part", "p", "--force", vector]).unwrap_err();
+            assert!(error.contains("--force"), "{vector}: {error}");
+            assert!(error.contains("three finite numbers"), "{vector}: {error}");
+            let args = ["a.js", "--part", "p", "--force", "0,0,-1", "--point", vector];
+            let error = stress_args(&args).unwrap_err();
+            assert!(error.contains("--point"), "{vector}: {error}");
+        }
+    }
+
+    #[test]
+    fn stress_reports_the_load_and_colors_the_heatmap() {
+        let dir = temp_dir("stress");
+        let beam = write_beam(&dir);
+        let run = |extra: &[&str]| {
+            let args = [&beam, "--part", "beam", "--support", "min_x"];
+            run_stress(&stress_args(&[&args, extra].concat()).unwrap())
+        };
+
+        let light = run(&["--force", "0,0,-5"]).unwrap();
+        assert_eq!(light.heatmap_bytes, None);
+        let report = &light.report;
+        assert_eq!(report.part, "beam");
+        assert_eq!(report.force_n, [0.0, 0.0, -5.0]);
+        // Bending stress at the wall, 6 F L / (b h^2), for the 60 mm lever.
+        assert!((report.max_stress_mpa - 1.8).abs() < 0.2, "{report:?}");
+        assert!(report.critical_point_mm[0] < 5.0, "{report:?}");
+        assert!(format_stress_report(report).starts_with("[SAFE] `beam` (PLA, 100% infill)"));
+
+        let ratio = |other: &StressOutput| other.report.max_stress_mpa / report.max_stress_mpa;
+        let longer = run(&["--force", "0,0,-5", "--param", "len=120"]).unwrap();
+        assert!((ratio(&longer) - 2.0).abs() < 0.1, "{longer:?}");
+        let halfway = run(&["--force", "0,0,-5", "--point", "30,5,5"]).unwrap();
+        assert!((ratio(&halfway) - 0.5).abs() < 0.05, "{halfway:?}");
+
+        let out = dir.join("new/folder/heat.png");
+        let heatmap = |force: &str, extra: &[&str]| {
+            let args = ["--force", force, "--out", out.to_str().unwrap()];
+            let output = run(&[&args, extra].concat()).unwrap();
+            let png = std::fs::read(&out).unwrap();
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert_eq!(output.heatmap_bytes, Some(png.len()));
+            png
+        };
+        let iso = heatmap("0,0,-5", &[]);
+        assert_ne!(iso, heatmap("0,0,-100", &[]), "a heavier load shows");
+        assert_ne!(iso, heatmap("0,0,-5", &["--ortho"]));
+        assert_ne!(iso, heatmap("0,0,-5", &["--view", "front"]));
+        assert_ne!(iso, heatmap("0,0,-5", &["--view", "sheet"]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stress_explains_loads_it_cannot_analyze() {
+        let dir = temp_dir("stress_errors");
+        let beam = write_beam(&dir);
+        let out = dir.join("heat.png");
+        let error = |part: &str, force: &str, extra: &[&str]| {
+            let out = out.to_str().unwrap();
+            let args = [&beam, "--part", part, "--force", force, "--out", out];
+            let args = stress_args(&[&args, extra].concat()).unwrap();
+            format!("{:#}", run_stress(&args).unwrap_err())
+        };
+        let unknown = error("lid", "0,0,-5", &[]);
+        for name in ["lid", "beam", "foot"] {
+            assert!(unknown.contains(name), "{unknown}");
+        }
+        let zero = error("beam", "0,0,0", &[]);
+        assert!(zero.contains("other than zero"), "{zero}");
+        let param = error("beam", "0,0,-5", &["--param", "lenght=80"]);
+        assert!(param.contains("lenght"), "{param}");
+        assert!(!out.exists(), "nothing is written for a failed analysis");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stress_badge_follows_the_weakest_safety_factor() {
+        let dir = temp_dir("stress_badge");
+        let args = [&write_beam(&dir), "--part", "beam", "--force", "0,0,-5"];
+        let report = run_stress(&stress_args(&args).unwrap()).unwrap().report;
+        let text = |in_plane: f32, layers: f32, warnings: &[&str]| {
+            format_stress_report(&StressReport {
+                safety_factor: in_plane,
+                layer_safety_factor: layers,
+                warnings: warnings.iter().map(|&w| w.to_owned()).collect(),
+                ..report.clone()
+            })
+        };
+        assert!(text(1.5, 2.0, &[]).starts_with("[SAFE]"));
+        assert!(text(1.4, 2.0, &[]).starts_with("[MARGINAL]"));
+        assert!(text(2.0, 1.0, &[]).starts_with("[MARGINAL]"));
+        assert!(text(2.0, 0.9, &[]).starts_with("[FAILS]"));
+        assert!(!text(2.0, 2.0, &[]).contains("Warnings"));
+        let warned = text(2.0, 0.9, &["may split", "too thin"]);
+        assert!(warned.ends_with("Warnings (2):\n  ! may split\n  ! too thin\n"), "{warned}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guide_lists_hardware_and_steps() {
+        let dir = temp_dir("guide");
+        let guide_of = |args: &[&str]| {
+            let cli = Cli::try_parse_from(["anvil", "guide"].iter().chain(args)).unwrap();
+            match cli.command {
+                Some(Commands::Guide(args)) => run_guide(&args),
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        let titles = |guide: &BuildGuide| -> Vec<String> {
+            guide.steps.iter().map(|step| step.title.clone()).collect()
+        };
+
+        let beam = write_beam(&dir);
+        let out = dir.join("new/folder/GUIDE.md");
+        let guide = guide_of(&[&beam, "--out", out.to_str().unwrap()]).unwrap();
+        assert_eq!(guide.assembly, "bracket");
+        assert_eq!((guide.bom[0].name.as_str(), guide.bom[0].qty), ("M4x16 bolt", 2));
+        assert_eq!(titles(&guide), ["Bolt the beam", "Place the foot"]);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), guide.markdown);
+        for text in ["bracket", "60.0 × 10.0 × 10.0", "M4x16 bolt", "Tighten both bolts."] {
+            assert!(guide.markdown.contains(text), "{text}: {}", guide.markdown);
+        }
+
+        let longer = guide_of(&[&beam, "--param", "len=80"]).unwrap();
+        assert!(longer.markdown.contains("80.0 × 10.0 × 10.0"));
+        assert!(guide_of(&[&beam, "--param", "lenght=80"]).is_err());
+        assert!(guide_of(&[&beam, "--out", dir.to_str().unwrap()]).is_err());
+
+        // Steps are derived for a script that declares none.
+        let gears = example_path("meshing_gears.js");
+        let derived = guide_of(&[gears.to_str().unwrap()]).unwrap();
+        assert_eq!(derived.steps.len(), 3);
+        assert!(derived.bom.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

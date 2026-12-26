@@ -10,6 +10,14 @@ use eframe::egui::{self, Color32, RichText, Sense, Vec2};
 use glam::Vec3;
 use std::path::PathBuf;
 
+mod build;
+mod stress;
+
+const GREEN: Color32 = Color32::from_rgb(74, 222, 128);
+const AMBER: Color32 = Color32::from_rgb(251, 191, 36);
+const RED: Color32 = Color32::from_rgb(248, 113, 113);
+const MUTED: Color32 = Color32::from_rgb(148, 163, 184);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeftTab {
     Parameters,
@@ -21,6 +29,8 @@ pub enum LeftTab {
 pub enum RightTab {
     Physics,
     Printability,
+    Stress,
+    BuildIt,
     Tools,
 }
 
@@ -71,6 +81,9 @@ pub enum FileDialogState {
         include_payloads: bool,
         layout: ExportLayout,
     },
+    ExportGuide {
+        path: String,
+    },
 }
 
 impl AnvilApp {
@@ -90,7 +103,23 @@ impl AnvilApp {
             ui.toggle_value(&mut self.left_panel_open, "Left")
                 .on_hover_text("Toggle Parameters / Script / Parts panel");
             ui.toggle_value(&mut self.right_panel_open, "Right")
-                .on_hover_text("Toggle Physics / Printability / Tools panel");
+                .on_hover_text("Toggle Physics / Printability / Stress / Build It / Tools panel");
+            ui.separator();
+
+            if ui
+                .add_enabled(self.history.can_undo(), egui::Button::new("Undo"))
+                .on_hover_text("Undo the last change of the design (Ctrl+Z)")
+                .clicked()
+            {
+                self.undo();
+            }
+            if ui
+                .add_enabled(self.history.can_redo(), egui::Button::new("Redo"))
+                .on_hover_text("Redo the change that was undone last (Ctrl+Shift+Z or Ctrl+Y)")
+                .clicked()
+            {
+                self.redo();
+            }
             ui.separator();
 
             // Built-in examples switcher
@@ -180,6 +209,11 @@ impl AnvilApp {
                 self.render_options.overhang_angle_deg = self.print_overhang_deg;
             }
 
+            // A slider does not wrap on its own, and belongs on the same row as its label.
+            let explode_width = 60.0 + ui.spacing().slider_width;
+            if ui.available_size_before_wrap().x < explode_width {
+                ui.end_row();
+            }
             ui.label("Explode");
             ui.add(
                 egui::Slider::new(&mut self.render_options.explode_factor, 0.0..=1.0)
@@ -323,6 +357,10 @@ impl AnvilApp {
 
         let param_defs = self.assembly.params.clone();
         let mut edits: Vec<(&str, Option<f64>)> = Vec::new();
+        // The parameter whose value is being dragged or typed.
+        let mut gesture: Option<&str> = None;
+        let mut dragging = false;
+        let typing = ui.ctx().text_edit_focused();
 
         egui::ScrollArea::vertical()
             .id_salt("params_scroll")
@@ -392,6 +430,13 @@ impl AnvilApp {
                         response.clone().on_hover_text(desc);
                     }
 
+                    dragging |= response.dragged();
+                    if response.dragged()
+                        || response.drag_stopped()
+                        || (typing && response.changed())
+                    {
+                        gesture = Some(&def.name);
+                    }
                     if response.changed() {
                         edits.push((&def.name, Some(val)));
                     }
@@ -400,7 +445,7 @@ impl AnvilApp {
             });
 
         if !edits.is_empty() {
-            self.edit_params(|params| {
+            self.edit_params_during(gesture, |params| {
                 for &(name, value) in &edits {
                     match value {
                         Some(value) => params.insert(name.to_owned(), value),
@@ -408,6 +453,9 @@ impl AnvilApp {
                     };
                 }
             });
+        }
+        if !(dragging || typing) {
+            self.end_param_gesture();
         }
     }
 
@@ -612,9 +660,11 @@ impl AnvilApp {
     }
 
     pub(crate) fn draw_right_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.right_tab, RightTab::Physics, "Physics");
             ui.selectable_value(&mut self.right_tab, RightTab::Printability, "Printability");
+            ui.selectable_value(&mut self.right_tab, RightTab::Stress, "Stress");
+            ui.selectable_value(&mut self.right_tab, RightTab::BuildIt, "Build It");
             ui.selectable_value(&mut self.right_tab, RightTab::Tools, "Tools");
         });
         ui.separator();
@@ -622,6 +672,8 @@ impl AnvilApp {
         match self.right_tab {
             RightTab::Physics => self.draw_physics_tab(ui),
             RightTab::Printability => self.draw_printability_tab(ui),
+            RightTab::Stress => self.draw_stress_tab(ui),
+            RightTab::BuildIt => self.draw_build_tab(ui),
             RightTab::Tools => self.draw_tools_tab(ui),
         }
     }
@@ -968,13 +1020,9 @@ impl AnvilApp {
                     ui.add_space(6.0);
                     ui.separator();
                     if outdated {
-                        ui.label(
-                            RichText::new(
-                                "OUTDATED: the design or settings changed. Analyze again.",
-                            )
-                            .small()
-                            .strong()
-                            .color(Color32::from_rgb(251, 191, 36)),
+                        draw_outdated_label(
+                            ui,
+                            "OUTDATED: the design or settings changed. Analyze again.",
                         );
                     }
 
@@ -1081,6 +1129,7 @@ impl AnvilApp {
                 ViewportTool::Measure,
                 ViewportTool::Annotate,
                 ViewportTool::Poke,
+                ViewportTool::Grab,
             ] {
                 ui.selectable_value(&mut self.active_tool, tool, tool.label());
             }
@@ -1099,6 +1148,7 @@ impl AnvilApp {
                 ViewportTool::Measure => self.draw_measure_tool_ui(ui),
                 ViewportTool::Annotate => self.draw_annotate_tool_ui(ui),
                 ViewportTool::Poke => self.draw_poke_tool_ui(ui),
+                ViewportTool::Grab => self.draw_grab_tool_ui(ui),
             });
     }
 
@@ -1276,6 +1326,26 @@ impl AnvilApp {
             ui.add_space(4.0);
             ui.label(RichText::new(msg).small().color(Color32::from_rgb(134, 239, 172)));
         }
+        self.draw_reset_physics_button(ui);
+    }
+
+    fn draw_grab_tool_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new(
+                "Dragging a dynamic part starts live physics and pulls the part along by a \
+                 spring. Dragging anything else turns the view.",
+            )
+            .small()
+            .color(MUTED),
+        );
+        if let Some(grab) = &self.active_grab {
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("Holding `{}`", grab.part)).small().color(GREEN));
+        }
+        self.draw_reset_physics_button(ui);
+    }
+
+    fn draw_reset_physics_button(&mut self, ui: &mut egui::Ui) {
         if self.live_sim.is_some() {
             ui.add_space(4.0);
             if ui.button("Reset Physics").clicked() {
@@ -1369,6 +1439,25 @@ impl AnvilApp {
                         });
                     });
             }
+            FileDialogState::ExportGuide { path } => {
+                egui::Window::new("Export Build Guide (Markdown)")
+                    .collapsible(false)
+                    .resizable(false)
+                    .open(&mut keep_open)
+                    .show(ctx, |ui| {
+                        ui.label("Output `.md` path:");
+                        ui.add(egui::TextEdit::singleline(path).desired_width(360.0));
+                        draw_dialog_error(ui, error);
+                        ui.horizontal(|ui| {
+                            if ui.button("Export").clicked() {
+                                action = Some(DialogAction::Submit);
+                            }
+                            if ui.button("Cancel").clicked() {
+                                action = Some(DialogAction::Close);
+                            }
+                        });
+                    });
+            }
         }
 
         match action {
@@ -1389,6 +1478,7 @@ impl AnvilApp {
                 include_payloads,
                 layout,
             } => self.export_to_path(&user_path(path), *format, *include_payloads, *layout),
+            FileDialogState::ExportGuide { path } => self.export_build_guide(&user_path(path)),
         };
         match result {
             Ok(message) => self.set_status(message, false),
@@ -1426,7 +1516,12 @@ fn draw_dialog_error(ui: &mut egui::Ui, error: Option<&str>) {
     }
 }
 
-/// Lists messages of a simulation under a title, or nothing if there are none.
+/// Warns that a report was made from another design or other settings than the current ones.
+fn draw_outdated_label(ui: &mut egui::Ui, message: &str) {
+    ui.label(RichText::new(message).small().strong().color(AMBER));
+}
+
+/// Lists messages under a title, or nothing if there are none.
 fn draw_messages(ui: &mut egui::Ui, title: &str, messages: &[String], color: Color32) {
     if messages.is_empty() {
         return;

@@ -16,6 +16,7 @@ pub enum ViewportTool {
     Measure,
     Annotate,
     Poke,
+    Grab,
 }
 
 impl ViewportTool {
@@ -25,6 +26,7 @@ impl ViewportTool {
             Self::Measure => "Measure",
             Self::Annotate => "Annotate",
             Self::Poke => "Poke",
+            Self::Grab => "Grab",
         }
     }
 
@@ -34,6 +36,7 @@ impl ViewportTool {
             Self::Measure => "Click two 3D points to measure distance & deltas",
             Self::Annotate => "Click a surface to place a pin for MCP agents",
             Self::Poke => "Click a movable part to apply a live physics poke",
+            Self::Grab => "Drag a movable part to pull it through live physics",
         }
     }
 }
@@ -51,6 +54,8 @@ pub struct OverlayData<'a> {
     pub measure_b: Option<&'a PickHit>,
     pub annotations: &'a [Annotation],
     pub pending_annotation: Option<&'a PickHit>,
+    /// Point of a part that the user drags, and where it is pulled to, as drawn.
+    pub grab_tether: Option<[Vec3; 2]>,
     pub hover_part: Option<&'a str>,
     pub eval_error: Option<&'a str>,
     pub status_message: Option<(&'a str, bool)>,
@@ -176,7 +181,15 @@ pub fn draw_viewport_overlay(ui: &egui::Ui, data: &OverlayData<'_>) {
         }
     }
 
-    // 5. Bottom-left subtle HUD
+    // 5. Spring between a dragged part and the pointer
+    if let Some([Some(held), Some(target)]) = data
+        .grab_tether
+        .map(|ends| ends.map(|p| project_world_to_screen(p, vp, data.rect)))
+    {
+        draw_tether(&painter, held, target);
+    }
+
+    // 6. Bottom-left subtle HUD
     draw_hud(&painter, data);
 }
 
@@ -195,6 +208,16 @@ fn preview_text(text: &str) -> String {
     }
     let start: String = text.chars().take(MAX_PREVIEW_CHARS - 3).collect();
     format!("{start}...")
+}
+
+fn draw_tether(painter: &egui::Painter, held: Pos2, target: Pos2) {
+    let orange = Color32::from_rgb(251, 146, 60);
+    let shade = Color32::from_rgba_unmultiplied(15, 23, 42, 170);
+    painter.line_segment([held, target], Stroke::new(4.5, shade));
+    painter.line_segment([held, target], Stroke::new(2.0, orange));
+    painter.circle_stroke(target, 5.0, Stroke::new(2.0, orange));
+    painter.circle_filled(held, 5.0, orange);
+    painter.circle_stroke(held, 5.0, Stroke::new(1.5, Color32::WHITE));
 }
 
 fn draw_pin_badge(painter: &egui::Painter, pos: Pos2, text: &str, fill: Color32, fg: Color32) {

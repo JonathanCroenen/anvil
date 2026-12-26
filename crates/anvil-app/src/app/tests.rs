@@ -8,6 +8,11 @@ use anvil_render::pick_visible_surface;
 use eframe::egui::{Color32, Pos2, Shape};
 use std::collections::BTreeMap;
 
+mod build_preview;
+mod grab;
+mod history;
+mod stress;
+
 /// Parameters whose values are off their step grid, have no step, or have no range.
 const OFF_GRID_JS: &str = r#"
     const w = param("w", 20.3, { min: 10, max: 50, step: 1 });
@@ -79,19 +84,9 @@ impl Gui {
 
     /// Everything that is drawn once the layout has settled.
     fn shapes(&mut self) -> Vec<Shape> {
-        fn flatten(shape: Shape, all: &mut Vec<Shape>) {
-            match shape {
-                Shape::Vec(shapes) => shapes.into_iter().for_each(|s| flatten(s, all)),
-                shape => all.push(shape),
-            }
-        }
         self.frame();
         self.frame();
-        let mut all = Vec::new();
-        for clipped in self.frame().shapes {
-            flatten(clipped.shape, &mut all);
-        }
-        all
+        flat_shapes(self.frame())
     }
 
     /// The texts on screen with their colors and centers.
@@ -130,17 +125,50 @@ impl Gui {
             .0
     }
 
+    fn move_to(&mut self, pos: Pos2) -> egui::FullOutput {
+        self.frame_with(vec![egui::Event::PointerMoved(pos)])
+    }
+
+    /// Presses or releases the primary button.
+    fn button(&mut self, pos: Pos2, pressed: bool) {
+        self.frame_with(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }]);
+    }
+
     /// Clicks with the pointer on the screen.
     fn click_at(&mut self, pos: Pos2) {
-        self.frame_with(vec![egui::Event::PointerMoved(pos)]);
+        self.move_to(pos);
+        self.button(pos, true);
+        self.button(pos, false);
+    }
+
+    /// Holds exactly these modifier keys from now on.
+    fn hold_keys(&mut self, modifiers: egui::Modifiers) {
+        self.frame_with(vec![egui::Event::ModifiersChanged(modifiers)]);
+    }
+
+    /// Presses a key together with `modifiers`.
+    fn press(&mut self, modifiers: egui::Modifiers, key: egui::Key) {
+        self.hold_keys(modifiers);
         for pressed in [true, false] {
-            self.frame_with(vec![egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
+            self.frame_with(vec![egui::Event::Key {
+                key,
+                physical_key: None,
                 pressed,
-                modifiers: egui::Modifiers::default(),
+                repeat: false,
+                modifiers,
             }]);
         }
+        self.hold_keys(egui::Modifiers::default());
+    }
+
+    /// Whether some text on screen contains `part`.
+    fn shows_text(&mut self, part: &str) -> bool {
+        self.texts().iter().any(|(text, ..)| text.contains(part))
     }
 
     /// Clicks the only widget with this text.
@@ -221,6 +249,20 @@ impl Gui {
             expected.parts[0].stats.size_mm
         );
     }
+}
+
+fn flat_shapes(output: egui::FullOutput) -> Vec<Shape> {
+    fn flatten(shape: Shape, all: &mut Vec<Shape>) {
+        match shape {
+            Shape::Vec(shapes) => shapes.into_iter().for_each(|s| flatten(s, all)),
+            shape => all.push(shape),
+        }
+    }
+    let mut all = Vec::new();
+    for clipped in output.shapes {
+        flatten(clipped.shape, &mut all);
+    }
+    all
 }
 
 fn overrides(values: &[(&str, f64)]) -> ParamOverrides {
@@ -937,7 +979,8 @@ fn failed_dialogs_stay_open_with_the_typed_path() {
     let entered = |gui: &Gui| match gui.app.dialog.as_ref().expect("the dialog is open") {
         FileDialogState::OpenFile { path }
         | FileDialogState::SaveFile { path }
-        | FileDialogState::Export { path, .. } => path.clone(),
+        | FileDialogState::Export { path, .. }
+        | FileDialogState::ExportGuide { path } => path.clone(),
     };
     for (path, dialog) in [
         (
@@ -959,6 +1002,12 @@ fn failed_dialogs_stay_open_with_the_typed_path() {
             },
         ),
         (&not_a_dir, stl(&not_a_dir)),
+        (
+            &not_a_dir,
+            FileDialogState::ExportGuide {
+                path: not_a_dir.clone(),
+            },
+        ),
     ] {
         gui.app.submit_dialog(dialog);
         gui.frame();
@@ -1087,5 +1136,24 @@ fn built_in_examples_open_and_draw() {
         assert_eq!(gui.app.active_script, script);
         assert!(gui.app.params.is_empty());
         gui.assert_consistent();
+    }
+}
+
+#[test]
+fn toolbar_controls_stay_inside_the_window() {
+    let mut gui = Gui::new(PLATE_JS);
+    let shapes = gui.shapes();
+    let viewport = shapes.iter().find_map(|shape| match shape {
+        Shape::Callback(scene) => Some(scene.rect),
+        _ => None,
+    });
+    let toolbar_bottom = viewport.unwrap().top();
+    let rects = shapes.iter().map(Shape::visual_bounding_rect);
+    let toolbar: Vec<_> = rects
+        .filter(|rect| rect.is_positive() && rect.bottom() < toolbar_bottom)
+        .collect();
+    assert!(toolbar.len() > 20, "{toolbar:?}");
+    for rect in toolbar {
+        assert!(rect.right() <= 1440.0, "{rect:?}");
     }
 }

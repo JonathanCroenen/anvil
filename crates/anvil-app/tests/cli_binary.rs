@@ -196,6 +196,19 @@ fn binary_rejects_unknown_params_and_out_of_range_settings() {
         (vec!["check", stand, "--nozzle", "-1"], "greater than 0"),
         (vec!["check", stand, "--overhang", "120"], "below 90"),
         (vec!["check", stand, "--clearance", "NaN"], "finite"),
+        (vec!["guide", stand, "--param", "widht=80"], "widht"),
+        (
+            vec!["stress", stand, "--part", "lid", "--force", "0,-10,0"],
+            "unknown part 'lid'",
+        ),
+        (
+            vec!["stress", stand, "--part", "stand", "--force", "0,-10"],
+            "three finite numbers",
+        ),
+        (
+            vec!["stress", stand, "--part", "stand", "--force", "0,0,0"],
+            "other than zero",
+        ),
         (
             vec!["export", stand, "--out", "/dev/null", "--spacing", "-2"],
             "must not be negative",
@@ -211,4 +224,68 @@ fn binary_rejects_unknown_params_and_out_of_range_settings() {
         assert!(stderr.contains(reason), "{args:?}: {stderr}");
         assert!(out.stdout.is_empty(), "{args:?}");
     }
+}
+
+#[test]
+fn binary_stress_prints_a_summary_or_json_and_writes_a_heatmap() {
+    let dir = temp_dir("stress");
+    let stand = example_path("phone_stand.js");
+    let png_path = dir.join("heat.png");
+    let stress = |force: &str, extra: &[&str]| {
+        let mut command = Command::new(anvil_bin());
+        command.arg("stress").arg(&stand);
+        command.args(["--part", "stand", "--force", force]);
+        let out = command.args(extra).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let text = stress("0,-10,0", &["--out", png_path.to_str().unwrap()]);
+    assert!(text.starts_with("[SAFE] `stand` (PLA, 25% infill)"), "{text}");
+    assert!(text.contains(&format!("Heatmap -> {}", png_path.display())), "{text}");
+    let png = std::fs::read(&png_path).unwrap();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    std::fs::remove_file(&png_path).unwrap();
+
+    let json = stress("0,-10,0", &["--json", "--out", png_path.to_str().unwrap()]);
+    let report: serde_json::Value = serde_json::from_str(&json).expect("pure JSON on stdout");
+    assert_eq!(report["part"], "stand");
+    assert!(report["max_stress_mpa"].as_f64().unwrap() > 0.0);
+    assert!(report["safety_factor"].as_f64().unwrap() > 1.5);
+    assert!(png_path.exists());
+
+    let overloaded = stress("0,1000,0", &[]);
+    assert!(overloaded.starts_with("[FAILS]"), "{overloaded}");
+    assert!(overloaded.contains("\nWarnings ("), "{overloaded}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn binary_guide_prints_markdown_or_json_and_writes_a_file() {
+    let dir = temp_dir("guide");
+    let gears = example_path("meshing_gears.js");
+    let md_path = dir.join("GUIDE.md");
+    let guide = |extra: &[&str]| {
+        let mut command = Command::new(anvil_bin());
+        let out = command.arg("guide").arg(&gears).args(extra).output();
+        let out = out.unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let markdown = guide(&[]);
+    assert!(markdown.starts_with("# meshing_gears"), "{markdown}");
+    assert!(markdown.contains("## Assembly Steps"), "{markdown}");
+
+    let status = guide(&["--out", md_path.to_str().unwrap()]);
+    assert!(status.contains("3 steps"), "{status}");
+    assert_eq!(std::fs::read_to_string(&md_path).unwrap(), markdown);
+
+    let json = guide(&["--json"]);
+    let json: serde_json::Value = serde_json::from_str(&json).expect("pure JSON on stdout");
+    assert_eq!(json["markdown"], markdown);
+    assert_eq!(json["steps"].as_array().unwrap().len(), 3);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

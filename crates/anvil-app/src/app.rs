@@ -1,14 +1,14 @@
 //! Native `eframe` + `wgpu` CAD studio application.
 
 use crate::bridge::{BridgeServer, BridgeSharedState, is_different_design, lock_state};
-use crate::cli::OpenArgs;
+use crate::cli::{OpenArgs, write_file};
 use crate::examples::{BUILT_IN_EXAMPLES, BuiltInExample, default_example};
 use crate::overlay::{OverlayData, ViewportTool, draw_viewport_overlay};
 use crate::panels::{FileDialogState, LeftTab, RightTab, SectionAxis};
 use crate::placement::Placement;
 use anvil_core::{
     Annotation, Assembly, ContactMode, DEFAULT_PRINT_SPACING_MM, ExportFormat, ExportLayout,
-    ParamOverrides, PrintabilityReport, SimResult, SimTestDef,
+    ParamOverrides, PrintabilityReport, SimResult, SimTestDef, SupportMode,
 };
 use anvil_render::{
     OrbitCamera, PickHit, RenderOptions, SectionPlane, ViewPreset, ViewportRenderer, show_viewport,
@@ -21,8 +21,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+mod build_preview;
+mod grab;
+mod history;
+mod stress;
 #[cfg(test)]
 mod tests;
+
+use grab::ActiveGrab;
+use history::History;
+use stress::StressRun;
 
 const STATUS_DURATION: Duration = Duration::from_secs(6);
 /// Longest time a poke pushes.
@@ -53,7 +61,7 @@ pub enum PoseSource {
 pub enum LiveSession {
     /// The selected test, with its scripted pushes.
     Test,
-    /// Pokes only.
+    /// Pokes and drags only.
     Poke,
 }
 
@@ -111,6 +119,15 @@ pub struct AnvilApp {
     pub(crate) assembly: Arc<Assembly>,
     pub(crate) eval_error: Option<String>,
 
+    // Undo state
+    pub(crate) history: History,
+    /// Tells the scripts apart that were opened from different places. An edited script stays the
+    /// same document.
+    document_id: u64,
+    last_document_id: u64,
+    /// The parameter that the user is dragging or typing, once that has changed the design.
+    param_gesture: Option<String>,
+
     pub(crate) camera: OrbitCamera,
     pub(crate) active_view_label: String,
     pub(crate) render_options: RenderOptions,
@@ -158,6 +175,23 @@ pub struct AnvilApp {
     /// The latest report and what it was computed from.
     pub(crate) print_report: Option<(PrintabilityReport, PrintInputs)>,
 
+    // Stress analysis state
+    /// Part chosen by the user; see [`AnvilApp::stress_part`].
+    pub(crate) stress_part_choice: Option<String>,
+    pub(crate) stress_force_n: [f32; 3],
+    pub(crate) stress_support: SupportMode,
+    pub(crate) show_stress_heatmap: bool,
+    pub(crate) stress_run: Option<StressRun>,
+    pub(crate) stress_error: Option<String>,
+
+    // Build instructions state
+    /// Whether the viewport shows the selected build step.
+    pub(crate) build_preview: bool,
+    /// Index of the selected build step.
+    pub(crate) build_step: usize,
+    /// The part that the preview highlighted.
+    preview_highlight: Option<String>,
+
     // Viewport interaction tools. Stored picks are on the parts in their designed pose.
     pub(crate) active_tool: ViewportTool,
     pub(crate) inspect_hit: Option<PickHit>,
@@ -170,6 +204,7 @@ pub struct AnvilApp {
     pub(crate) poke_force_n: f32,
     pub(crate) active_poke: Option<ActivePoke>,
     pub(crate) last_poke_feedback: Option<String>,
+    pub(crate) active_grab: Option<ActiveGrab>,
     pub(crate) hover_part: Option<String>,
     pub(crate) last_hover_pos: Option<egui::Pos2>,
 
@@ -307,6 +342,11 @@ impl AnvilApp {
             assembly: bundle.assembly,
             eval_error: bundle.eval_error,
 
+            history: History::default(),
+            document_id: 0,
+            last_document_id: 0,
+            param_gesture: None,
+
             camera,
             active_view_label: "Iso".into(),
             render_options: RenderOptions::default(),
@@ -348,6 +388,17 @@ impl AnvilApp {
             print_clearance_mm: 0.2,
             print_report: None,
 
+            stress_part_choice: None,
+            stress_force_n: [0.0, -10.0, 0.0],
+            stress_support: SupportMode::Auto,
+            show_stress_heatmap: true,
+            stress_run: None,
+            stress_error: None,
+
+            build_preview: false,
+            build_step: 0,
+            preview_highlight: None,
+
             active_tool: ViewportTool::Inspect,
             inspect_hit: None,
             measure_a: None,
@@ -359,6 +410,7 @@ impl AnvilApp {
             poke_force_n: 2.0,
             active_poke: None,
             last_poke_feedback: None,
+            active_grab: None,
             hover_part: None,
             last_hover_pos: None,
 
@@ -469,6 +521,12 @@ impl AnvilApp {
         Ok(format!("Exported {} ({kb:.1} KB)", path.display()))
     }
 
+    pub(crate) fn export_build_guide(&self, path: &Path) -> Result<String, String> {
+        write_file(path, self.assembly.build_guide_markdown())
+            .map_err(|err| format!("Export failed: {err:#}"))?;
+        Ok(format!("Exported {}", path.display()))
+    }
+
     /// Replaces the design by a script with default parameters. A script that fails to evaluate
     /// leaves everything as it was.
     fn open_design(
@@ -477,11 +535,12 @@ impl AnvilApp {
         file: Option<PathBuf>,
         example_id: Option<&'static str>,
     ) -> Result<(), String> {
+        let before = self.snapshot();
         match self.commit_design(script.clone(), ParamOverrides::new(), Intent::Open) {
             Commit::Applied => {
+                self.record_change(before);
                 self.script_editor = script;
-                self.current_file = file;
-                self.active_example_id = example_id;
+                self.start_document(file, example_id);
                 Ok(())
             }
             Commit::Invalid(err) => Err(format!("Script failed: {err}")),
@@ -495,8 +554,12 @@ impl AnvilApp {
         let text = self.script_editor.clone();
         for _ in 0..EDIT_ATTEMPTS {
             let base_script = self.active_script.clone();
+            let before = self.snapshot();
             match self.commit_design(text.clone(), self.params.clone(), Intent::Edit) {
-                Commit::Applied => return,
+                Commit::Applied => {
+                    self.record_change(before);
+                    return;
+                }
                 Commit::Invalid(err) => {
                     self.eval_error = Some(err);
                     return;
@@ -516,12 +579,26 @@ impl AnvilApp {
     /// Applies a parameter edit to the active design. Parameters that MCP changed since the last
     /// frame are kept. An error keeps the last valid design and its parameters.
     pub(crate) fn edit_params(&mut self, edit: impl Fn(&mut ParamOverrides)) {
+        self.edit_params_during(None, edit);
+    }
+
+    /// Like [`Self::edit_params`], while the user drags or types the value of the parameter
+    /// `gesture`. Undo reverts everything that happened during the gesture at once.
+    pub(crate) fn edit_params_during(
+        &mut self,
+        gesture: Option<&str>,
+        edit: impl Fn(&mut ParamOverrides),
+    ) {
         let script = self.active_script.clone();
         for _ in 0..EDIT_ATTEMPTS {
             let mut params = self.params.clone();
             edit(&mut params);
+            let before = self.snapshot();
             match self.commit_design(script.clone(), params, Intent::Edit) {
-                Commit::Applied => return,
+                Commit::Applied => {
+                    self.record_param_change(before, gesture);
+                    return;
+                }
                 Commit::Invalid(err) => {
                     self.eval_error = Some(err);
                     return;
@@ -618,7 +695,7 @@ impl AnvilApp {
         self.live_sim = None;
         self.live_playing = false;
         self.live_error = None;
-        self.active_poke = None;
+        self.release_parts();
         self.last_poke_feedback = None;
         self.sim_result = None;
         self.keyframe_idx = 0;
@@ -628,7 +705,11 @@ impl AnvilApp {
         self.render_options.pose_overrides = None;
         if switched {
             self.print_report = None;
+            self.build_preview = false;
+            self.build_step = 0;
         }
+        self.reset_stress(switched);
+        self.select_build_step(self.build_step);
 
         // Picked points may not be on the surface of the new geometry.
         self.inspect_hit = None;
@@ -674,15 +755,16 @@ impl AnvilApp {
         }
 
         if let Some((script, params, assembly)) = new_design {
+            let before = self.snapshot();
             // The editor may hold unevaluated text, which only another script replaces. That script
             // has nothing to do with the open file, so saving must not overwrite it.
             if script != self.active_script {
                 self.script_editor = script.clone();
                 self.active_script = script;
-                self.current_file = None;
-                self.active_example_id = None;
+                self.start_document(None, None);
             }
             self.params = params;
+            self.record_change(before);
             self.eval_error = None;
             let switched = is_different_design(&self.assembly, &assembly);
             self.apply_new_assembly(assembly, switched, false);
@@ -741,8 +823,9 @@ impl AnvilApp {
 
     /// Makes a live simulation of the selected test available, continuing one that already runs.
     fn ensure_live_sim(&mut self) -> bool {
-        let unused_poke_session =
-            self.live_session == LiveSession::Poke && self.active_poke.is_none();
+        let unused_poke_session = self.live_session == LiveSession::Poke
+            && self.active_poke.is_none()
+            && self.active_grab.is_none();
         match &self.live_sim {
             Some(sim) if !(unused_poke_session && sim.time_s() == 0.0) => {
                 self.show_live_sim();
@@ -752,8 +835,8 @@ impl AnvilApp {
         }
     }
 
-    /// Makes a live simulation available in which only pokes push the parts. One that has scripted
-    /// pushes left starts over without them.
+    /// Makes a live simulation available in which only pokes and drags move the parts. One that has
+    /// scripted pushes left starts over without them.
     fn ensure_poke_session(&mut self) -> bool {
         let pushes_end_s = self
             .current_sim_test()
@@ -775,7 +858,7 @@ impl AnvilApp {
         if session == LiveSession::Poke {
             test.pushes.clear();
         }
-        self.active_poke = None;
+        self.release_parts();
         match anvil_sim::run_live_stepper(&self.assembly, None, Some(test)) {
             Ok(sim) => {
                 self.live_sim = Some(sim);
@@ -791,6 +874,12 @@ impl AnvilApp {
                 false
             }
         }
+    }
+
+    /// Ends pokes and drags.
+    fn release_parts(&mut self) {
+        self.active_poke = None;
+        self.active_grab = None;
     }
 
     /// Shows the parts where the live simulation has them, instead of a keyframe.
@@ -816,7 +905,7 @@ impl AnvilApp {
     fn advance_live_sim(&mut self, dt: f32) {
         let Some(sim) = &mut self.live_sim else {
             self.live_playing = false;
-            self.active_poke = None;
+            self.release_parts();
             return;
         };
         let mut left = dt;
@@ -834,6 +923,9 @@ impl AnvilApp {
                 self.active_poke = None;
             }
         }
+        if let Some(grab) = &self.active_grab {
+            grab.pull(sim);
+        }
         sim.step(left);
         self.show_live_sim();
     }
@@ -841,7 +933,7 @@ impl AnvilApp {
     pub(crate) fn reset_live_sim(&mut self) {
         self.live_playing = false;
         self.live_error = None;
-        self.active_poke = None;
+        self.release_parts();
         self.playback_playing = false;
         if let Some(sim) = &mut self.live_sim {
             sim.reset();
@@ -856,7 +948,7 @@ impl AnvilApp {
         self.live_sim = None;
         self.live_playing = false;
         self.live_error = None;
-        self.active_poke = None;
+        self.release_parts();
         if self.pose_source == PoseSource::LiveSim {
             self.pose_source = PoseSource::Design;
             self.render_options.pose_overrides = None;
@@ -939,6 +1031,7 @@ impl AnvilApp {
             && let Some(first) = res.keyframes.first()
         {
             self.live_playing = false;
+            self.active_grab = None;
             self.pose_source = PoseSource::Keyframe;
             self.render_options.pose_overrides = Some(first.poses.clone());
         } else if self.pose_source == PoseSource::Keyframe {
@@ -1080,6 +1173,8 @@ impl AnvilApp {
                     ctx.request_repaint();
                 }
             }
+            // Parts are grabbed by dragging.
+            ViewportTool::Grab => {}
         }
     }
 
@@ -1157,6 +1252,7 @@ impl AnvilApp {
 
         self.poll_bridge_updates();
         self.poll_background_sim_test();
+        self.handle_history_keys(&ctx);
         self.step_simulations(&ctx);
 
         // Top toolbar
@@ -1178,22 +1274,25 @@ impl AnvilApp {
             });
         self.left_panel_open = left_open;
 
-        // Right side panel: Physics | Printability | Tools
+        // Right side panel: Physics | Printability | Stress | Build It | Tools
         let mut right_open = self.right_panel_open;
         egui::Panel::right("anvil_right_panel")
             .resizable(true)
-            .default_size(320.0)
+            .default_size(350.0)
             .min_size(240.0)
             .max_size(560.0)
             .show_collapsible(ui, &mut right_open, |ui| {
                 self.draw_right_panel(ui);
             });
         self.right_panel_open = right_open;
+        self.sync_build_preview();
 
         // Central 3D viewport (always added last)
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let prev_camera = self.camera;
-            let view = show_viewport(ui, &self.assembly, &mut self.camera, &self.render_options);
+            let mut view =
+                show_viewport(ui, &self.assembly, &mut self.camera, &self.render_options);
+            self.update_grab(ui, &mut view, prev_camera);
             if self.camera != prev_camera && view.response.dragged() {
                 self.active_view_label = "Orbit".into();
             }
@@ -1237,6 +1336,7 @@ impl AnvilApp {
                 measure_b: self.measure_b.as_ref(),
                 annotations: &self.annotations,
                 pending_annotation: self.pending_annotation.as_ref(),
+                grab_tether: self.grab_tether(),
                 hover_part: self.hover_part.as_deref(),
                 eval_error: self.eval_error.as_deref(),
                 status_message: status.as_ref().map(|(m, e)| (m.as_str(), *e)),
