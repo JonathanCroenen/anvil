@@ -279,6 +279,7 @@ impl AnvilMcpServer {
         let command = if open_in_gui.is_some() && !reset_others {
             BridgeCommand::UpdateParams {
                 params: design.params.clone(),
+                expected_script_hash: Some(anvil_core::script_fingerprint(&design.script)),
             }
         } else {
             design.set_script_command()
@@ -517,11 +518,16 @@ impl AnvilMcpServer {
 
         // The design may have been replaced while the simulation ran.
         let mut state = self.state.lock().await;
-        let current = state.design.as_ref();
-        if current.is_some_and(|d| Arc::ptr_eq(&d.assembly, &assembly)) {
+        let expected_design_hash = state
+            .design
+            .as_ref()
+            .filter(|d| Arc::ptr_eq(&d.assembly, &assembly))
+            .map(|d| anvil_core::design_fingerprint(&d.script, &d.params));
+        if expected_design_hash.is_some() {
             state.last_sim = Some(result.clone());
             let command = BridgeCommand::SetSimResult {
                 result: SimResult::clone(&result),
+                expected_design_hash,
             };
             insert_sync(&mut fields, self.bridge.send(command).await);
         } else {

@@ -103,7 +103,7 @@ impl Gui {
                 self.state.script = script;
                 self.state.params = params;
             }
-            (BridgeCommand::UpdateParams { params }, _) => self.state.params.extend(params),
+            (BridgeCommand::UpdateParams { params, .. }, _) => self.state.params.extend(params),
             (BridgeCommand::SetSimResult { .. }, _) => {}
             (BridgeCommand::ClearAnnotations, _) => self.state.annotations.clear(),
         }
@@ -172,7 +172,7 @@ async fn design_changes_reach_the_gui() {
     let design = update_params(&server, &[("width", 50.0)], false).await;
     assert_eq!(design["bridge_synced"], true);
     let changes = gui.take_changes();
-    let [BridgeCommand::UpdateParams { params }] = &changes[..] else {
+    let [BridgeCommand::UpdateParams { params, .. }] = &changes[..] else {
         panic!("{changes:?}");
     };
     assert_eq!(*params, overrides(&[("height", 6.0), ("width", 50.0)]));
@@ -206,7 +206,7 @@ async fn simulation_results_reach_the_gui() {
     let sim = json(server.run_simulation(Parameters(request)).await);
     assert_eq!(sim["bridge_synced"], true);
     let changes = gui.take_changes();
-    let [BridgeCommand::SetSimResult { result }] = &changes[..] else {
+    let [BridgeCommand::SetSimResult { result, .. }] = &changes[..] else {
         panic!("{changes:?}");
     };
     assert_eq!(result.test_name, "rest");

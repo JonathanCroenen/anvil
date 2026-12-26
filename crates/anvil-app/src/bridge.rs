@@ -206,7 +206,7 @@ pub fn handle_command(
                 state: None,
             }
         }
-        BridgeCommand::UpdateParams { params } => {
+        BridgeCommand::UpdateParams { params, .. } => {
             let (script, mut merged_params) = {
                 let state = lock_state(shared);
                 (state.script.clone(), state.params.clone())
@@ -248,7 +248,7 @@ pub fn handle_command(
                 state: Some(snapshot),
             }
         }
-        BridgeCommand::SetSimResult { result } => {
+        BridgeCommand::SetSimResult { result, .. } => {
             let mut state = lock_state(shared);
             state.sim_result = Some(result);
             state.sim_rev = state.sim_rev.wrapping_add(1);
@@ -406,7 +406,13 @@ mod tests {
         // UpdateParams merges overrides and re-evaluates
         let mut delta = ParamOverrides::new();
         delta.insert("w".into(), 42.0);
-        let (status, resp) = post_command(port, &BridgeCommand::UpdateParams { params: delta });
+        let (status, resp) = post_command(
+            port,
+            &BridgeCommand::UpdateParams {
+                params: delta,
+                expected_script_hash: None,
+            },
+        );
         assert_eq!(status, 200);
         assert!(matches!(resp, BridgeResponse::Ok { .. }));
         {
@@ -462,7 +468,13 @@ mod tests {
                 poses: BTreeMap::new(),
             }],
         };
-        let (status, resp) = post_command(port, &BridgeCommand::SetSimResult { result: sim_res });
+        let (status, resp) = post_command(
+            port,
+            &BridgeCommand::SetSimResult {
+                result: sim_res,
+                expected_design_hash: None,
+            },
+        );
         assert_eq!(status, 200);
         assert!(matches!(resp, BridgeResponse::Ok { .. }));
         {

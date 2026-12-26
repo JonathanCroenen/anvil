@@ -3,6 +3,42 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_BRIDGE_PORT: u16 = 27842;
 
+/// Shared printability/heatmap tolerances so `anvil-sim` and `anvil-render` agree exactly.
+pub const BED_CONTACT_TOLERANCE_MM: f32 = 0.15;
+pub const OVERHANG_ANGLE_TOLERANCE_DEG: f32 = 0.25;
+
+/// Deterministic 64-bit FNV-1a hex fingerprint of a script text.
+pub fn script_fingerprint(script: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in script.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Deterministic 64-bit FNV-1a hex fingerprint of a script text plus its parameter overrides.
+pub fn design_fingerprint(script: &str, params: &ParamOverrides) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(script.as_bytes());
+    feed(&[0xff]);
+    for (key, &val) in params {
+        feed(key.as_bytes());
+        feed(&[0xfe]);
+        // Canonicalize -0.0 to +0.0.
+        let bits = if val == 0.0 { 0.0_f64.to_bits() } else { val.to_bits() };
+        feed(&bits.to_le_bytes());
+        feed(&[0xfd]);
+    }
+    format!("{hash:016x}")
+}
+
 /// Localhost HTTP/JSON bridge commands sent from `anvil mcp` to a running `anvil` GUI window.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -15,10 +51,18 @@ pub enum BridgeCommand {
     },
     UpdateParams {
         params: ParamOverrides,
+        /// Optional script fingerprint guard so stale parameter updates are rejected if the GUI
+        /// switched to a different script.
+        #[serde(default)]
+        expected_script_hash: Option<String>,
     },
     GetState,
     SetSimResult {
         result: SimResult,
+        /// Optional design fingerprint guard so simulation results are never applied to a
+        /// different design open in the GUI.
+        #[serde(default)]
+        expected_design_hash: Option<String>,
     },
     ClearAnnotations,
 }

@@ -1,6 +1,6 @@
 use crate::mesh::MeshData;
 use crate::types::Assembly;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::io::{Cursor, Write};
@@ -44,7 +44,12 @@ pub fn export_stl_bytes(assembly: &Assembly, include_payloads: bool) -> Result<V
         .map(|p| p.mesh.transformed(p.initial_pose.to_mat4()))
         .collect();
 
-    let total_tris: u32 = meshes.iter().map(|m| m.indices.len() as u32).sum();
+    let total_tris: u32 = meshes.iter().try_fold(0u32, |acc, m| {
+        let n = u32::try_from(m.indices.len())
+            .map_err(|_| anyhow::anyhow!("STL triangle count exceeds u32::MAX"))?;
+        acc.checked_add(n)
+            .ok_or_else(|| anyhow::anyhow!("STL triangle count exceeds u32::MAX"))
+    })?;
     let mut buf = Vec::with_capacity(84 + total_tris as usize * 50);
 
     let mut header = [0u8; 80];
@@ -57,19 +62,36 @@ pub fn export_stl_bytes(assembly: &Assembly, include_payloads: bool) -> Result<V
 
     for mesh in &meshes {
         for &[i0, i1, i2] in &mesh.indices {
-            let v0 = mesh.positions[i0 as usize];
-            let v1 = mesh.positions[i1 as usize];
-            let v2 = mesh.positions[i2 as usize];
-            let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
-            let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+            let (Some(&v0), Some(&v1), Some(&v2)) = (
+                mesh.positions.get(i0 as usize),
+                mesh.positions.get(i1 as usize),
+                mesh.positions.get(i2 as usize),
+            ) else {
+                bail!("STL export encountered out-of-bounds triangle vertex index");
+            };
+            for v in [v0, v1, v2] {
+                if !v.iter().all(|c| c.is_finite()) {
+                    bail!("STL export encountered non-finite vertex coordinate");
+                }
+            }
+            let e1 = [
+                f64::from(v1[0]) - f64::from(v0[0]),
+                f64::from(v1[1]) - f64::from(v0[1]),
+                f64::from(v1[2]) - f64::from(v0[2]),
+            ];
+            let e2 = [
+                f64::from(v2[0]) - f64::from(v0[0]),
+                f64::from(v2[1]) - f64::from(v0[1]),
+                f64::from(v2[2]) - f64::from(v0[2]),
+            ];
             let cx = e1[1] * e2[2] - e1[2] * e2[1];
             let cy = e1[2] * e2[0] - e1[0] * e2[2];
             let cz = e1[0] * e2[1] - e1[1] * e2[0];
             let len = (cx * cx + cy * cy + cz * cz).sqrt();
-            let normal = if len > 1e-8 {
-                [cx / len, cy / len, cz / len]
+            let normal = if len > 1e-18 {
+                [(cx / len) as f32, (cy / len) as f32, (cz / len) as f32]
             } else {
-                [0.0, 0.0, 1.0]
+                [0.0, 0.0, 0.0]
             };
             for f in normal {
                 buf.extend_from_slice(&f.to_le_bytes());
@@ -126,24 +148,27 @@ pub fn export_threemf_bytes(assembly: &Assembly, include_payloads: bool) -> Resu
             escape_xml(&assembly.name)
         ));
         xml.push_str("  <resources>\n");
-        xml.push_str("    <basematerials id=\"1\">\n");
-        for part in &parts {
-            let r = (part.color[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-            let g = (part.color[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-            let b = (part.color[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-            xml.push_str(&format!(
-                "      <base name=\"{}\" displaycolor=\"#{:02X}{:02X}{:02X}\"/>\n",
-                escape_xml(&format!("{}_{}", part.name, part.material.name)),
-                r,
-                g,
-                b
-            ));
+        if !parts.is_empty() {
+            xml.push_str("    <basematerials id=\"1\">\n");
+            for part in &parts {
+                let r = (part.color[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                let g = (part.color[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                let b = (part.color[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                xml.push_str(&format!(
+                    "      <base name=\"{}\" displaycolor=\"#{:02X}{:02X}{:02X}\"/>\n",
+                    escape_xml(&format!("{}_{}", part.name, part.material.name)),
+                    r,
+                    g,
+                    b
+                ));
+            }
+            xml.push_str("    </basematerials>\n");
         }
-        xml.push_str("    </basematerials>\n");
 
         for (idx, part) in parts.iter().enumerate() {
             let obj_id = idx + 2;
             let mesh = part.mesh.transformed(part.initial_pose.to_mat4());
+            let n_verts = mesh.positions.len();
             xml.push_str(&format!(
                 "    <object id=\"{}\" name=\"{}\" type=\"model\" pid=\"1\" pindex=\"{}\">\n      <mesh>\n        <vertices>\n",
                 obj_id,
@@ -151,13 +176,22 @@ pub fn export_threemf_bytes(assembly: &Assembly, include_payloads: bool) -> Resu
                 idx
             ));
             for p in &mesh.positions {
+                if !p.iter().all(|c| c.is_finite()) {
+                    bail!("3MF export encountered non-finite vertex coordinate in '{}'", part.name);
+                }
                 xml.push_str(&format!(
-                    "          <vertex x=\"{:.5}\" y=\"{:.5}\" z=\"{:.5}\"/>\n",
+                    "          <vertex x=\"{:.6}\" y=\"{:.6}\" z=\"{:.6}\"/>\n",
                     p[0], p[1], p[2]
                 ));
             }
             xml.push_str("        </vertices>\n        <triangles>\n");
             for &[v1, v2, v3] in &mesh.indices {
+                if v1 == v2 || v2 == v3 || v3 == v1 {
+                    continue;
+                }
+                if v1 as usize >= n_verts || v2 as usize >= n_verts || v3 as usize >= n_verts {
+                    bail!("3MF export encountered out-of-bounds triangle index in '{}'", part.name);
+                }
                 xml.push_str(&format!(
                     "          <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>\n",
                     v1, v2, v3
@@ -179,9 +213,20 @@ pub fn export_threemf_bytes(assembly: &Assembly, include_payloads: bool) -> Resu
 }
 
 fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        // Strip characters forbidden in XML 1.0 (control chars except tab, LF, CR).
+        if (ch < '\u{20}' && !matches!(ch, '\t' | '\n' | '\r')) || ch == '\u{FFFE}' || ch == '\u{FFFF}' {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
 }

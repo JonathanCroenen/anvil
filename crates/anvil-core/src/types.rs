@@ -42,9 +42,11 @@ impl Default for Pose {
 }
 
 impl Pose {
+    /// Builds a pose from position (mm) and extrinsic XYZ Euler angles in degrees
+    /// (rotation about world X, then world Y, then world Z — matching `anvil-cad`).
     pub fn from_pos_euler_deg(pos: [f32; 3], euler_deg: [f32; 3]) -> Self {
         let q = Quat::from_euler(
-            glam::EulerRot::XYZ,
+            glam::EulerRot::XYZEx,
             euler_deg[0].to_radians(),
             euler_deg[1].to_radians(),
             euler_deg[2].to_radians(),
@@ -56,7 +58,13 @@ impl Pose {
     }
 
     pub fn to_mat4(&self) -> Mat4 {
-        let q = Quat::from_array(self.rotation).normalize();
+        let raw = Quat::from_array(self.rotation);
+        let len = raw.length();
+        let q = if len.is_finite() && len > 1e-6 {
+            raw / len
+        } else {
+            Quat::IDENTITY
+        };
         Mat4::from_rotation_translation(q, Vec3::from(self.position))
     }
 }
@@ -72,8 +80,14 @@ pub struct Material {
 }
 
 impl Material {
-    pub fn preset(name: &str) -> Self {
-        match name.to_ascii_lowercase().as_str() {
+    /// Recognized material preset names for error messages.
+    pub const KNOWN_PRESETS: &'static [&'static str] = &[
+        "PLA", "PETG", "ABS", "ASA", "TPU", "rubber", "silicone", "aluminum", "steel",
+    ];
+
+    /// Looks up a named material preset, returning `None` for unknown material names.
+    pub fn try_preset(name: &str) -> Option<Self> {
+        let preset = match name.trim().to_ascii_lowercase().as_str() {
             "pla" => Self {
                 name: "PLA".into(),
                 density_g_cm3: 1.24,
@@ -89,7 +103,7 @@ impl Material {
                 youngs_modulus_mpa: 2100.0,
             },
             "abs" | "asa" => Self {
-                name: name.to_ascii_uppercase(),
+                name: name.trim().to_ascii_uppercase(),
                 density_g_cm3: 1.05,
                 friction: 0.48,
                 restitution: 0.18,
@@ -103,7 +117,7 @@ impl Material {
                 youngs_modulus_mpa: 60.0,
             },
             "rubber" | "silicone" => Self {
-                name: name.into(),
+                name: name.trim().into(),
                 density_g_cm3: 1.15,
                 friction: 0.95,
                 restitution: 0.30,
@@ -123,14 +137,19 @@ impl Material {
                 restitution: 0.30,
                 youngs_modulus_mpa: 200000.0,
             },
-            other => Self {
-                name: other.into(),
-                density_g_cm3: 1.24,
-                friction: 0.45,
-                restitution: 0.15,
-                youngs_modulus_mpa: 3000.0,
-            },
-        }
+            _ => return None,
+        };
+        Some(preset)
+    }
+
+    pub fn preset(name: &str) -> Self {
+        Self::try_preset(name).unwrap_or_else(|| Self {
+            name: name.into(),
+            density_g_cm3: 1.24,
+            friction: 0.45,
+            restitution: 0.15,
+            youngs_modulus_mpa: 3000.0,
+        })
     }
 
     /// Effective FDM print density factoring in perimeters + top/bottom shells + infill.
@@ -138,7 +157,11 @@ impl Material {
         if is_payload {
             return self.density_g_cm3;
         }
-        let inf = infill.clamp(0.0, 1.0);
+        let inf = if infill.is_finite() {
+            infill.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         // Typical 3-wall / 4-layer shell occupies ~35% of part volume, remaining 65% uses infill.
         self.density_g_cm3 * (0.35 + 0.65 * inf)
     }
@@ -287,7 +310,9 @@ pub enum ContactMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PushDef {
+    /// Name of the part to push.
     pub target: String,
     /// Optional point in world mm (defaults to part CoM).
     #[serde(default)]
@@ -296,8 +321,10 @@ pub struct PushDef {
     pub dir: [f32; 3],
     /// Force magnitude in Newtons.
     pub force_n: f32,
+    /// Start time in seconds.
     #[serde(default)]
     pub start_s: f32,
+    /// Push duration in seconds.
     #[serde(default = "default_push_duration")]
     pub duration_s: f32,
 }
@@ -307,30 +334,41 @@ fn default_push_duration() -> f32 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SimTestDef {
+    /// Name of the simulation test.
     pub name: String,
+    /// Simulation duration in seconds.
     #[serde(default = "default_sim_duration")]
     pub duration_s: f32,
+    /// Physics step size in seconds.
     #[serde(default = "default_sim_dt")]
     pub dt_s: f32,
+    /// Whether gravity (-9.81 m/s^2 along Z) is enabled.
     #[serde(default = "default_true")]
     pub gravity: bool,
+    /// Whether a horizontal build/ground plane is present.
     #[serde(default = "default_true")]
     pub ground_plane: bool,
     /// Ground plane Z height in mm (None => auto min-Z of non-payload parts).
     #[serde(default)]
     pub ground_z_mm: Option<f32>,
+    /// Ground friction coefficient.
     #[serde(default = "default_ground_friction")]
     pub ground_friction: f32,
+    /// Timed forces applied during the simulation.
     #[serde(default)]
     pub pushes: Vec<PushDef>,
     /// Optional tipping sweep: applies increasing horizontal forces to the first push's target/dir.
     #[serde(default)]
     pub sweep_forces_n: Option<Vec<f32>>,
+    /// Whether to sample part-to-part clearance and interference across motion.
     #[serde(default = "default_true")]
     pub check_interference: bool,
+    /// Target minimum clearance in mm between separate parts.
     #[serde(default = "default_min_clearance")]
     pub min_clearance_mm: f32,
+    /// Contact resolution mode (`hybrid`, `kinematic_coupled`, or `full_contact`).
     #[serde(default)]
     pub contact_mode: ContactMode,
 }
