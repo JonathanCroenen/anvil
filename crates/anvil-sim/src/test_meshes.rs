@@ -228,6 +228,84 @@ pub(crate) fn gear(
     part
 }
 
+/// Rack along X with its teeth pointing to +Y, its pitch line at `y = 0` and a tooth gap centered at
+/// `x = 0`, meshing with [`gear`]. One convex hull per tooth plus the bar form its collider hint.
+pub(crate) fn rack(
+    name: &str,
+    teeth: u32,
+    module: f32,
+    thickness: f32,
+    position: [f32; 3],
+    backlash_mm: f32,
+) -> Part {
+    let pitch = std::f32::consts::PI * module;
+    let (root, tip) = (-1.25 * module, module);
+    let bottom = root - 2.0 * module;
+    let half_width = |y: f32| 0.25 * pitch - 0.5 * backlash_mm - y * 20.0_f32.to_radians().tan();
+    let start = -((teeth / 2) as f32) * pitch;
+    let end = start + teeth as f32 * pitch;
+    let slab = |points: &[[f32; 2]]| -> Vec<[f32; 3]> {
+        [0.0, thickness]
+            .iter()
+            .flat_map(|&z| points.iter().map(move |p| [p[0], p[1], z]))
+            .collect()
+    };
+
+    let mut xs = vec![start];
+    let mut top = vec![root];
+    let mut hulls = vec![slab(&[
+        [start, bottom],
+        [end, bottom],
+        [end, root],
+        [start, root],
+    ])];
+    for t in 0..teeth {
+        let center = start + (t as f32 + 0.5) * pitch;
+        let (wide, narrow) = (half_width(root), half_width(tip));
+        let tooth = [
+            [center - wide, root],
+            [center - narrow, tip],
+            [center + narrow, tip],
+            [center + wide, root],
+        ];
+        hulls.push(slab(&tooth));
+        xs.extend(tooth.map(|p| p[0]));
+        top.extend(tooth.map(|p| p[1]));
+    }
+    xs.push(end);
+    top.push(root);
+
+    // Strips between the underside and the toothed top, closed by the two ends.
+    let columns = xs.len() as u32;
+    let mut positions = Vec::new();
+    for (&x, &y) in xs.iter().zip(&top) {
+        positions.extend([
+            [x, bottom, 0.0],
+            [x, y, 0.0],
+            [x, bottom, thickness],
+            [x, y, thickness],
+        ]);
+    }
+    let mut indices = vec![[0, 2, 3], [0, 3, 1]];
+    for c in 0..columns - 1 {
+        let (a, b) = (4 * c, 4 * (c + 1));
+        for [p, q, r, s] in [
+            [a, a + 1, b + 1, b],
+            [a + 2, b + 2, b + 3, a + 3],
+            [a, b, b + 2, a + 2],
+            [a + 1, a + 3, b + 3, b + 1],
+        ] {
+            indices.extend([[p, q, r], [p, r, s]]);
+        }
+    }
+    let last = 4 * (columns - 1);
+    indices.extend([[last, last + 1, last + 3], [last, last + 3, last + 2]]);
+
+    let mut part = part_at(name, MeshData::new(positions, indices), position);
+    part.collider_hint = ColliderHint::CompoundConvex(hulls);
+    part
+}
+
 pub(crate) fn joint(name: &str, kind: JointKind, parent: &str, child: &str) -> JointDef {
     JointDef {
         name: name.into(),

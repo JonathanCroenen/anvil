@@ -13,9 +13,16 @@
 //!
 //! A joint that reaches one of its limits holds back everything coupled to it, down to the motor.
 //!
-//! Contact forces only become known while Rapier solves a step. Those of the previous step are
-//! taken into account up front, and Rapier's joint motors hold the planned rates against the rest,
-//! with whatever strength the train's motors have left.
+//! Contact forces only become known while Rapier solves a step. Rapier's joint motors hold the
+//! planned rates against them, with whatever strength the train's motors have left. There are two
+//! ways to deal with loads that last:
+//!
+//! - Those of the previous step are taken into account up front, which lets a light coupled part
+//!   carry a heavy payload.
+//! - They are left to Rapier altogether. That suits parts that drive each other by contact, whose
+//!   load jumps from tooth to tooth: a load that is expected but does not come would fling the
+//!   part ahead of its motor. Every bit of overlap that Rapier pushes out moves a light pinion back
+//!   a little, which the motors make up for in the next step.
 
 mod build;
 mod rows;
@@ -120,6 +127,23 @@ struct Dof {
     limits: Option<[f64; 2]>,
     /// Coordinate relative to the initial configuration (unwrapped radians, or meters).
     value: f64,
+    /// Value that the last step was meant to end at.
+    planned: f64,
+}
+
+impl Dof {
+    /// How far the last step fell short of its plan. A motor that was overpowered does not catch up
+    /// on all it lost.
+    fn shortfall(&self) -> f64 {
+        const MAX_ANGLE_RAD: f64 = 0.01;
+        const MAX_DISTANCE_M: f64 = 1.0e-4;
+        let limit = if self.angular {
+            MAX_ANGLE_RAD
+        } else {
+            MAX_DISTANCE_M
+        };
+        (self.planned - self.value).clamp(-limit, limit)
+    }
 }
 
 /// A body moved by the train and the coordinates it moves with, root first.
@@ -296,13 +320,13 @@ impl Drivetrain {
     /// Adds the forces that keep the train together and its motors on target during the coming
     /// step. Call after every other external force of the step has been added. `links` holds the
     /// Rapier joint of every link of the topology and `loads` the expected contact load of every
-    /// part.
+    /// part, or `None` to leave contacts to Rapier.
     pub fn drive(
-        &self,
+        &mut self,
         world: &mut PhysicsWorld,
         handles: &[RigidBodyHandle],
         links: &[Option<ImpulseJointHandle>],
-        loads: &[Load],
+        loads: Option<&[Load]>,
         dt: f64,
     ) {
         let bodies = &mut world.bodies;
@@ -312,7 +336,7 @@ impl Drivetrain {
             .iter()
             .map(|member| {
                 let body = &bodies[handles[member.body]];
-                let load = &loads[member.body];
+                let load = loads.map_or_else(Load::default, |loads| loads[member.body]);
                 let weight = dvec(world.gravity) * self.masses[member.body].mass;
                 Impulse {
                     linear: (dvec(body.user_force()) + weight + load.force) * dt,
@@ -344,6 +368,9 @@ impl Drivetrain {
         for (d, dof) in self.dofs.iter().enumerate() {
             if let Some(motor) = dof.motor {
                 let mut target = motor.velocity;
+                if loads.is_none() {
+                    target += dof.shortfall() / dt;
+                }
                 if let Some(limits) = dof.limits {
                     let [low, high] = reachable(dof.value, limits);
                     target = target.min(high).max(low);
@@ -431,6 +458,9 @@ impl Drivetrain {
                 .data
                 .set_motor_velocity(axis, (planned[hold.dof] * direction) as f32, MOTOR_DAMPING)
                 .set_motor_max_force(axis, strength as f32);
+        }
+        for (dof, rate) in self.dofs.iter_mut().zip(planned.iter()) {
+            dof.planned = dof.value + rate * dt;
         }
     }
 

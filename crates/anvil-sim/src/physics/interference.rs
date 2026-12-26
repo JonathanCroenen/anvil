@@ -4,7 +4,8 @@ use super::Plan;
 use super::motion::angle_between;
 use crate::convert::pose_mm;
 use crate::geometry::{Solid, bounds_gap, signed_distance};
-use anvil_core::{Assembly, InterferenceEvent, Pose};
+use crate::measure::{TOUCHING_MM, is_tight};
+use anvil_core::{Assembly, ContactMode, InterferenceEvent, Pose};
 use rapier3d::math::Pose as RPose;
 use std::collections::BTreeMap;
 
@@ -14,16 +15,48 @@ pub(super) const PENETRATION_MM: f32 = 0.05;
 /// covers solver compliance and the convex approximation of the collision shapes.
 const CONTACT_PENETRATION_MM: f32 = 0.5;
 
+/// How close two parts are supposed to get.
+#[derive(Clone, Copy, PartialEq)]
+enum Relation {
+    /// They keep their clearance: a tight gap is reported.
+    Apart,
+    /// They stop each other when they meet: a tight gap or an overlap is reported, touching is not.
+    Blocking,
+    /// Their teeth drive each other: only an overlap is reported.
+    Meshing,
+    /// One of them is free and may rest on the other: only a significant overlap is reported.
+    Resting,
+}
+
+impl Relation {
+    fn is_event(self, distance: f32, min_clearance_mm: f32) -> bool {
+        let overlapping = distance < -TOUCHING_MM;
+        let touching = distance.abs() <= TOUCHING_MM;
+        match self {
+            Self::Apart => is_tight(distance, min_clearance_mm),
+            Self::Blocking => is_tight(distance, min_clearance_mm) && !touching,
+            Self::Meshing => overlapping,
+            Self::Resting => false,
+        }
+    }
+}
+
 struct WatchedPair {
     a: usize,
     b: usize,
-    /// Whether the parts are expected to touch, e.g. a payload resting on its stand. Only a
-    /// significant overlap is reported for them.
-    resting: bool,
+    relation: Relation,
     /// Overlap beyond which the pair counts as jammed.
     penetration_limit: f32,
     /// Relative pose and result of the previous sample.
     last: Option<(RPose, f32)>,
+}
+
+/// The closest that two parts came.
+#[derive(Clone, Copy)]
+pub(super) struct Closest {
+    pub distance: f32,
+    pub a: usize,
+    pub b: usize,
 }
 
 /// Tracks signed distances between parts over the course of a test.
@@ -36,13 +69,16 @@ pub(super) struct ClearanceMonitor {
     pub events: Vec<InterferenceEvent>,
     /// Deepest overlap of every jammed pair.
     pub jams: BTreeMap<(usize, usize), f32>,
-    /// Smallest signed distance seen between parts that should stay apart.
-    pub min_clearance: Option<(f32, usize, usize)>,
+    /// Closest approach of meshing teeth.
+    pub closest_teeth: Option<Closest>,
+    /// Closest approach of all other parts. Parts that rest on each other only count when jammed.
+    pub closest: Option<Closest>,
 }
 
 impl ClearanceMonitor {
     pub fn new(assembly: &Assembly, plan: &Plan) -> Self {
         let topology = &plan.topology;
+        let full_contact = plan.test.contact_mode == ContactMode::FullContact;
         let mut pairs = Vec::new();
         for a in 0..plan.parts.len() {
             for b in a + 1..plan.parts.len() {
@@ -50,13 +86,23 @@ impl ClearanceMonitor {
                     continue;
                 }
                 let is_free = |i: usize| !plan.parts[i].fixed && !topology.jointed[i];
-                let resting = is_free(a) || is_free(b);
                 let pushes_apart = !plan.ignored_contacts.contains(&(a, b));
+                let relation = if is_free(a) || is_free(b) {
+                    Relation::Resting
+                } else if full_contact && pushes_apart {
+                    if topology.coupled(topology.group_of[a], topology.group_of[b]) {
+                        Relation::Meshing
+                    } else {
+                        Relation::Blocking
+                    }
+                } else {
+                    Relation::Apart
+                };
                 pairs.push(WatchedPair {
                     a,
                     b,
-                    resting,
-                    penetration_limit: if resting || pushes_apart {
+                    relation,
+                    penetration_limit: if relation == Relation::Resting || pushes_apart {
                         CONTACT_PENETRATION_MM
                     } else {
                         PENETRATION_MM
@@ -74,6 +120,16 @@ impl ClearanceMonitor {
         }
     }
 
+    /// Smallest signed distance seen between parts, apart from what is normal for a part resting on
+    /// another. No event is ever closer than this.
+    pub fn min_clearance_mm(&self) -> Option<f32> {
+        [self.closest, self.closest_teeth]
+            .into_iter()
+            .flatten()
+            .map(|c| c.distance)
+            .reduce(f32::min)
+    }
+
     pub fn sample(&mut self, time_s: f32, poses: &[Pose]) {
         let poses: Vec<RPose> = poses.iter().map(pose_mm).collect();
         for pair in &mut self.pairs {
@@ -81,11 +137,14 @@ impl ClearanceMonitor {
                 continue;
             };
             let (pose_a, pose_b) = (&poses[pair.a], &poses[pair.b]);
-            let closest = self.min_clearance.map_or(f32::INFINITY, |(d, _, _)| d);
-            let relevant = if pair.resting {
-                0.0
-            } else {
-                self.min_clearance_mm.max(closest)
+            let closest = match pair.relation {
+                Relation::Meshing => &mut self.closest_teeth,
+                _ => &mut self.closest,
+            };
+            let least = closest.map_or(f32::INFINITY, |c| c.distance);
+            let relevant = match pair.relation {
+                Relation::Resting => 0.0,
+                _ => self.min_clearance_mm.max(least),
             };
             if bounds_gap(a, pose_a, b, pose_b) > relevant {
                 continue;
@@ -102,15 +161,20 @@ impl ClearanceMonitor {
                 let deepest = self.jams.entry((pair.a, pair.b)).or_insert(distance);
                 *deepest = deepest.min(distance);
             }
-            if !pair.resting && distance < closest {
-                self.min_clearance = Some((distance, pair.a, pair.b));
-            }
-            if jammed || (!pair.resting && distance < self.min_clearance_mm) {
+            let is_event = jammed || pair.relation.is_event(distance, self.min_clearance_mm);
+            if is_event {
                 self.events.push(InterferenceEvent {
                     time_s,
                     part_a: self.names[pair.a].clone(),
                     part_b: self.names[pair.b].clone(),
                     signed_distance_mm: distance,
+                });
+            }
+            if (is_event || pair.relation != Relation::Resting) && distance < least {
+                *closest = Some(Closest {
+                    distance,
+                    a: pair.a,
+                    b: pair.b,
                 });
             }
         }

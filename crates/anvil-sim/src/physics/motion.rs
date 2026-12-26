@@ -1,5 +1,7 @@
 //! Accumulates how far each part tilts, moves and turns.
 
+use crate::topology::Link;
+use anvil_core::JointKind;
 use rapier3d::math::{Pose as RPose, Rotation, Vector};
 
 /// Share of its height above the floor that a part's center of mass may lose after a push before
@@ -64,6 +66,49 @@ impl MotionTracker {
     pub fn total_rotation_deg(&self) -> f32 {
         let total = self.turned_rad + angle_between(self.counted, self.current);
         total.to_degrees()
+    }
+}
+
+/// Follows a motorized joint: its child as seen from its parent.
+pub(super) struct MotorTracker {
+    /// Index into the joints of the assembly.
+    pub joint: usize,
+    parent: Option<usize>,
+    child: usize,
+    angular: bool,
+    start: RPose,
+    /// Farthest that the joint got from where it started (rad or m). Turns count up to 180°.
+    pub farthest: f32,
+}
+
+impl MotorTracker {
+    pub fn new(link: &Link, pose_of: impl Fn(usize) -> RPose) -> Self {
+        let mut tracker = Self {
+            joint: link.joint,
+            parent: link.parent,
+            child: link.child,
+            angular: link.kind == JointKind::Revolute,
+            start: RPose::IDENTITY,
+            farthest: 0.0,
+        };
+        tracker.start = tracker.relative(pose_of);
+        tracker
+    }
+
+    pub fn update(&mut self, poses: &[RPose]) {
+        let current = self.relative(|part| poses[part]);
+        let distance = if self.angular {
+            angle_between(self.start.rotation, current.rotation)
+        } else {
+            (current.translation - self.start.translation).length()
+        };
+        self.farthest = self.farthest.max(distance);
+    }
+
+    fn relative(&self, pose_of: impl Fn(usize) -> RPose) -> RPose {
+        let child = pose_of(self.child);
+        self.parent
+            .map_or(child, |parent| pose_of(parent).inv_mul(&child))
     }
 }
 

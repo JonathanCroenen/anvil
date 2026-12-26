@@ -5,13 +5,15 @@ mod contacts;
 mod interference;
 mod loads;
 mod motion;
+mod report;
 #[cfg(test)]
 mod tests;
 
 use self::contacts::MillimeterContacts;
 use self::interference::{ClearanceMonitor, PENETRATION_MM};
 use self::loads::contact_loads;
-use self::motion::MotionTracker;
+use self::motion::{MotionTracker, MotorTracker};
+use self::report::{expectation_failures, motor_warnings, summarize};
 use crate::colliders::{BodyMass, PartShape};
 use crate::convert::{SCALE, from_dvec, pose_from_meters, pose_mm, pose_to_meters, vector};
 use crate::drivetrain::{Drivetrain, Load, MOTOR_DAMPING, Motor, limits_si};
@@ -47,7 +49,8 @@ const CLEARANCE_SAMPLES: usize = 40;
 /// Tilt beyond which a free-standing part counts as tipped.
 const TIP_TILT_DEG: f32 = 20.0;
 
-/// Runs a physics test and reports motion, stability and clearances.
+/// Runs a physics test and reports motion, stability, clearances, missed expectations and motors that
+/// did not get anywhere.
 ///
 /// The test is `override_test` when given, otherwise the assembly's test called `test_name`,
 /// otherwise its first test, otherwise the default test.
@@ -96,29 +99,31 @@ pub fn run_simulation(
     let tip_sweep = run_tip_sweep(&plan)?;
     let monitor = monitor.unwrap_or_default();
     let tipped = part_summaries.iter().any(|p| p.tipped);
-    let passed = !diverged && !tipped && monitor.jams.is_empty();
-    let summary = summarize(
-        &plan,
-        passed,
-        diverged,
-        &part_summaries,
-        &tip_sweep,
-        &monitor,
-    );
-    Ok(SimResult {
+    let expectation_failures = expectation_failures(&test.expect, &part_summaries);
+    // How far a motor got says nothing about its strength once the motion blew up.
+    let warnings = if diverged {
+        Vec::new()
+    } else {
+        motor_warnings(&sim)
+    };
+    let min_observed_clearance_mm = monitor.min_clearance_mm();
+    let mut result = SimResult {
         test_name: test.name.clone(),
         duration_s: test.duration_s,
         contact_mode: test.contact_mode,
-        passed,
-        summary,
+        passed: !diverged && !tipped && monitor.jams.is_empty() && expectation_failures.is_empty(),
+        summary: String::new(),
         part_summaries,
         tip_sweep,
-        interference_events: monitor.events,
-        min_observed_clearance_mm: monitor.min_clearance.map(|(d, _, _)| d),
-        warnings: Vec::new(),
-        expectation_failures: Vec::new(),
+        interference_events: Vec::new(),
+        min_observed_clearance_mm,
+        warnings,
+        expectation_failures,
         keyframes,
-    })
+    };
+    result.summary = summarize(&plan, &result, &monitor, diverged);
+    result.interference_events = monitor.events;
+    Ok(result)
 }
 
 /// Prepares an interactive simulation of the same test [`run_simulation`] would run.
@@ -190,6 +195,9 @@ struct Plan {
     ignored_contacts: HashSet<(usize, usize)>,
     /// Ground height in meters.
     ground_z: Option<f32>,
+    /// Whether the mechanism works through contact alone, so that the parts of it must not give way
+    /// under the forces they pass on.
+    stiff_contacts: bool,
 }
 
 impl Plan {
@@ -208,6 +216,9 @@ impl Plan {
         let mut names = HashSet::new();
         if let Some(part) = assembly.parts.iter().find(|p| !names.insert(&p.name)) {
             bail!("part name '{}' is used more than once", part.name);
+        }
+        if let Some(expected) = test.expect.iter().find(|e| !names.contains(&e.part)) {
+            bail!("expectation refers to unknown part '{}'", expected.part);
         }
 
         let topology = Topology::new(assembly)?;
@@ -240,6 +251,7 @@ impl Plan {
         let masses: Vec<BodyMass> = parts.iter().map(|p| p.mass).collect();
         let starts: Vec<RPose> = parts.iter().map(|p| p.start).collect();
         let coupled = test.contact_mode != ContactMode::FullContact;
+        let articulated = topology.links.iter().any(|l| l.kind != JointKind::Fixed);
         let train = Drivetrain::new(assembly, &topology, &masses, &starts, coupled)?;
         let ground_z = test.ground_plane.then(|| {
             test.ground_z_mm
@@ -254,6 +266,7 @@ impl Plan {
             topology,
             train,
             ground_z,
+            stiff_contacts: !coupled && articulated,
         })
     }
 
@@ -436,11 +449,13 @@ pub struct LiveSim {
     /// Joint of every link of the topology; `None` for couplings.
     links: Vec<Option<ImpulseJointHandle>>,
     train: Option<Drivetrain>,
-    /// Contact load on every part during the last step.
+    /// Contact load on every part during the last step. Not kept up with stiff contacts, which the
+    /// train leaves to Rapier.
     loads: Vec<Load>,
     /// Contact load expected to persist into the next step.
     lasting_loads: Vec<Load>,
     trackers: Vec<MotionTracker>,
+    motors: Vec<MotorTracker>,
     /// Pose of every part in meters after the last step that kept all of them finite.
     poses: Vec<RPose>,
     /// Whether any part was poked since the start or the last reset.
@@ -469,6 +484,7 @@ impl LiveSim {
             loads: vec![Load::default(); plan.parts.len()],
             lasting_loads: vec![Load::default(); plan.parts.len()],
             trackers: Vec::new(),
+            motors: Vec::new(),
             poses: Vec::new(),
             poked: false,
             diverged: false,
@@ -609,25 +625,27 @@ impl LiveSim {
                 None => body.add_force(push.force, true),
             }
         }
-        if let Some(train) = &self.train {
-            train.drive(
-                &mut self.world,
-                &self.bodies,
-                &self.links,
-                &self.lasting_loads,
-                dt,
-            );
+        let stiff = self.plan.stiff_contacts;
+        if let Some(train) = &mut self.train {
+            let loads = (!stiff).then_some(&self.lasting_loads[..]);
+            train.drive(&mut self.world, &self.bodies, &self.links, loads, dt);
         }
-        self.world.integration_parameters.dt = dt as f32;
+        let parameters = &mut self.world.integration_parameters;
+        parameters.dt = dt as f32;
+        if stiff {
+            parameters.contact_softness = stiffest_contact(parameters);
+        }
         self.world.step_with_events(&self.filter, &());
         if let Some(train) = &mut self.train {
-            let colliders = &self.world.colliders;
-            let part_of = |collider| part_of_collider(colliders, collider);
-            let loads = contact_loads(&self.world, self.bodies.len(), part_of, dt);
-            self.lasting_loads = std::iter::zip(&self.loads, &loads)
-                .map(|(previous, current)| Load::lasting(previous, current))
-                .collect();
-            self.loads = loads;
+            if !stiff {
+                let colliders = &self.world.colliders;
+                let part_of = |collider| part_of_collider(colliders, collider);
+                let loads = contact_loads(&self.world, self.bodies.len(), part_of, dt);
+                self.lasting_loads = std::iter::zip(&self.loads, &loads)
+                    .map(|(previous, current)| Load::lasting(previous, current))
+                    .collect();
+                self.loads = loads;
+            }
             train.correct(&mut self.world.bodies, &self.bodies);
         }
         if !self.is_sound() {
@@ -644,6 +662,11 @@ impl LiveSim {
             .parts
             .iter()
             .map(|part| MotionTracker::new(&part.start, from_dvec(part.mass.com)))
+            .collect();
+        let links = self.plan.topology.links.iter();
+        self.motors = links
+            .filter(|link| Motor::of(&self.plan.joints[link.joint]).is_some())
+            .map(|link| MotorTracker::new(link, |part| self.plan.parts[part].start))
             .collect();
         self.track();
     }
@@ -667,6 +690,9 @@ impl LiveSim {
         for (tracker, pose) in self.trackers.iter_mut().zip(&self.poses) {
             tracker.update(pose, floor, pushed);
         }
+        for motor in &mut self.motors {
+            motor.update(&self.poses);
+        }
     }
 }
 
@@ -684,7 +710,7 @@ fn build_world(plan: &Plan) -> World {
         } else {
             Vector::ZERO
         },
-        integration_parameters: integration_parameters(),
+        integration_parameters: integration_parameters(plan.stiff_contacts),
         narrow_phase: NarrowPhase::with_query_dispatcher(MillimeterContacts::new(
             plan.parts.iter().filter_map(|part| part.shape.as_ref()),
         )),
@@ -709,7 +735,11 @@ fn build_world(plan: &Plan) -> World {
         .iter()
         .enumerate()
         .map(|(i, part)| {
-            let body = if part.fixed {
+            let body = if part.fixed && plan.stiff_contacts {
+                // Rapier has one contact softness for fixed bodies and another for all others. A
+                // kinematic body at rest is as immovable as a fixed one but gets the stiff one.
+                RigidBodyBuilder::kinematic_velocity_based().can_sleep(false)
+            } else if part.fixed {
                 RigidBodyBuilder::fixed()
             } else {
                 // Sleeping would freeze slow creep and pre-tipping motion.
@@ -753,25 +783,40 @@ fn build_world(plan: &Plan) -> World {
     (world, bodies, links)
 }
 
-/// Solver settings for objects a few centimeters in size.
-fn integration_parameters() -> IntegrationParameters {
+/// Damping ratio of contacts. Far above critical, so that overlap is pushed out without a bounce.
+const CONTACT_DAMPING_RATIO: f32 = 10.0;
+
+/// Solver settings for objects a few centimeters in size. The ground is always somewhat compliant:
+/// Rapier solves few points of a round foot at a time, and on a stiff ground the foot would wobble
+/// from one to the next and tip too early.
+fn integration_parameters(stiff_contacts: bool) -> IntegrationParameters {
     /// Typical feature size in meters; scales the solver's distance tolerances.
     const LENGTH_UNIT: f32 = 0.05;
+    let compliant = SpringCoefficients::new(120.0, CONTACT_DAMPING_RATIO);
     IntegrationParameters {
         length_unit: LENGTH_UNIT,
         normalized_max_linear_velocity: 400.0 / LENGTH_UNIT,
         // Friction under a sliding part needs these to stay balanced: with fewer, small errors turn
         // the part sideways until it trips over its own edge.
-        num_solver_iterations: 16,
+        num_solver_iterations: if stiff_contacts { 32 } else { 16 },
         num_internal_pgs_iterations: 2,
-        contact_softness: SpringCoefficients::new(120.0, 10.0),
-        static_contact_softness: SpringCoefficients::new(120.0, 10.0),
+        contact_softness: compliant,
+        static_contact_softness: compliant,
         // Reused contacts would hide the small drifts that decide whether a stand tips.
         contact_recycling: false,
         warmstart_joints: true,
         friction_model: FrictionModel::Coulomb,
         ..IntegrationParameters::default()
     }
+}
+
+/// The stiffest contact that the solver keeps stable. A contact acts like a spring that gives way
+/// under a static load by an amount that depends on its frequency and on the mass of the parts, and
+/// that is large for parts of a few grams. The frequency can go up to a quarter of the rate at which
+/// the solver iterates.
+fn stiffest_contact(parameters: &IntegrationParameters) -> SpringCoefficients<f32> {
+    let rate = parameters.num_solver_iterations as f32 / parameters.dt;
+    SpringCoefficients::new(0.25 * rate, CONTACT_DAMPING_RATIO)
 }
 
 /// The movable part of a link, or the lighter one when both can move.
@@ -887,82 +932,4 @@ fn run_tip_sweep(plan: &Arc<Plan>) -> Result<Vec<TipSweepEntry>> {
             })
         })
         .collect()
-}
-
-// ---------------------------------------------------------------------------------------------
-// Reporting
-// ---------------------------------------------------------------------------------------------
-
-fn summarize(
-    plan: &Plan,
-    passed: bool,
-    diverged: bool,
-    parts: &[PartMotionSummary],
-    sweep: &[TipSweepEntry],
-    monitor: &ClearanceMonitor,
-) -> String {
-    let test = &plan.test;
-    let mode = match test.contact_mode {
-        ContactMode::Hybrid => "hybrid",
-        ContactMode::KinematicCoupled => "kinematic_coupled",
-        ContactMode::FullContact => "full_contact",
-    };
-    let mut lines = vec![format!(
-        "{} '{}' ({:.2} s, {mode})",
-        if passed { "PASS" } else { "FAIL" },
-        test.name,
-        test.duration_s
-    )];
-    if diverged {
-        lines.push("the simulation became unstable and was stopped early".into());
-    }
-
-    let tipped: Vec<String> = parts
-        .iter()
-        .filter(|p| p.tipped)
-        .map(|p| format!("{} (tilt {:.0}°)", p.name, p.max_tilt_deg))
-        .collect();
-    if !tipped.is_empty() {
-        lines.push(format!("tipped or fell: {}", tipped.join(", ")));
-    } else if let Some((_, p)) = plan
-        .parts
-        .iter()
-        .zip(parts)
-        .filter(|(plan, _)| plan.can_tip)
-        .max_by(|a, b| a.1.max_tilt_deg.total_cmp(&b.1.max_tilt_deg))
-    {
-        lines.push(format!(
-            "free-standing parts stayed up (largest tilt {:.1}° on {})",
-            p.max_tilt_deg, p.name
-        ));
-    }
-
-    for (&(a, b), depth) in &monitor.jams {
-        lines.push(format!(
-            "{} and {} overlap by up to {:.2} mm",
-            monitor.names[a], monitor.names[b], -depth
-        ));
-    }
-    if let Some((distance, a, b)) = monitor.min_clearance {
-        let verdict = if distance < test.min_clearance_mm {
-            format!(", below the {:.2} mm target", test.min_clearance_mm)
-        } else {
-            String::new()
-        };
-        lines.push(format!(
-            "smallest clearance {distance:.2} mm between {} and {}{verdict}",
-            monitor.names[a], monitor.names[b]
-        ));
-    }
-
-    if let Some(first) = sweep
-        .iter()
-        .filter(|e| e.tipped)
-        .min_by(|a, b| a.force_n.total_cmp(&b.force_n))
-    {
-        lines.push(format!("push sweep: tips at {} N", first.force_n));
-    } else if let Some(last) = sweep.iter().max_by(|a, b| a.force_n.total_cmp(&b.force_n)) {
-        lines.push(format!("push sweep: stable up to {} N", last.force_n));
-    }
-    lines.join("; ")
 }

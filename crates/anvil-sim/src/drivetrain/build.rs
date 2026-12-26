@@ -300,6 +300,7 @@ impl<'a> Builder<'a> {
                         }
                     }),
                 value: 0.0,
+                planned: 0.0,
             }
         }));
         self.dofs_of_link

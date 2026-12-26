@@ -6,13 +6,21 @@ use anvil_core::{Assembly, ClearancePair, Part, SimTestDef};
 use anyhow::{Context, Result, bail};
 
 /// Overlap below this depth is treated as surfaces touching.
-const TOUCHING_MM: f32 = 1.0e-3;
+pub(crate) const TOUCHING_MM: f32 = 1.0e-3;
+/// Shortfall that single-precision geometry may cause in a gap designed to be just wide enough.
+const GAP_TOLERANCE_MM: f32 = 1.0e-3;
+
+/// Whether a signed distance falls short of the target clearance.
+pub(crate) fn is_tight(distance_mm: f32, min_clearance_mm: f32) -> bool {
+    distance_mm < min_clearance_mm - GAP_TOLERANCE_MM
+}
 
 /// Signed distance between every pair of parts.
 ///
 /// Distances are exact mesh-to-mesh gaps in mm; overlapping parts report minus the depth to which
 /// one reaches into the other. `status` is `"intersecting"`, `"tight"` (closer than
-/// `min_clearance_mm`, including touching) or `"ok"`. Parts without geometry are skipped.
+/// `min_clearance_mm`, including touching) or `"ok"`. A gap within a micrometer of
+/// `min_clearance_mm` counts as wide enough. Parts without geometry are skipped.
 pub fn check_clearances(assembly: &Assembly, min_clearance_mm: f32) -> Vec<ClearancePair> {
     clearances_between(assembly.parts.iter(), min_clearance_mm)
 }
@@ -64,7 +72,7 @@ fn measure(a: &(&Part, Solid), b: &(&Part, Solid), min_clearance_mm: f32) -> Cle
     );
     let status = if distance < -TOUCHING_MM {
         "intersecting"
-    } else if distance < min_clearance_mm {
+    } else if is_tight(distance, min_clearance_mm) {
         "tight"
     } else {
         "ok"
@@ -123,6 +131,25 @@ mod tests {
         let pair = measure_between_parts(&scene, "a", "b").unwrap();
         assert!(pair.signed_distance_mm.abs() < 1e-3, "{pair:?}");
         assert_eq!(pair.status, "tight");
+    }
+
+    #[test]
+    fn gap_at_the_target_is_ok_despite_rounding() {
+        for (gap, status) in [
+            (0.2 - 5.0e-5, "ok"),
+            (0.2, "ok"),
+            (0.198, "tight"),
+            (0.0, "tight"),
+        ] {
+            let scene = assembly(vec![cube("a", 0.0), cube("b", 10.0 + gap)], vec![]);
+            let [pair] = &check_clearances(&scene, 0.2)[..] else {
+                panic!("two parts form one pair");
+            };
+            assert!((pair.signed_distance_mm - gap).abs() < 2e-5, "{pair:?}");
+            assert_eq!(pair.status, status, "{pair:?}");
+            let measured = measure_between_parts(&scene, "a", "b").unwrap();
+            assert_eq!(measured.status, status, "{measured:?}");
+        }
     }
 
     #[test]

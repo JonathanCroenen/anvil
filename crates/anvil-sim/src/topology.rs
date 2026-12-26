@@ -116,6 +116,14 @@ impl Topology {
         })
     }
 
+    /// Whether two different groups are related by a gear or rack coupling.
+    pub fn coupled(&self, a: usize, b: usize) -> bool {
+        self.links.iter().any(|link| {
+            let ends = (self.group(link.parent), self.group(Some(link.child)));
+            link.is_coupling() && (ends == (a, b) || ends == (b, a))
+        })
+    }
+
     /// Whether the part stands on its own, so that tilting means falling over: its tree is not
     /// anchored to the world and no hinge above it is meant to rotate.
     pub fn can_tip(&self, part: usize) -> bool {
