@@ -4,10 +4,10 @@
 //! two parts made with the same value mesh at their nominal center distance. Each part gives up
 //! half of the flank gap.
 
-use crate::geom::{MAX_DIVISIONS, MAX_TRIANGLES, Profile2D, Solid};
+use crate::geom::{GearZone, MAX_DIVISIONS, MAX_TRIANGLES, Profile2D, Solid};
 use anvil_core::{ColliderHint, GearMeta};
 use anyhow::{Result, ensure};
-use glam::DVec2;
+use glam::{DVec2, DVec3};
 use std::f64::consts::{PI, TAU};
 
 /// Tooth height above the pitch line, in modules.
@@ -430,6 +430,12 @@ pub fn spur_gear(spec: &SpurGearSpec) -> Result<Solid> {
         pitch_radius_mm: tooth.pitch_r as f32,
         thickness_mm: spec.thickness as f32,
     });
+    solid.gear_zone = Some(GearZone {
+        center: DVec3::new(0.0, 0.0, 0.5 * spec.thickness),
+        axis: DVec3::Z,
+        root_radius: tooth.root_r,
+        half_thickness: 0.5 * spec.thickness,
+    });
     Ok(solid)
 }
 
@@ -786,8 +792,92 @@ mod tests {
         assert_collider_matches(&squashed, 0.005);
 
         let drilled = gear.subtract_all(&[Solid::cylinder(2.0, 50.0, None).unwrap()]);
-        assert!(drilled.collider_hint.is_none());
+        assert_eq!(hulls(&drilled).len(), hulls(&gear).len());
         assert!(drilled.gear.is_some());
+
+        let notched = gear.subtract_all(&[Solid::cuboid(40.0, 4.0, 20.0, true).unwrap()]);
+        assert!(notched.collider_hint.is_none());
+        assert!(notched.gear.is_none());
+    }
+
+    #[test]
+    fn compound_colliders_survive_convex_unions_and_hub_only_subtractions() {
+        let spec = gear_spec(16);
+        let gear = spur_gear(&spec).unwrap();
+        let base_hulls = hulls(&gear).len();
+
+        // Unioning a convex knob on top of a gear keeps CompoundConvex (+1 hull) and GearMeta.
+        let knob = Solid::cylinder(5.0, 10.0, None)
+            .unwrap()
+            .translate(DVec3::new(0.0, 0.0, spec.thickness));
+        let with_knob = Solid::union_all(&[gear.clone(), knob]);
+        assert_eq!(hulls(&with_knob).len(), base_hulls + 1);
+        assert!(with_knob.gear.is_some());
+        assert_collider_matches(&with_knob, 0.01);
+
+        // Unioning a convex backing foot onto a rack keeps CompoundConvex (+1 hull).
+        let r = rack(&rack_spec(8)).unwrap();
+        let rack_hulls = hulls(&r).len();
+        let foot = Solid::cuboid(30.0, 6.0, 8.0, false)
+            .unwrap()
+            .translate(DVec3::new(0.0, -10.0, 0.0));
+        let rack_with_foot = Solid::union_all(&[r, foot]);
+        assert_eq!(hulls(&rack_with_foot).len(), rack_hulls + 1);
+        assert_collider_matches(&rack_with_foot, 1e-4);
+
+        // Subtracting a centered hub bore keeps CompoundConvex and GearMeta.
+        let bore = Solid::cylinder(3.0, 20.0, None).unwrap().center().unwrap();
+        let bored = gear.subtract_all(&[bore]);
+        assert_eq!(hulls(&bored).len(), base_hulls);
+        assert!(bored.gear.is_some());
+
+        // Subtracting a hub bore from a rotated & translated gear with a knob still works.
+        let moved_gear = with_knob
+            .rotate(90.0, 0.0, 0.0)
+            .translate(DVec3::new(25.0, -10.0, 5.0));
+        let moved_bore = Solid::cylinder(3.0, 40.0, None)
+            .unwrap()
+            .center()
+            .unwrap()
+            .rotate(90.0, 0.0, 0.0)
+            .translate(DVec3::new(25.0, -10.0, 5.0));
+        let moved_bored = moved_gear.subtract_all(&[moved_bore]);
+        assert_eq!(hulls(&moved_bored).len(), base_hulls + 1);
+        assert!(moved_bored.gear.is_some());
+
+        // Subtracting a box slicing through the gear teeth drops CompoundConvex and GearMeta.
+        let tooth_slice = Solid::cuboid(40.0, 3.0, 20.0, true).unwrap();
+        let sliced = gear.subtract_all(&[tooth_slice]);
+        assert!(sliced.collider_hint.is_none());
+        assert!(sliced.gear.is_none());
+
+        // Unioning a non-convex hollow ring on top drops CompoundConvex (never plugs the ring),
+        // while keeping GearMeta because it stays outside the gear's Z thickness span.
+        let ring = Solid::cylinder(8.0, 4.0, None)
+            .unwrap()
+            .subtract_all(&[Solid::cylinder(5.0, 6.0, None).unwrap()])
+            .translate(DVec3::new(0.0, 0.0, spec.thickness));
+        let with_ring = Solid::union_all(&[gear.clone(), ring]);
+        assert!(with_ring.collider_hint.is_none());
+        assert!(with_ring.gear.is_some());
+
+        // Unioning a convex bar that cuts across the tooth zone keeps the exact CompoundConvex
+        // collider (+1 hull) while dropping GearMeta.
+        let bar = Solid::cuboid(40.0, 4.0, spec.thickness, true)
+            .unwrap()
+            .translate(DVec3::new(0.0, 0.0, 0.5 * spec.thickness));
+        let with_bar = Solid::union_all(&[gear.clone(), bar]);
+        assert_eq!(hulls(&with_bar).len(), base_hulls + 1);
+        assert!(with_bar.gear.is_none());
+
+        // Unioning two coaxial gears combines both CompoundConvex sets and drops GearMeta.
+        let upper =
+            spur_gear(&gear_spec(12))
+                .unwrap()
+                .translate(DVec3::new(0.0, 0.0, spec.thickness));
+        let compound = Solid::union_all(&[gear, upper.clone()]);
+        assert_eq!(hulls(&compound).len(), base_hulls + hulls(&upper).len());
+        assert!(compound.gear.is_none());
     }
 
     #[test]

@@ -322,7 +322,8 @@ fn part_options_are_applied() {
           .part("b", gear, { collider: "convex", mass_g: 12, color: "#00ff00" })
           .part("c", gear, { collider: "trimesh" })
           .part("d", gear.subtract(cylinder(1, 9)))
-          .part("e", gear, { collider: "compound" });
+          .part("e", gear, { collider: "compound" })
+          .part("f", gear.subtract(box(20, 2, 9, { centered: true })));
         "##,
     );
     let first = part(&a, "a");
@@ -343,11 +344,15 @@ fn part_options_are_applied() {
     assert!(matches!(part(&a, "c").collider_hint, ColliderHint::TriMesh));
     assert!(matches!(
         part(&a, "d").collider_hint,
-        ColliderHint::AutoVhacd
+        ColliderHint::CompoundConvex(_)
     ));
     assert!(matches!(
         part(&a, "e").collider_hint,
         ColliderHint::CompoundConvex(_)
+    ));
+    assert!(matches!(
+        part(&a, "f").collider_hint,
+        ColliderHint::AutoVhacd
     ));
 }
 
@@ -817,4 +822,172 @@ fn binding_and_ux_fixes() {
     assert!(err.contains("`sy`") && err.contains("null"), "{err}");
     let err = eval_err("cube(1).scale(2, undefined, 'bad');");
     assert!(err.contains("`sz`"), "{err}");
+}
+
+#[test]
+fn gear_and_rack_compound_colliders_survive_common_booleans() {
+    let a = eval(
+        r#"
+        const thickness = 8;
+        const g16 = spurGear({ teeth: 16, module: 2, thickness });
+        const g24 = spurGear({ teeth: 24, module: 2, thickness });
+        const r8 = rack({ teeth: 8, module: 2, thickness });
+
+        const gearWithKnob = g16.add(cylinder(5, 10).translate(0, 0, thickness));
+        const rackWithFoot = r8.add(box(40, 6, thickness).translate(0, -10, 0));
+        const boredGear = g24.sub(cylinder(3, 20, { centered: true }));
+        const hexTrapGear = g16.sub(hexNut(5.5, 20).center());
+        const slicedGear = g16.sub(box(40, 3, 20, { centered: true }));
+
+        assembly("booleans")
+          .part("gear_knob", gearWithKnob)
+          .part("rack_foot", rackWithFoot)
+          .part("gear_bored", boredGear)
+          .part("gear_hex", hexTrapGear)
+          .part("gear_sliced", slicedGear)
+          .joint({ name: "mesh", kind: "gear", parent: "gear_knob", child: "gear_bored" });
+        "#,
+    );
+    assert_sound(&a);
+
+    let knob = part(&a, "gear_knob");
+    assert_eq!(knob.stats.collider_kind, "compound_convex");
+    assert!(matches!(
+        &knob.collider_hint,
+        ColliderHint::CompoundConvex(hulls) if hulls.len() == 16 + 1 + 1
+    ));
+    assert_eq!(knob.stats.gear.as_ref().unwrap().teeth, 16);
+
+    let foot = part(&a, "rack_foot");
+    assert_eq!(foot.stats.collider_kind, "compound_convex");
+    assert!(matches!(
+        &foot.collider_hint,
+        ColliderHint::CompoundConvex(hulls) if hulls.len() == 8 + 1 + 1
+    ));
+
+    let bored = part(&a, "gear_bored");
+    assert_eq!(bored.stats.collider_kind, "compound_convex");
+    assert!(matches!(
+        &bored.collider_hint,
+        ColliderHint::CompoundConvex(hulls) if hulls.len() == 24 + 1
+    ));
+    assert_eq!(bored.stats.gear.as_ref().unwrap().teeth, 24);
+
+    // GearMeta survived both the knob union and hub bore, so gear_ratio was inferred automatically.
+    assert_close(a.joints[0].gear_ratio.unwrap(), -16.0 / 24.0, 1e-6);
+
+    let hex = part(&a, "gear_hex");
+    assert_eq!(hex.stats.collider_kind, "compound_convex");
+    assert!(hex.stats.gear.is_some());
+
+    let sliced = part(&a, "gear_sliced");
+    assert_eq!(sliced.stats.collider_kind, "auto_vhacd");
+    assert!(matches!(sliced.collider_hint, ColliderHint::AutoVhacd));
+    assert!(sliced.stats.gear.is_none());
+}
+
+#[test]
+fn test_expectations_are_parsed_and_validated() {
+    let a = eval(
+        r#"
+        assembly("exp")
+          .test("check", {
+            duration_s: 1.0,
+            expect: [
+              { part: "slider", min_travel_mm: 5, max_travel_mm: 20 },
+              { part: "rotor", min_rotation_deg: 90, max_rotation_deg: 90 },
+              { part: "anchor", max_travel_mm: 0, max_rotation_deg: 1.5 },
+            ],
+          })
+          .test("empty_exp", { expect: [] })
+          .part("slider", cube(5))
+          .part("rotor", cube(5).translate(10, 0, 0))
+          .part("anchor", cube(5).translate(20, 0, 0));
+        "#,
+    );
+    assert_eq!(a.tests.len(), 2);
+    let exp = &a.tests[0].expect;
+    assert_eq!(exp.len(), 3);
+    assert_eq!(exp[0].part, "slider");
+    assert_eq!(exp[0].min_travel_mm, Some(5.0));
+    assert_eq!(exp[0].max_travel_mm, Some(20.0));
+    assert_eq!(exp[0].min_rotation_deg, None);
+    assert_eq!(exp[0].max_rotation_deg, None);
+    assert_eq!(exp[1].part, "rotor");
+    assert_eq!(exp[1].min_rotation_deg, Some(90.0));
+    assert_eq!(exp[1].max_rotation_deg, Some(90.0));
+    assert_eq!(exp[2].part, "anchor");
+    assert_eq!(exp[2].max_travel_mm, Some(0.0));
+    assert_eq!(exp[2].max_rotation_deg, Some(1.5));
+    assert!(a.tests[1].expect.is_empty());
+
+    let bad_cases: &[(&str, &[&str])] = &[
+        (
+            "assembly().part('a', cube(1)).test('t', { expect: [{ part: 'ghost', min_travel_mm: 1 }] });",
+            &["test(\"t\")", "expect part \"ghost\"", "is not a part"],
+        ),
+        (
+            "assembly().part('a', cube(1)).test('t', { expect: [{ part: '', min_travel_mm: 1 }] });",
+            &["test(\"t\") expect[0]", "`part` must not be empty"],
+        ),
+        (
+            "assembly().part('a', cube(1)).test('t', { expect: [{ min_travel_mm: 1 }] });",
+            &["test(\"t\") expect[0]", "`part` is required"],
+        ),
+        (
+            "assembly().part('a', cube(1)).test('t', { expect: [{ part: 'a' }] });",
+            &["test(\"t\") expect[0]", "at least one bound"],
+        ),
+        (
+            "assembly().part('a', cube(1)).test('t', { expect: [{ part: 'a', min_travel_mm: -1 }] });",
+            &["test(\"t\") expect[0]", "`min_travel_mm`", ">= 0"],
+        ),
+        (
+            "assembly().part('a', cube(1)).test('t', { expect: [{ part: 'a', max_rotation_deg: -0.5 }] });",
+            &["test(\"t\") expect[0]", "`max_rotation_deg`", ">= 0"],
+        ),
+        (
+            "assembly().part('a', cube(1)).test('t', { expect: [{ part: 'a', min_travel_mm: NaN }] });",
+            &["test(\"t\") expect[0]", "`min_travel_mm`", "finite"],
+        ),
+        (
+            "assembly().part('a', cube(1)).test('t', { expect: [{ part: 'a', min_travel_mm: 1e300 }] });",
+            &["test(\"t\") expect[0]", "`min_travel_mm`", "32-bit float"],
+        ),
+        (
+            "assembly().part('a', cube(1)).test('t', { expect: [{ part: 'a', min_travel_mm: 10, max_travel_mm: 5 }] });",
+            &[
+                "test(\"t\") expect[0]",
+                "`min_travel_mm`",
+                "greater than",
+                "`max_travel_mm`",
+            ],
+        ),
+        (
+            "assembly().part('a', cube(1)).test('t', { expect: [{ part: 'a', min_rotation_deg: 180, max_rotation_deg: 45 }] });",
+            &[
+                "test(\"t\") expect[0]",
+                "`min_rotation_deg`",
+                "greater than",
+                "`max_rotation_deg`",
+            ],
+        ),
+        (
+            "assembly().part('a', cube(1)).test('t', { expect: [{ part: 'a', min_travel_mm: 1, bogus: 2 }] });",
+            &["test(\"t\") expect[0]", "unknown option `bogus`"],
+        ),
+        (
+            "assembly().part('a', cube(1)).test('t', { expect: 'nope' });",
+            &["test(\"t\")", "`expect`", "array of objects"],
+        ),
+    ];
+    for (script, expected) in bad_cases {
+        let message = eval_err(script);
+        for text in *expected {
+            assert!(
+                message.contains(text),
+                "{text:?} is missing for {script:?}:\n{message}"
+            );
+        }
+    }
 }

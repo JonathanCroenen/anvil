@@ -5,8 +5,8 @@ use crate::bindings::{Entry, define, script_class};
 use crate::geom::{Solid, rotation_xyz_deg};
 use crate::runtime::HostRef;
 use anvil_core::{
-    Assembly, ColliderHint, JointDef, JointKind, Material, ParamDef, ParamOverrides, Part,
-    PartStats, Pose, PushDef, SimTestDef,
+    Assembly, ColliderHint, JointDef, JointKind, Material, MotionExpectation, ParamDef,
+    ParamOverrides, Part, PartStats, Pose, PushDef, SimTestDef,
 };
 use anyhow::{Result as AnyResult, bail, ensure};
 use glam::DQuat;
@@ -391,6 +391,47 @@ fn add_push(o: &Opts<'_>) -> Result<PushDef> {
     })
 }
 
+fn add_expectation(o: &Opts<'_>) -> Result<MotionExpectation> {
+    let part = o.require("part", o.string("part")?)?;
+    if part.is_empty() {
+        return Err(o.error("`part` must not be empty"));
+    }
+    let min_travel_mm = f32_non_neg(o, "min_travel_mm")?;
+    let max_travel_mm = f32_non_neg(o, "max_travel_mm")?;
+    let min_rotation_deg = f32_non_neg(o, "min_rotation_deg")?;
+    let max_rotation_deg = f32_non_neg(o, "max_rotation_deg")?;
+    if min_travel_mm.is_none()
+        && max_travel_mm.is_none()
+        && min_rotation_deg.is_none()
+        && max_rotation_deg.is_none()
+    {
+        return Err(o.error(
+            "at least one bound (`min_travel_mm`, `max_travel_mm`, `min_rotation_deg`, `max_rotation_deg`) is required",
+        ));
+    }
+    if let (Some(min), Some(max)) = (min_travel_mm, max_travel_mm)
+        && min > max
+    {
+        return Err(o.error(format!(
+            "`min_travel_mm` ({min}) is greater than `max_travel_mm` ({max})"
+        )));
+    }
+    if let (Some(min), Some(max)) = (min_rotation_deg, max_rotation_deg)
+        && min > max
+    {
+        return Err(o.error(format!(
+            "`min_rotation_deg` ({min}) is greater than `max_rotation_deg` ({max})"
+        )));
+    }
+    Ok(MotionExpectation {
+        part,
+        min_travel_mm,
+        max_travel_mm,
+        min_rotation_deg,
+        max_rotation_deg,
+    })
+}
+
 fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
     let name = a.string(0, "name")?;
     let keys = &[
@@ -405,10 +446,19 @@ fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         "check_interference",
         "min_clearance_mm",
         "contact_mode",
+        "expect",
     ];
     let o = a.opts(1, &format!("test({name:?})"), keys)?;
     let push_keys = &["target", "point", "dir", "force_n", "start_s", "duration_s"];
     let pushes = o.list("pushes", push_keys)?;
+    let expect_keys = &[
+        "part",
+        "min_travel_mm",
+        "max_travel_mm",
+        "min_rotation_deg",
+        "max_rotation_deg",
+    ];
+    let expect = o.list("expect", expect_keys)?;
     let d = SimTestDef::default();
     let test = SimTestDef {
         duration_s: f32_positive(&o, "duration_s")?.unwrap_or(d.duration_s),
@@ -424,7 +474,7 @@ fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
             .unwrap_or(d.check_interference),
         min_clearance_mm: f32_non_neg(&o, "min_clearance_mm")?.unwrap_or(d.min_clearance_mm),
         contact_mode: o.choice("contact_mode")?.unwrap_or(d.contact_mode),
-        expect: Vec::new(),
+        expect: expect.iter().map(add_expectation).collect::<Result<_>>()?,
         name,
     };
     let mut assembly = a.host.assembly.borrow_mut();
@@ -475,6 +525,9 @@ pub fn finish(mut assembly: Assembly, overrides: &ParamOverrides) -> AnyResult<A
                 "push target",
                 &push.target,
             )?;
+        }
+        for exp in &test.expect {
+            require_part(format!("test({:?})", test.name), "expect part", &exp.part)?;
         }
     }
 

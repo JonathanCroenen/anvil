@@ -46,7 +46,7 @@ Profile2D methods:
 - `cube(size, { centered }?)`
 - `roundedBox(x, y, z, r, segs?, { centered }?)` has rounded vertical edges
 - `chamferedBox(x, y, z, chamfer, { centered }?)` has 45° chamfers on the top and bottom edges
-- `cylinder(r, h, segs?)` and `cone(rBottom, rTop, h, segs?)` stand on `z = 0`
+- `cylinder(r, h, segs?, { centered }?)` and `cone(rBottom, rTop, h, segs?)` stand on `z = 0`
 - `sphere(r, segs?)` and `torus(majorR, minorR, majorSegs?, minorSegs?)` are centered on the origin
 - `hexNut(flatToFlat, height)` is a hexagonal prism on `z = 0..height` with flats facing ±Y.
   Subtract it for a nut trap and add 0.2 to 0.4 mm to `flatToFlat` for fit
@@ -77,9 +77,12 @@ Profile2D methods:
   pointing down (`.rotate(0, 0, -90)`).
 - `base_height` (default `2 * module`) is the height of the bar below the teeth.
 
-Gears and racks carry an exact collider with one convex piece per tooth. It follows every
-transform, and is replaced by automatic decomposition after a boolean. The collider ignores the
-bore, so make holes with `bore` where possible.
+Gears and racks carry an exact `compound_convex` collider with one convex piece per tooth. It
+follows every transform, and is preserved across unions with convex solids (such as a knob, hub, or
+rack backing bar) or other `compound_convex` solids (up to 512 hulls), as well as subtractions that
+stay strictly inside a gear's hub (within its root radius, such as a center bore, D-shaft, or hex
+nut trap). Non-convex unions or subtractions touching the teeth fall back to `auto_vhacd`. The hub
+collider ignores interior bores, so make shaft holes with `bore` or hub-only `.sub()` cuts.
 
 ## Solid methods
 
@@ -107,7 +110,9 @@ is simulated but not printed, such as a phone. Options:
 
 - `material`: `"PLA"` (default), `"PETG"`, `"ABS"`, `"ASA"`, `"TPU"`, `"rubber"`, `"silicone"`,
   `"aluminum"`, `"steel"`
-- `infill`: 0 to 1 (default 0.2). Payloads are always solid
+- `infill`: 0 to 1 (default 0.2). Printed parts use an effective density of
+  `density * (0.35 + 0.65 * infill)` (modeling solid shells plus partial infill). Payloads are
+  always solid (`density`)
 - `mass_g`: replaces the mass computed from volume, material and infill
 - `color`: `"#rrggbb"` or `[r, g, b, a]` with values from 0 to 1
 - `fixed`: `true` keeps the part in place during simulation
@@ -127,8 +132,10 @@ is simulated but not printed, such as a phone. Options:
 - `gear_ratio` for `"gear"` is child speed / parent speed, negative for external gears. It
   defaults to `-parentTeeth / childTeeth` for two `spurGear()` parts. For `"rack_and_pinion"` it
   is required: rack mm/s per pinion rad/s, which is the signed pitch radius
-- `"gear"` and `"rack_and_pinion"` only couple motion. Give both parts their own revolute or
-  prismatic joint as well
+- `"gear"` and `"rack_and_pinion"` couple motion kinematically in `"hybrid"` and
+  `"kinematic_coupled"` modes; in `"full_contact"` mode, gear and rack-and-pinion couplings are
+  driven by actual tooth collision rather than kinematic ratios. Give both parts their own revolute
+  or prismatic joint as well
 
 `.test(name, opts?)` adds a physics test. Options:
 
@@ -138,7 +145,13 @@ is simulated but not printed, such as a phone. Options:
   `dir`, at `point` in world mm or else the center of mass. `start_s` is 0 and `duration_s` is 0.5
 - `sweep_forces_n: [1, 2, 5]`: repeats the first push with each force to find the tipping point
 - `check_interference` (true), `min_clearance_mm` (0.2)
-- `contact_mode`: `"hybrid"` (default), `"kinematic_coupled"` or `"full_contact"`
+- `contact_mode`: `"hybrid"` (default), `"kinematic_coupled"` or `"full_contact"`. In
+  `"full_contact"` mode, `gear` and `rack_and_pinion` couplings are driven by actual tooth
+  collision rather than kinematic ratios (keep `compound_convex` colliders on meshing gears/racks)
+- `expect: [{ part, min_travel_mm?, max_travel_mm?, min_rotation_deg?, max_rotation_deg? }]`:
+  motion assertions checked against each named part (bounds must be non-negative, at least one
+  bound is required, and `min <= max`). Any failed assertion fails the test, e.g.
+  `expect: [{ part: "gear_driven", min_rotation_deg: 45 }]`
 
 ## Example
 
@@ -151,5 +164,8 @@ const post = cylinder(4, 20).translate(0, 8, 3.9);
 
 assembly("bracket")
   .part("bracket", plate.subtract(hole).union(post), { material: "PETG", infill: 0.3 })
-  .test("stands", { duration_s: 1.0 });
+  .test("stands", {
+    duration_s: 1.0,
+    expect: [{ part: "bracket", max_travel_mm: 2.0, max_rotation_deg: 5.0 }],
+  });
 ```

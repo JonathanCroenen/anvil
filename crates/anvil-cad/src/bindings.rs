@@ -207,9 +207,16 @@ pub const GLOBALS: &[Entry] = &[
             ),
         )
     }),
-    ("cylinder(r, h, segs?)", |a| {
+    ("cylinder(r, h, segs?, { centered }?)", |a| {
         let (r, h) = (a.number(0, "r")?, a.number(1, "h")?);
-        solid(a, Solid::cylinder(r, h, a.opt_count(2, "segs")?))
+        let has_segs = a.get(2).is_none_or(|v| v.is_number());
+        let segs = if has_segs {
+            a.opt_count(2, "segs")?
+        } else {
+            None
+        };
+        let centered = centered(a, if has_segs { 3 } else { 2 })?;
+        solid(a, place(Solid::cylinder(r, h, segs), centered))
     }),
     ("cone(rBottom, rTop, h, segs?)", |a| {
         let v = vec3(a, ["rBottom", "rTop", "h"])?;

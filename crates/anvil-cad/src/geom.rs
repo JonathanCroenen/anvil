@@ -19,6 +19,11 @@ pub const MAX_TRIANGLES: usize = 2_000_000;
 pub const MAX_PROFILE_VERTICES: usize = 100_000;
 /// Largest contour count a single 2D profile may hold.
 pub const MAX_PROFILE_CONTOURS: usize = 10_000;
+/// Maximum total convex hulls preserved when unioning a compound collider with other solids.
+pub const MAX_COMPOUND_UNION_HULLS: usize = 512;
+
+/// Tolerance (mm) used when checking whether a boolean operand stays clear of gear teeth.
+const GEAR_ZONE_EPS: f64 = 1e-4;
 
 /// Chord error targeted by [`default_segments`], well below FDM resolution.
 const CHORD_TOLERANCE_MM: f64 = 0.02;
@@ -99,6 +104,159 @@ impl Bounds {
     pub fn center(&self) -> DVec3 {
         0.5 * (self.min + self.max)
     }
+
+    fn corners(&self) -> [DVec3; 8] {
+        let (a, b) = (self.min, self.max);
+        [
+            DVec3::new(a.x, a.y, a.z),
+            DVec3::new(a.x, a.y, b.z),
+            DVec3::new(a.x, b.y, a.z),
+            DVec3::new(a.x, b.y, b.z),
+            DVec3::new(b.x, a.y, a.z),
+            DVec3::new(b.x, a.y, b.z),
+            DVec3::new(b.x, b.y, a.z),
+            DVec3::new(b.x, b.y, b.z),
+        ]
+    }
+
+    fn overlaps(&self, other: &Bounds) -> bool {
+        self.min.x <= other.max.x
+            && self.max.x >= other.min.x
+            && self.min.y <= other.max.y
+            && self.max.y >= other.min.y
+            && self.min.z <= other.max.z
+            && self.max.z >= other.min.z
+    }
+}
+
+/// Spatial footprint of a `spurGear()` hub and axial thickness in the solid's current coordinates.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GearZone {
+    pub center: DVec3,
+    pub axis: DVec3,
+    pub root_radius: f64,
+    pub half_thickness: f64,
+}
+
+impl GearZone {
+    fn from_gear_meta(solid: &Solid, gear: &GearMeta) -> Option<Self> {
+        let bounds = solid.bounds().ok()?;
+        let root_radius =
+            (f64::from(gear.pitch_radius_mm) - 1.25 * f64::from(gear.module_mm)).max(0.0);
+        Some(Self {
+            center: bounds.center(),
+            axis: DVec3::Z,
+            root_radius,
+            half_thickness: 0.5 * f64::from(gear.thickness_mm),
+        })
+    }
+
+    fn radial_dist(&self, p: DVec3) -> f64 {
+        let rel = p - self.center;
+        let axial = rel.dot(self.axis);
+        (rel - axial * self.axis).length()
+    }
+
+    fn axial_coord(&self, p: DVec3) -> f64 {
+        (p - self.center).dot(self.axis)
+    }
+
+    fn is_within_root_radius(&self, solid: &Solid) -> bool {
+        let limit = self.root_radius - GEAR_ZONE_EPS;
+        if limit <= 0.0 {
+            return false;
+        }
+        let Ok(bounds) = solid.bounds() else {
+            return true;
+        };
+        if bounds
+            .corners()
+            .iter()
+            .all(|&c| self.radial_dist(c) < limit)
+        {
+            return true;
+        }
+        solid.all_vertices(|p| self.radial_dist(p) < limit)
+    }
+
+    fn is_outside_thickness(&self, solid: &Solid) -> bool {
+        let Ok(bounds) = solid.bounds() else {
+            return true;
+        };
+        let corners = bounds.corners();
+        let limit = self.half_thickness - GEAR_ZONE_EPS;
+        if corners.iter().all(|&c| self.axial_coord(c) >= limit)
+            || corners.iter().all(|&c| self.axial_coord(c) <= -limit)
+        {
+            return true;
+        }
+        solid.all_vertices(|p| self.axial_coord(p) >= limit)
+            || solid.all_vertices(|p| self.axial_coord(p) <= -limit)
+    }
+
+    fn is_safe_attachment(&self, solid: &Solid) -> bool {
+        solid.is_empty() || self.is_within_root_radius(solid) || self.is_outside_thickness(solid)
+    }
+
+    fn transform(&self, m: &DAffine3, scale: f64) -> Self {
+        Self {
+            center: m.transform_point3(self.center),
+            axis: (m.matrix3 * self.axis).normalize(),
+            root_radius: self.root_radius * scale,
+            half_thickness: self.half_thickness * scale,
+        }
+    }
+}
+
+fn convex_hull_points(solid: &Solid) -> Option<Vec<[f32; 3]>> {
+    if solid.is_empty() {
+        return None;
+    }
+    let hint_convex = matches!(
+        solid.collider_hint,
+        Some(ColliderHint::Box { .. } | ColliderHint::Cylinder { .. } | ColliderHint::ConvexHull)
+    );
+    let hull = solid.manifold.hull();
+    if !hint_convex {
+        let hull_volume = hull.volume();
+        let volume = solid.volume();
+        if !(hull_volume > 0.0 && (hull_volume - volume) <= 1e-6 * hull_volume) {
+            return None;
+        }
+    }
+    let mesh = Solid::from(hull).to_mesh().ok()?;
+    (mesh.positions.len() >= 4).then_some(mesh.positions)
+}
+
+fn union_compound_collider(solids: &[Solid]) -> Option<ColliderHint> {
+    let has_compound = solids
+        .iter()
+        .any(|s| matches!(s.collider_hint, Some(ColliderHint::CompoundConvex(_))));
+    if !has_compound {
+        return None;
+    }
+    let mut combined: Vec<Vec<[f32; 3]>> = Vec::new();
+    for s in solids {
+        if s.is_empty() {
+            continue;
+        }
+        match &s.collider_hint {
+            Some(ColliderHint::CompoundConvex(hulls)) => {
+                if combined.len().saturating_add(hulls.len()) > MAX_COMPOUND_UNION_HULLS {
+                    return None;
+                }
+                combined.extend(hulls.iter().cloned());
+            }
+            _ => {
+                let pts = convex_hull_points(s)?;
+                if combined.len().saturating_add(1) > MAX_COMPOUND_UNION_HULLS {
+                    return None;
+                }
+                combined.push(pts);
+            }
+        }
+    }
+    (!combined.is_empty()).then_some(ColliderHint::CompoundConvex(combined))
 }
 
 /// A watertight 3D solid plus the metadata that survives CAD operations.
@@ -108,6 +266,7 @@ pub struct Solid {
     /// Exact collision geometry in the same coordinates as `manifold`, when it is known.
     pub collider_hint: Option<ColliderHint>,
     pub gear: Option<GearMeta>,
+    pub(crate) gear_zone: Option<GearZone>,
 }
 
 impl From<Manifold> for Solid {
@@ -116,6 +275,7 @@ impl From<Manifold> for Solid {
             manifold,
             collider_hint: None,
             gear: None,
+            gear_zone: None,
         }
     }
 }
@@ -238,21 +398,87 @@ impl Solid {
 
     pub fn union_all(solids: &[Solid]) -> Self {
         let manifolds: Vec<Manifold> = solids.iter().map(|s| s.manifold.clone()).collect();
-        let mut gears = solids.iter().filter_map(|s| s.gear.clone());
+        let manifold = Manifold::batch_union(&manifolds);
+        if manifold.is_empty() {
+            return manifold.into();
+        }
+        let collider_hint = union_compound_collider(solids);
+        let mut gear_indices = solids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.gear.is_some().then_some(i));
         // Two gears fused into one part have no single tooth count or pitch radius.
-        let gear = gears.next().filter(|_| gears.next().is_none());
+        let single_gear = gear_indices
+            .next()
+            .filter(|_| gear_indices.next().is_none());
+        let (gear, gear_zone) = match single_gear {
+            Some(idx) => {
+                let gear_solid = &solids[idx];
+                let gear_meta = gear_solid.gear.clone();
+                let zone = gear_solid.gear_zone.or_else(|| {
+                    gear_meta
+                        .as_ref()
+                        .and_then(|g| GearZone::from_gear_meta(gear_solid, g))
+                });
+                let safe = zone.is_some_and(|z| {
+                    solids
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| i != idx)
+                        .all(|(_, other)| z.is_safe_attachment(other))
+                });
+                if safe {
+                    (gear_meta, zone)
+                } else {
+                    (None, None)
+                }
+            }
+            None => (None, None),
+        };
         Self {
+            manifold,
+            collider_hint,
             gear,
-            ..Manifold::batch_union(&manifolds).into()
+            gear_zone,
         }
     }
 
     pub fn subtract_all(&self, cutters: &[Solid]) -> Self {
         let mut operands = vec![self.manifold.clone()];
         operands.extend(cutters.iter().map(|s| s.manifold.clone()));
+        let manifold = Manifold::batch_difference(&operands);
+        if manifold.is_empty() {
+            return manifold.into();
+        }
+        let zone = self.gear_zone.or_else(|| {
+            self.gear
+                .as_ref()
+                .and_then(|g| GearZone::from_gear_meta(self, g))
+        });
+        let preserve = zone.is_some_and(|z| {
+            let self_bounds = self.bounds().ok();
+            cutters.iter().all(|cutter| {
+                if cutter.is_empty() {
+                    return true;
+                }
+                if let (Some(sb), Ok(cb)) = (self_bounds, cutter.bounds())
+                    && !sb.overlaps(&cb)
+                {
+                    return true;
+                }
+                z.is_within_root_radius(cutter)
+            })
+        });
+        let (collider_hint, gear, gear_zone) = if preserve {
+            (self.collider_hint.clone(), self.gear.clone(), zone)
+        } else {
+            (None, None, None)
+        };
         Self {
-            gear: self.gear.clone(),
-            ..Manifold::batch_difference(&operands).into()
+            manifold,
+            collider_hint,
+            gear,
+            gear_zone,
         }
     }
 
@@ -286,23 +512,22 @@ impl Solid {
             Some(ColliderHint::Box { .. } | ColliderHint::Cylinder { .. }) | None => None,
             shape_independent => shape_independent.clone(),
         };
-        let gear = self
-            .gear
-            .as_ref()
-            .zip(similarity_scale(&m.matrix3))
-            .map(|(g, s)| {
-                let s = s as f32;
-                GearMeta {
-                    module_mm: g.module_mm * s,
-                    pitch_radius_mm: g.pitch_radius_mm * s,
-                    thickness_mm: g.thickness_mm * s,
-                    ..g.clone()
-                }
-            });
+        let scale = similarity_scale(&m.matrix3);
+        let gear = self.gear.as_ref().zip(scale).map(|(g, s)| {
+            let s = s as f32;
+            GearMeta {
+                module_mm: g.module_mm * s,
+                pitch_radius_mm: g.pitch_radius_mm * s,
+                thickness_mm: g.thickness_mm * s,
+                ..g.clone()
+            }
+        });
+        let gear_zone = self.gear_zone.zip(scale).map(|(z, s)| z.transform(m, s));
         Self {
             manifold: self.manifold.transform(&m.to_cols_array()),
             collider_hint,
             gear,
+            gear_zone,
         }
     }
 
@@ -373,6 +598,22 @@ impl Solid {
     pub fn is_convex(&self) -> bool {
         let hull_volume = self.manifold.hull().volume();
         hull_volume > 0.0 && (hull_volume - self.volume()) <= 1e-6 * hull_volume
+    }
+
+    fn all_vertices(&self, mut pred: impl FnMut(DVec3) -> bool) -> bool {
+        let gl = self.manifold.to_meshgl64();
+        let props = gl.vert_properties();
+        let stride = gl.num_prop();
+        if gl.num_vert() == 0 || stride < 3 {
+            return false;
+        }
+        for i in 0..gl.num_vert() {
+            let p = &props[i * stride..i * stride + 3];
+            if !pred(DVec3::new(p[0], p[1], p[2])) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Runs the kernel's pending work under `exec` and rejects invalid or oversized results.
@@ -794,7 +1035,7 @@ mod tests {
     }
 
     #[test]
-    fn booleans_have_the_expected_volume_and_drop_the_collider() {
+    fn booleans_have_the_expected_volume_and_collider_behavior() {
         let hint = ColliderHint::CompoundConvex(vec![vec![[0.0; 3]]]);
         let mut a = Solid::cuboid(10.0, 10.0, 10.0, false).unwrap();
         a.collider_hint = Some(hint);
@@ -804,12 +1045,28 @@ mod tests {
         let union = Solid::union_all(&[a.clone(), b.clone()]);
         let diff = a.subtract_all(std::slice::from_ref(&b));
         let common = a.intersect(&b);
-        for (solid, volume) in [(&union, 1500.0), (&diff, 500.0), (&common, 500.0)] {
+        assert_close(union.volume(), 1500.0, 1e-6);
+        assert!(matches!(
+            union.collider_hint,
+            Some(ColliderHint::CompoundConvex(ref hulls)) if hulls.len() == 2
+        ));
+        assert_printable("boolean", &union);
+
+        for (solid, volume) in [(&diff, 500.0), (&common, 500.0)] {
             assert_close(solid.volume(), volume, 1e-6);
             assert!(solid.collider_hint.is_none());
             assert_printable("boolean", solid);
         }
         assert!(a.subtract_all(std::slice::from_ref(&a)).bounds().is_err());
+
+        // Exceeding MAX_COMPOUND_UNION_HULLS drops CompoundConvex cleanly.
+        let mut big = Solid::cuboid(10.0, 10.0, 10.0, false).unwrap();
+        big.collider_hint = Some(ColliderHint::CompoundConvex(vec![
+            vec![[0.0; 3]];
+            MAX_COMPOUND_UNION_HULLS
+        ]));
+        let overflow = Solid::union_all(&[big, Solid::cuboid(2.0, 2.0, 2.0, false).unwrap()]);
+        assert!(overflow.collider_hint.is_none());
     }
 
     #[test]
