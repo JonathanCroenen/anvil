@@ -7,7 +7,7 @@ use crate::runtime::HostRef;
 use anvil_core::{
     Assembly, AssemblyStep, BomItem, ColliderHint, JointDef, JointKind, LoadCase, Material,
     MotionExpectation, ParamDef, ParamOverrides, Part, PartStats, Pose, PushDef, SimTestDef,
-    StepCameraView, StepPartMotion, StressCaseDef, SupportMode,
+    StepCameraView, StepPartMotion, StressCaseDef, StressResolution, SupportMode,
 };
 use std::collections::BTreeMap;
 use anyhow::{Result as AnyResult, bail, ensure};
@@ -411,13 +411,15 @@ fn add_expectation(o: &Opts<'_>) -> Result<MotionExpectation> {
     let max_travel_mm = f32_non_neg(o, "max_travel_mm")?;
     let min_rotation_deg = f32_non_neg(o, "min_rotation_deg")?;
     let max_rotation_deg = f32_non_neg(o, "max_rotation_deg")?;
+    let max_tilt_deg = f32_non_neg(o, "max_tilt_deg")?;
     if min_travel_mm.is_none()
         && max_travel_mm.is_none()
         && min_rotation_deg.is_none()
         && max_rotation_deg.is_none()
+        && max_tilt_deg.is_none()
     {
         return Err(o.error(
-            "at least one bound (`min_travel_mm`, `max_travel_mm`, `min_rotation_deg`, `max_rotation_deg`) is required",
+            "at least one bound (`min_travel_mm`, `max_travel_mm`, `min_rotation_deg`, `max_rotation_deg`, `max_tilt_deg`) is required",
         ));
     }
     if let (Some(min), Some(max)) = (min_travel_mm, max_travel_mm)
@@ -440,7 +442,7 @@ fn add_expectation(o: &Opts<'_>) -> Result<MotionExpectation> {
         max_travel_mm,
         min_rotation_deg,
         max_rotation_deg,
-        max_tilt_deg: None,
+        max_tilt_deg,
     })
 }
 
@@ -458,6 +460,8 @@ fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         "check_interference",
         "min_clearance_mm",
         "contact_mode",
+        "fixed_parts",
+        "motors",
         "expect",
     ];
     let o = a.opts(1, &format!("test({name:?})"), keys)?;
@@ -469,6 +473,7 @@ fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         "max_travel_mm",
         "min_rotation_deg",
         "max_rotation_deg",
+        "max_tilt_deg",
     ];
     let expect = o.list("expect", expect_keys)?;
     let d = SimTestDef::default();
@@ -486,8 +491,8 @@ fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
             .unwrap_or(d.check_interference),
         min_clearance_mm: f32_non_neg(&o, "min_clearance_mm")?.unwrap_or(d.min_clearance_mm),
         contact_mode: o.choice("contact_mode")?.unwrap_or(d.contact_mode),
-        fixed_parts: Vec::new(),
-        motors: None,
+        fixed_parts: o.strings("fixed_parts")?.unwrap_or_default(),
+        motors: o.boolean("motors")?,
         expect: expect.iter().map(add_expectation).collect::<Result<_>>()?,
         name,
     };
@@ -657,6 +662,7 @@ fn add_stress<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         "force_n",
         "point_mm",
         "support",
+        "resolution",
         "description",
         "ghost_parts",
         "hide_parts",
@@ -675,6 +681,7 @@ fn add_stress<'js>(a: &Args<'js>) -> Result<Value<'js>> {
     }
     let point_mm = f32_vec(&o, "point_mm")?;
     let support: SupportMode = o.choice("support")?.unwrap_or_default();
+    let resolution = o.choice::<StressResolution>("resolution")?.unwrap_or_default();
     let description = o.string("description")?;
     let ghost_parts = o.strings("ghost_parts")?.unwrap_or_default();
     let hide_parts = o.strings("hide_parts")?.unwrap_or_default();
@@ -686,7 +693,7 @@ fn add_stress<'js>(a: &Args<'js>) -> Result<Value<'js>> {
             force_n,
             point_mm,
             support,
-            resolution: Default::default(),
+            resolution,
         },
         ghost_parts,
         hide_parts,
@@ -739,6 +746,9 @@ pub fn finish(mut assembly: Assembly, overrides: &ParamOverrides) -> AnyResult<A
                 "push target",
                 &push.target,
             )?;
+        }
+        for part_name in &test.fixed_parts {
+            require_part(format!("test({:?})", test.name), "fixed_parts", part_name)?;
         }
         for exp in &test.expect {
             require_part(format!("test({:?})", test.name), "expect part", &exp.part)?;

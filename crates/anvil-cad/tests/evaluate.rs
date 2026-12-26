@@ -5,7 +5,7 @@ use anvil_cad::{
 };
 use anvil_core::{
     Assembly, ColliderHint, ContactMode, ExportFormat, JointKind, ParamOverrides, Part,
-    export_assembly, export_stl_bytes, export_threemf_bytes,
+    StressResolution, export_assembly, export_stl_bytes, export_threemf_bytes,
 };
 use glam::Vec3;
 use std::io::{Cursor, Read};
@@ -982,7 +982,11 @@ fn test_expectations_are_parsed_and_validated() {
             &["test(\"t\")", "`expect`", "array of objects"],
         ),
     ];
-    for (script, expected) in bad_cases {
+    assert_rejected(bad_cases);
+}
+
+fn assert_rejected(cases: &[(&str, &[&str])]) {
+    for (script, expected) in cases {
         let message = eval_err(script);
         for text in *expected {
             assert!(
@@ -991,6 +995,95 @@ fn test_expectations_are_parsed_and_validated() {
             );
         }
     }
+}
+
+#[test]
+fn per_test_fixed_parts_motors_and_tilt_are_parsed_and_validated() {
+    let a = eval(
+        r#"
+        assembly("lamp")
+          .test("swing", {
+            fixed_parts: ["base", "arm"],
+            motors: false,
+            expect: [{ part: "arm", max_tilt_deg: 2.5 }],
+          })
+          .test("driven", {
+            motors: true,
+            expect: [{ part: "arm", min_rotation_deg: 10, max_tilt_deg: 0 }],
+          })
+          .test("defaults", { expect: [{ part: "arm", max_travel_mm: 1 }] })
+          .part("base", cube(5))
+          .part("arm", cube(5).translate(10, 0, 0));
+        "#,
+    );
+    let [swing, driven, defaults] = a.tests.as_slice() else {
+        panic!("expected 3 tests, got {}", a.tests.len());
+    };
+    assert_eq!(swing.fixed_parts, ["base", "arm"]);
+    assert_eq!(swing.motors, Some(false));
+    assert_eq!(swing.expect[0].max_tilt_deg, Some(2.5));
+    assert_eq!(swing.expect[0].max_rotation_deg, None);
+    assert!(a.parts.iter().all(|p| !p.fixed));
+
+    assert_eq!(driven.motors, Some(true));
+    assert_eq!(driven.expect[0].min_rotation_deg, Some(10.0));
+    assert_eq!(driven.expect[0].max_tilt_deg, Some(0.0));
+
+    assert!(defaults.fixed_parts.is_empty());
+    assert_eq!(defaults.motors, None);
+    assert_eq!(defaults.expect[0].max_tilt_deg, None);
+
+    assert_rejected(&[
+        (
+            "assembly().part('a', cube(1)).test('t', { fixed_parts: ['a', 'ghost'] });",
+            &["test(\"t\")", "fixed_parts \"ghost\"", "is not a part"],
+        ),
+        (
+            "assembly().part('a', cube(1)).test('t', { fixed_parts: 'a' });",
+            &["test(\"t\")", "`fixed_parts`", "array of strings"],
+        ),
+        (
+            "assembly().part('a', cube(1)).test('t', { motors: 'off' });",
+            &["test(\"t\")", "`motors`"],
+        ),
+        (
+            "assembly().part('a', cube(1)).test('t', { expect: [{ part: 'a', max_tilt_deg: -1 }] });",
+            &["test(\"t\") expect[0]", "`max_tilt_deg`", ">= 0"],
+        ),
+        (
+            "assembly().part('a', cube(1)).test('t', { expect: [{ part: 'a' }] });",
+            &["at least one bound", "`max_tilt_deg`"],
+        ),
+    ]);
+}
+
+#[test]
+fn stress_resolution_is_parsed_and_validated() {
+    let a = eval(
+        r#"
+        assembly("beam")
+          .part("beam", box(40, 5, 5))
+          .stress("default", { part: "beam", force_n: [0, 0, -10] })
+          .stress("fast", { part: "beam", force_n: [0, 0, -10], resolution: "fast" })
+          .stress("standard", { part: "beam", force_n: [0, 0, -10], resolution: "standard" })
+          .stress("fine", { part: "beam", force_n: [0, 0, -10], resolution: "fine" });
+        "#,
+    );
+    let resolutions: Vec<_> = a.stress_cases.iter().map(|c| c.load.resolution).collect();
+    assert_eq!(
+        resolutions,
+        [
+            StressResolution::Standard,
+            StressResolution::Fast,
+            StressResolution::Standard,
+            StressResolution::Fine,
+        ]
+    );
+
+    assert_rejected(&[(
+        "assembly().part('a', cube(1)).stress('s', { part: 'a', force_n: [0, 0, -1], resolution: 'ultra' });",
+        &["stress(\"s\")", "`resolution`", "ultra", "`fast`", "`standard`", "`fine`"],
+    )]);
 }
 
 #[test]

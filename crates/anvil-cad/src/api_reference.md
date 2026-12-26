@@ -147,9 +147,13 @@ is simulated but not printed, such as a phone. Options:
   always solid (`density`)
 - `mass_g`: replaces the mass computed from volume, material and infill
 - `color`: `"#rrggbb"` or `[r, g, b, a]` with values from 0 to 1
-- `fixed`: `true` keeps the part in place during simulation
+- `fixed`: `true` keeps the part in place in every simulation. To pin a part for a single test, use
+  `fixed_parts` on `.test()`
 - `at: [x, y, z]` and `rot: [rx, ry, rz]`: initial pose. Same as `.rotate(...rot).translate(...at)`
-- `explode_dir: [x, y, z]`: direction and relative distance in exploded views
+- `explode_dir: [x, y, z]`: direction and distance in exploded views. Its length is relative to
+  the assembly diagonal, **not millimeters**: at full explode (`explode_factor` 1) a
+  vector of length 1 moves the part by half the diagonal. Typical lengths are 0.3 to 1.0, e.g.
+  `[0, 0, 0.6]`; a value like `[0, 0, 40]` throws the part far out of view
 - `collider`: `"auto"` (default; exact where known, otherwise a convex decomposition), `"convex"`,
   `"compound"` or `"trimesh"`
 
@@ -180,10 +184,33 @@ is simulated but not printed, such as a phone. Options:
 - `contact_mode`: `"hybrid"` (default), `"kinematic_coupled"` or `"full_contact"`. In
   `"full_contact"` mode, `gear` and `rack_and_pinion` couplings are driven by actual tooth
   collision rather than kinematic ratios (keep `compound_convex` colliders on meshing gears/racks)
-- `expect: [{ part, min_travel_mm?, max_travel_mm?, min_rotation_deg?, max_rotation_deg? }]`:
+- `fixed_parts: ["base", ...]` (none): names of parts pinned in space for this test only. They stay
+  free in every other test
+- `motors`: `false` disables the non-zero drive motors for this test, while the real joints, their
+  limits and their friction detents stay active. Leave it out to run joints as declared
+- `expect: [{ part, min_travel_mm?, max_travel_mm?, min_rotation_deg?, max_rotation_deg?, max_tilt_deg? }]`:
   motion assertions checked against each named part (bounds must be non-negative, at least one
   bound is required, and `min <= max`). Any failed assertion fails the test, e.g.
-  `expect: [{ part: "gear_driven", min_rotation_deg: 45 }]`
+  `expect: [{ part: "gear_driven", min_rotation_deg: 45 }]`. The rotation bounds apply to
+  cumulative rotation, so back-and-forth wobble adds up; `max_tilt_deg` limits the net tilt from
+  the starting orientation, which suits "stays upright" checks
+
+Keep mechanisms physically real in physics tests, so that the solver tests the actual hinge and
+stops under gravity:
+
+- Never replace a moving `"revolute"` or `"prismatic"` joint with `kind: "fixed"` just to pass a
+  stability test. That hides a hinge that would fold or a stop that would not hold. Keep the real
+  joint with its `limits`, and set `motors: false` in the tests where nothing should drive it.
+- Do not set `fixed: true` on a free-standing object just for one swing test. It pins the part in
+  every test, so tipping and stability tests pass without testing anything. List the part in that
+  test's `fixed_parts` instead.
+
+```text
+.joint({ name: "hinge", kind: "revolute", parent: "base", child: "lid", anchor: [0, 20, 10],
+         axis: [1, 0, 0], limits: [0, 1.9], motor_velocity: 1.5, motor_max_force: 0.2 })
+.test("lid_swings", { fixed_parts: ["base"], expect: [{ part: "lid", min_rotation_deg: 60 }] })
+.test("stands_open", { motors: false, expect: [{ part: "base", max_tilt_deg: 2 }] })
+```
 
 `.bom(name, qty, { spec?, notes? }?)` adds an off-the-shelf hardware item to the assembly bill of
 materials and returns the assembly for chaining. `name` must be non-empty and `qty` must be a
@@ -200,12 +227,14 @@ rotates the camera to the best viewing angle for the step, and optional
 choreographs relative rotations/positions of multiple parts (e.g. angling a hinge into a slot or
 laying a housing flat to expose the back).
 
-`.stress(name, { part, force_n, point_mm?, support?, description?, ghost_parts?, hide_parts? })`
+`.stress(name, { part, force_n, point_mm?, support?, resolution?, description?, ghost_parts?, hide_parts? })`
 declares a curated structural stress load case for the Stress view and returns the assembly for
 chaining. `force_n` is a non-zero `[fx, fy, fz]` vector in Newtons, optional `point_mm` overrides
 the load point in world mm, `support` defaults to `"auto"` (`"bed_contact"`, `"min_x"`, `"max_x"`,
 `"min_y"`, `"max_y"`, `"min_z"`, `"max_z"`), and optional `ghost_parts` / `hide_parts` make
-surrounding parts translucent or hidden so internal stress hotspots stay visible.
+surrounding parts translucent or hidden so internal stress hotspots stay visible. `resolution`
+trades speed for detail: `"fast"` (quick coarse check), `"standard"` (default) or `"fine"` (dense
+cross-sections and a fine heatmap mesh).
 
 ## Example
 
