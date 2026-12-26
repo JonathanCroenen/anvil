@@ -2,6 +2,7 @@
 //! interference checks.
 
 mod contacts;
+mod drag;
 mod interference;
 mod loads;
 mod motion;
@@ -10,12 +11,13 @@ mod report;
 mod tests;
 
 use self::contacts::MillimeterContacts;
+use self::drag::SpringDrag;
 use self::interference::{ClearanceMonitor, PENETRATION_MM};
 use self::loads::contact_loads;
 use self::motion::{MotionTracker, MotorTracker};
 use self::report::{expectation_failures, motor_warnings, summarize};
 use crate::colliders::{BodyMass, PartShape};
-use crate::convert::{SCALE, from_dvec, pose_from_meters, pose_mm, pose_to_meters, vector};
+use crate::convert::{SCALE, dvec, from_dvec, pose_from_meters, pose_mm, pose_to_meters, vector};
 use crate::drivetrain::{Drivetrain, Load, MOTOR_DAMPING, Motor, limits_si};
 use crate::topology::{Link, Topology};
 use anvil_core::{
@@ -438,11 +440,12 @@ impl PhysicsHooks for ContactFilter {
     }
 }
 
-/// A simulation that can be advanced frame by frame and poked interactively.
+/// A simulation that can be advanced frame by frame, and whose parts can be poked and dragged.
 pub struct LiveSim {
     plan: Arc<Plan>,
     pushes: Vec<ActivePush>,
     pokes: Vec<ActivePush>,
+    drags: Vec<SpringDrag>,
     filter: ContactFilter,
     world: PhysicsWorld,
     bodies: Vec<RigidBodyHandle>,
@@ -458,7 +461,7 @@ pub struct LiveSim {
     motors: Vec<MotorTracker>,
     /// Pose of every part in meters after the last step that kept all of them finite.
     poses: Vec<RPose>,
-    /// Whether any part was poked since the start or the last reset.
+    /// Whether any part was poked or dragged since the start or the last reset.
     poked: bool,
     diverged: bool,
     time_s: f64,
@@ -489,6 +492,7 @@ impl LiveSim {
             poked: false,
             diverged: false,
             pokes: Vec::new(),
+            drags: Vec::new(),
             time_s: 0.0,
             plan,
             pushes,
@@ -507,19 +511,21 @@ impl LiveSim {
         self.loads.fill(Load::default());
         self.lasting_loads.fill(Load::default());
         self.pokes.clear();
+        self.drags.clear();
         self.poked = false;
         self.diverged = false;
         self.time_s = 0.0;
         self.start_tracking();
     }
 
-    /// Advances the simulation by `dt_s` seconds (at most 0.25 s per call). Pokes applied since
-    /// the previous call act during this one. A simulation that [has diverged](Self::has_diverged)
-    /// stands still.
+    /// Advances the simulation by `dt_s` seconds (at most 0.25 s per call). Pokes and drags applied
+    /// since the previous call act during this one. A simulation that
+    /// [has diverged](Self::has_diverged) stands still.
     pub fn step(&mut self, dt_s: f32) {
         if dt_s.is_finite() && dt_s > 0.0 {
             self.advance(f64::from(dt_s.min(MAX_LIVE_STEP_S)));
             self.pokes.clear();
+            self.drags.clear();
         }
     }
 
@@ -533,11 +539,10 @@ impl LiveSim {
     ) -> bool {
         let point = vector(world_point_mm) * SCALE;
         let force = vector(force_n);
-        let Some(body) = self.plan.part_index(part_name) else {
+        let Some(body) = self.movable(part_name) else {
             return false;
         };
-        let movable = !self.plan.parts[body].fixed && !self.diverged;
-        if !movable || !point.is_finite() || !force.is_finite() {
+        if !point.is_finite() || !force.is_finite() {
             return false;
         }
         let pose = self.world.bodies[self.bodies[body]].position();
@@ -550,6 +555,77 @@ impl LiveSim {
         });
         self.poked = true;
         true
+    }
+
+    /// Pulls a point of a part (mm, in the part's frame) towards a world-space target (mm) with a
+    /// damped spring for the duration of the next [`LiveSim::step`]. Call it before every step for
+    /// as long as the part is held; a repeated call for the same point replaces the previous one.
+    ///
+    /// A damping ratio of 1 suits the mass of the part: moving freely, it stops at the target
+    /// without overshoot. The force is limited to 25 N, or three times the weight of a heavier
+    /// part, and to an acceleration that light parts can take. Returns `false` when the part is
+    /// unknown or cannot move, when a point is not finite, or when the stiffness or the damping
+    /// ratio is negative or not finite.
+    pub fn apply_spring_drag(
+        &mut self,
+        part_name: &str,
+        local_anchor_mm: [f32; 3],
+        target_world_mm: [f32; 3],
+        stiffness_n_per_m: f32,
+        damping_ratio: f32,
+    ) -> bool {
+        let Some(body) = self.movable(part_name) else {
+            return false;
+        };
+        let usable = |v: f32| v.is_finite() && v >= 0.0;
+        let points = [local_anchor_mm, target_world_mm].map(vector);
+        if !points.iter().all(|p| p.is_finite())
+            || !usable(stiffness_n_per_m)
+            || !usable(damping_ratio)
+        {
+            return false;
+        }
+        let [anchor, target] = points.map(|p| dvec(p) * f64::from(SCALE));
+        self.drags
+            .retain(|drag| drag.body != body || drag.anchor != anchor);
+        self.drags.push(SpringDrag {
+            body,
+            anchor,
+            target,
+            stiffness: f64::from(stiffness_n_per_m),
+            damping_ratio: f64::from(damping_ratio),
+        });
+        self.poked = true;
+        true
+    }
+
+    /// The point in a part's frame (mm) that is now at a world-space point (mm), such as the one to
+    /// hold on to for [`LiveSim::apply_spring_drag`]. `None` when the part is unknown or the point
+    /// is not finite.
+    pub fn world_to_local(&self, part_name: &str, world_point_mm: [f32; 3]) -> Option<[f32; 3]> {
+        let pose = self.world_pose_mm(part_name)?;
+        let local = pose.inverse_transform_point(vector(world_point_mm));
+        local.is_finite().then(|| local.to_array())
+    }
+
+    /// Where a point in a part's frame (mm) is now in world space (mm). `None` when the part is
+    /// unknown or the point is not finite.
+    pub fn local_to_world(&self, part_name: &str, local_point_mm: [f32; 3]) -> Option<[f32; 3]> {
+        let pose = self.world_pose_mm(part_name)?;
+        let world = pose.transform_point(vector(local_point_mm));
+        world.is_finite().then(|| world.to_array())
+    }
+
+    fn world_pose_mm(&self, part_name: &str) -> Option<RPose> {
+        let pose = self.poses[self.plan.part_index(part_name)?];
+        Some(RPose::from_parts(pose.translation / SCALE, pose.rotation))
+    }
+
+    /// Index of a part that forces can move.
+    fn movable(&self, part_name: &str) -> Option<usize> {
+        self.plan
+            .part_index(part_name)
+            .filter(|&body| !self.plan.parts[body].fixed && !self.diverged)
     }
 
     /// World pose (mm) of every part, keyed by part name.
@@ -624,6 +700,13 @@ impl LiveSim {
                 }
                 None => body.add_force(push.force, true),
             }
+        }
+        for drag in &self.drags {
+            let body = &mut bodies[self.bodies[drag.body]];
+            let mass = &self.plan.parts[drag.body].mass;
+            let load = drag.load(body, mass, self.plan.test.gravity, dt);
+            body.add_force(from_dvec(load.force), true);
+            body.add_torque(from_dvec(load.torque), true);
         }
         let stiff = self.plan.stiff_contacts;
         if let Some(train) = &mut self.train {

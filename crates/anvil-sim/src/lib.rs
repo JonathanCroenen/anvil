@@ -1,4 +1,5 @@
-//! Physics simulation, clearance measurement and 3D-printability analysis for Anvil assemblies.
+//! Physics simulation, clearance measurement, structural stress and 3D-printability analysis for
+//! Anvil assemblies.
 //!
 //! Every public type speaks `anvil-core` units: millimeters, Z-up, grams. Rapier runs in meters and
 //! kilograms; the conversion lives in [`convert`] and never leaks out of this crate.
@@ -10,6 +11,7 @@ mod geometry;
 pub mod measure;
 pub mod physics;
 pub mod printability;
+pub mod stress;
 mod topology;
 
 #[cfg(test)]
@@ -18,3 +20,4 @@ mod test_meshes;
 pub use measure::{check_clearances, measure_between_parts};
 pub use physics::{LiveSim, run_live_stepper, run_simulation};
 pub use printability::{analyze_printability, compute_overhang_severity_per_triangle};
+pub use stress::analyze_stress;

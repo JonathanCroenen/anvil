@@ -43,22 +43,11 @@ impl WeldedMesh {
 
     /// Welds `mesh`, keeping the orientation of its triangles.
     pub fn as_wound(mesh: &MeshData) -> Self {
-        let mut ids: HashMap<[i64; 3], u32> = HashMap::with_capacity(mesh.positions.len());
-        let mut out = Self::default();
-        let remap: Vec<Option<u32>> = mesh
-            .positions
-            .iter()
-            .map(|p| {
-                if !p.iter().all(|c| c.is_finite()) {
-                    return None;
-                }
-                let key = p.map(|c| (c as f64 / WELD_MM).round() as i64);
-                Some(*ids.entry(key).or_insert_with(|| {
-                    out.positions.push(Vector::from_array(*p));
-                    out.positions.len() as u32 - 1
-                }))
-            })
-            .collect();
+        let (positions, remap) = weld(&mesh.positions);
+        let mut out = Self {
+            positions,
+            indices: Vec::with_capacity(mesh.indices.len()),
+        };
         let vertex = |i: u32| remap.get(i as usize).copied().flatten();
         for &[a, b, c] in &mesh.indices {
             if let (Some(a), Some(b), Some(c)) = (vertex(a), vertex(b), vertex(c))
@@ -132,6 +121,27 @@ impl WeldedMesh {
     }
 }
 
+/// Merges coincident vertices. Returns the distinct ones and, for every given position, the index of
+/// the one it became, or `None` when it is not finite.
+pub(crate) fn weld(positions: &[[f32; 3]]) -> (Vec<Vector>, Vec<Option<u32>>) {
+    let mut ids: HashMap<[i64; 3], u32> = HashMap::with_capacity(positions.len());
+    let mut distinct = Vec::new();
+    let remap = positions
+        .iter()
+        .map(|p| {
+            if !p.iter().all(|c| c.is_finite()) {
+                return None;
+            }
+            let key = p.map(|c| (c as f64 / WELD_MM).round() as i64);
+            Some(*ids.entry(key).or_insert_with(|| {
+                distinct.push(Vector::from_array(*p));
+                distinct.len() as u32 - 1
+            }))
+        })
+        .collect();
+    (distinct, remap)
+}
+
 /// Whether a triangle encloses no area.
 fn is_degenerate(corners: [Vector; 3]) -> bool {
     let [a, b, c] = corners.map(dvec);
@@ -148,7 +158,7 @@ pub(crate) struct VolumeMoments {
 }
 
 impl VolumeMoments {
-    fn of(triangles: impl Iterator<Item = [DVec3; 3]>) -> Self {
+    pub fn of(triangles: impl Iterator<Item = [DVec3; 3]>) -> Self {
         // Integrating relative to a point of the mesh keeps cancellation error small for meshes
         // that sit far from the origin.
         let mut origin = None;

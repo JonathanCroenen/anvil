@@ -1,0 +1,623 @@
+use super::*;
+use crate::test_meshes::{
+    assembly, box_mesh, cylinder_mesh, grid_solid, joint, part, part_at, sphere_mesh,
+};
+use anvil_core::{JointDef, Material, Pose};
+
+/// `count` equal steps from `from` to `to`.
+fn steps(from: f32, to: f32, count: usize) -> Vec<f32> {
+    (0..=count)
+        .map(|i| from + (to - from) * i as f32 / count as f32)
+        .collect()
+}
+
+/// 10 x 10 x 100 mm beam along Z, divided into 40 slices.
+fn post_mesh() -> MeshData {
+    let across = steps(-5.0, 5.0, 4);
+    grid_solid(&across, &across, &steps(0.0, 100.0, 40), |_, _, _| true)
+}
+
+/// The same beam along X, on the bed.
+fn beam_mesh() -> MeshData {
+    let (y, z) = (steps(-5.0, 5.0, 4), steps(0.0, 10.0, 4));
+    grid_solid(&steps(0.0, 100.0, 40), &y, &z, |_, _, _| true)
+}
+
+fn load(part: &str, force_n: [f32; 3], support: SupportMode) -> LoadCase {
+    LoadCase {
+        part: part.into(),
+        force_n,
+        point_mm: None,
+        support,
+    }
+}
+
+fn at(point: [f32; 3], load: LoadCase) -> LoadCase {
+    LoadCase {
+        point_mm: Some(point),
+        ..load
+    }
+}
+
+fn analyze(part: Part, load: LoadCase) -> StressAnalysis {
+    analyze_jointed(vec![part], vec![], load)
+}
+
+fn analyze_jointed(parts: Vec<Part>, joints: Vec<JointDef>, load: LoadCase) -> StressAnalysis {
+    let scene = assembly(parts, joints);
+    let analysis = analyze_stress(&scene, &load).unwrap();
+    let triangles = scene.part_by_name(&load.part).unwrap().mesh.indices.len();
+    check_sound(&analysis, triangles);
+    analysis
+}
+
+fn check_sound(analysis: &StressAnalysis, triangles: usize) {
+    assert_eq!(analysis.severity_per_triangle.len(), triangles);
+    let severity = analysis.severity_per_triangle.iter();
+    assert!(severity.copied().all(|s| (0.0..=1.0).contains(&s)));
+    let report = &analysis.report;
+    // Non-finite numbers would turn into null, as would a missing value.
+    let json = serde_json::to_string(report).unwrap();
+    assert!(!json.contains("null"), "{json}");
+    assert!(report.safety_factor <= 999.0 && report.layer_safety_factor <= 999.0);
+    let worst = (report.max_stress_mpa / report.effective_yield_mpa)
+        .max(report.max_layer_peel_mpa / report.effective_layer_yield_mpa);
+    let hottest = analysis
+        .severity_per_triangle
+        .iter()
+        .copied()
+        .fold(0.0, f32::max);
+    assert!(hottest <= worst.min(1.0) + 1e-4, "{hottest} {worst}");
+}
+
+fn assert_close(value: f32, expected: f32, tolerance: f32) {
+    assert!(
+        (value - expected).abs() <= tolerance * expected.abs(),
+        "{value} instead of {expected}"
+    );
+}
+
+/// Severities of the triangles whose center passes the filter.
+fn severities(
+    part: &Part,
+    analysis: &StressAnalysis,
+    filter: impl Fn([f32; 3]) -> bool,
+) -> Vec<f32> {
+    let mesh = part.mesh.transformed(part.initial_pose.to_mat4());
+    let center = |tri: &[u32; 3]| -> [f32; 3] {
+        std::array::from_fn(|k| {
+            tri.iter()
+                .map(|&v| mesh.positions[v as usize][k])
+                .sum::<f32>()
+                / 3.0
+        })
+    };
+    let found: Vec<f32> = std::iter::zip(&mesh.indices, &analysis.severity_per_triangle)
+        .filter(|(tri, _)| filter(center(tri)))
+        .map(|(_, &severity)| severity)
+        .collect();
+    assert!(!found.is_empty(), "no triangle passes the filter");
+    found
+}
+
+fn highest(values: Vec<f32>) -> f32 {
+    values.into_iter().fold(0.0, f32::max)
+}
+
+#[test]
+fn cantilever_matches_beam_theory() {
+    // 6 F L / (b h²) = 6 MPa at the root, whichever way the beam points.
+    let cases = [
+        (post_mesh(), [10.0, 0.0, 0.0], SupportMode::MinZ, 2, 0.0),
+        (post_mesh(), [0.0, -10.0, 0.0], SupportMode::Auto, 2, 0.0),
+        (post_mesh(), [0.0, 10.0, 0.0], SupportMode::MaxZ, 2, 100.0),
+        (beam_mesh(), [0.0, 0.0, -10.0], SupportMode::MinX, 0, 0.0),
+        (beam_mesh(), [0.0, 10.0, 0.0], SupportMode::MaxX, 0, 100.0),
+    ];
+    for (mesh, force, support, axis, root) in cases {
+        let beam = part("beam", mesh);
+        let analysis = analyze(beam.clone(), load("beam", force, support));
+        let report = &analysis.report;
+        assert_close(report.max_stress_mpa, 6.0, 0.02);
+        assert_close(report.safety_factor, 50.0 / 6.0, 0.02);
+        assert!(
+            (report.critical_point_mm[axis] - root).abs() < 2.0,
+            "{report:?}"
+        );
+        assert!(
+            (report.support_point_mm[axis] - root).abs() < 0.01,
+            "{report:?}"
+        );
+        assert!(
+            (report.load_point_mm[axis] - (100.0 - root)).abs() < 0.01,
+            "{report:?}"
+        );
+
+        let near = |distance: f32, from: f32| {
+            highest(severities(&beam, &analysis, |c| {
+                (c[axis] - from).abs() < distance
+            }))
+        };
+        let (at_root, at_middle, at_tip) =
+            (near(3.0, root), near(3.0, 50.0), near(3.0, 100.0 - root));
+        let overall = analysis
+            .severity_per_triangle
+            .iter()
+            .copied()
+            .fold(0.0, f32::max);
+        assert_eq!(at_root, overall);
+        assert_close(at_middle, 0.5 * at_root, 0.1);
+        assert!(at_tip < 0.05 * at_root, "{at_tip} {at_root}");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+}
+
+#[test]
+fn coarse_mesh_gives_the_same_peak() {
+    let beam = part("beam", box_mesh([0.0, -5.0, 0.0], [100.0, 5.0, 10.0]));
+    let report = analyze(beam, load("beam", [0.0, 0.0, -10.0], SupportMode::MinX)).report;
+    assert_close(report.max_stress_mpa, 6.0, 0.02);
+}
+
+#[test]
+fn skew_bending_uses_the_principal_axes() {
+    // A 10 x 20 mm profile, turned by 30° about its length.
+    let mut beam = part("beam", box_mesh([-5.0, -10.0, 0.0], [5.0, 10.0, 100.0]));
+    beam.initial_pose = Pose::from_pos_euler_deg([30.0, -10.0, 5.0], [0.0, 0.0, 30.0]);
+    beam.recompute_stats();
+    let report = analyze(beam, load("beam", [10.0, 0.0, 0.0], SupportMode::MinZ)).report;
+    let (along_x, along_y) = (30.0_f32.to_radians().cos(), 30.0_f32.to_radians().sin());
+    let expected = 6.0 * 1000.0 * (along_x / (20.0 * 100.0) + along_y / (10.0 * 400.0));
+    assert_close(report.max_stress_mpa, expected, 0.02);
+}
+
+#[test]
+fn hollow_section_and_direct_tension() {
+    // Square tube, 10 mm outside and 8 mm inside, closed at its top.
+    let across = [-5.0, -4.0, 4.0, 5.0];
+    let tube = |i: usize, j: usize, k: usize| k == 1 || i != 1 || j != 1;
+    let mesh = grid_solid(&across, &across, &[0.0, 98.0, 100.0], tube);
+    let bent = analyze(
+        part("tube", mesh.clone()),
+        load("tube", [10.0, 0.0, 0.0], SupportMode::MinZ),
+    );
+    let modulus = (10_000.0 - 4096.0) / 12.0 / 5.0;
+    assert_close(bent.report.max_stress_mpa, 1000.0 / modulus, 0.02);
+
+    let pulled = analyze(
+        part("tube", mesh.clone()),
+        load("tube", [0.0, 0.0, 360.0], SupportMode::MinZ),
+    );
+    assert_close(pulled.report.max_stress_mpa, 10.0, 0.01);
+    assert_close(pulled.report.max_layer_peel_mpa, 10.0, 0.01);
+    // Pressure keeps the layers together.
+    let pressed = analyze(
+        part("tube", mesh),
+        load("tube", [0.0, 0.0, -360.0], SupportMode::MinZ),
+    );
+    assert_close(pressed.report.max_stress_mpa, 10.0, 0.01);
+    assert_eq!(pressed.report.max_layer_peel_mpa, 0.0);
+    assert_eq!(pressed.report.layer_safety_factor, 999.0);
+}
+
+#[test]
+fn sealed_cavity_weakens_the_section_around_it() {
+    let across = [-5.0, -4.0, 4.0, 5.0];
+    let mesh = grid_solid(&across, &across, &[0.0, 10.0, 90.0, 100.0], |i, j, k| {
+        [i, j, k] != [1, 1, 1]
+    });
+    let report = analyze(
+        part("box", mesh),
+        load("box", [0.0, 0.0, 360.0], SupportMode::MinZ),
+    )
+    .report;
+    assert_close(report.max_stress_mpa, 10.0, 0.01);
+}
+
+#[test]
+fn twisted_shaft_matches_torsion_theory() {
+    // The force passes beside a round post of 10 mm: 16 T / (π d³) at its surface.
+    let post = part("post", cylinder_mesh(5.0, 0.0, 100.0, 64));
+    let case = load("post", [0.0, 10.0, 0.0], SupportMode::MinZ);
+    let report = analyze(post, at([400.0, 0.0, 100.0], case)).report;
+    let twist = 16.0 * 4000.0 / (std::f32::consts::PI * 1000.0);
+    let bending = 2.0 * 16.0 * 1000.0 / (std::f32::consts::PI * 1000.0);
+    assert_close(
+        report.max_stress_mpa,
+        bending.hypot(3.0_f32.sqrt() * twist),
+        0.02,
+    );
+    assert!(
+        report.warnings.iter().any(|w| w.contains("395 mm away")),
+        "{:?}",
+        report.warnings
+    );
+}
+
+/// The beam with a slot that leaves the lower 4 mm of it between x = 50 and `50 + width`.
+fn notched_beam(width: f32) -> MeshData {
+    let mut x = steps(0.0, 50.0, 20);
+    x.extend(steps(50.0 + width, 100.0, 20));
+    grid_solid(&x, &steps(-5.0, 5.0, 4), &[0.0, 4.0, 10.0], |i, _, k| {
+        i != 20 || k == 0
+    })
+}
+
+#[test]
+fn notch_attracts_the_peak_however_narrow() {
+    let case = || load("beam", [0.0, 0.0, -10.0], SupportMode::MinX);
+    let plain = analyze(part("beam", beam_mesh()), case()).report;
+    for width in [10.0, 0.3] {
+        let beam = part("beam", notched_beam(width));
+        let analysis = analyze(beam.clone(), case());
+        let report = &analysis.report;
+        // 6 F L / (b h²) over the remaining 4 mm.
+        assert_close(report.max_stress_mpa, 6.0 * 500.0 / (10.0 * 16.0), 0.03);
+        assert!(report.max_stress_mpa > 2.5 * plain.max_stress_mpa);
+        let critical = report.critical_point_mm;
+        assert!((49.9..50.1).contains(&critical[0]), "{critical:?}");
+        assert!(critical[2] <= 4.01, "{critical:?}");
+        let in_notch = highest(severities(&beam, &analysis, |c| {
+            c[0] > 50.0 && c[0] < 50.0 + width && c[2] < 4.1
+        }));
+        let elsewhere = highest(severities(&beam, &analysis, |c| {
+            c[0] < 49.9 || c[0] > 50.1 + width
+        }));
+        assert!(in_notch > 2.0 * elsewhere, "{in_notch} {elsewhere}");
+    }
+}
+
+#[test]
+fn layers_are_the_weak_spot_of_a_bent_post_but_not_of_a_flat_beam() {
+    let post = analyze(
+        part("post", post_mesh()),
+        load("post", [30.0, 0.0, 0.0], SupportMode::MinZ),
+    )
+    .report;
+    assert_close(post.max_layer_peel_mpa, 18.0, 0.02);
+    assert_close(post.layer_safety_factor, 22.5 / 18.0, 0.02);
+    assert!(post.layer_safety_factor < post.safety_factor);
+    let [warning] = &post.warnings[..] else {
+        panic!("one warning expected: {:?}", post.warnings);
+    };
+    assert!(
+        warning.contains("delamination") && warning.contains("re-orient"),
+        "{warning}"
+    );
+
+    let flat = analyze(
+        part("beam", beam_mesh()),
+        load("beam", [0.0, 0.0, -30.0], SupportMode::MinX),
+    )
+    .report;
+    assert_close(flat.max_stress_mpa, post.max_stress_mpa, 0.01);
+    assert_eq!(flat.max_layer_peel_mpa, 0.0);
+    assert!(flat.warnings.is_empty(), "{:?}", flat.warnings);
+}
+
+#[test]
+fn overload_is_reported_and_saturates_the_heatmap() {
+    let case = load("post", [100.0, 0.0, 0.0], SupportMode::MinZ);
+    let analysis = analyze(part("post", post_mesh()), case);
+    let report = &analysis.report;
+    assert!(report.safety_factor < 1.0 && report.layer_safety_factor < 1.0);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("expected to fail"))
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("expected to split"))
+    );
+    assert!(analysis.severity_per_triangle.contains(&1.0));
+
+    // Metal has no layers to come apart.
+    let mut steel = part("post", post_mesh());
+    steel.material = Material::preset("steel");
+    let case = load("post", [350.0, 0.0, 0.0], SupportMode::MinZ);
+    let report = analyze(steel, case).report;
+    assert!(
+        report.safety_factor < 1.5 && report.warnings.len() == 1,
+        "{report:?}"
+    );
+}
+
+#[test]
+fn infill_lowers_the_strength_of_prints_only() {
+    let case = || load("post", [10.0, 0.0, 0.0], SupportMode::MinZ);
+    let strength = |infill: f32, is_payload: bool| {
+        let mut post = part("post", post_mesh());
+        post.infill = infill;
+        post.is_payload = is_payload;
+        let report = analyze(post, case()).report;
+        assert_close(report.max_stress_mpa, 6.0, 0.02);
+        assert_close(report.safety_factor, report.effective_yield_mpa / 6.0, 0.02);
+        (report.effective_yield_mpa, report.effective_layer_yield_mpa)
+    };
+    assert_eq!(strength(1.0, false), (50.0, 22.5));
+    let (in_plane, across) = strength(0.2, false);
+    assert_close(in_plane, 50.0 * 0.48, 1e-5);
+    assert_close(across, 22.5 * 0.48, 1e-5);
+    assert_eq!(strength(f32::NAN, false).0, 50.0 * 0.35);
+    assert_eq!(strength(0.2, true), (50.0, 50.0));
+}
+
+/// Phone stand of 72 mm width: a base of 96 x 5 mm, a lip of 14 mm at its front and a back plate of
+/// 5 mm that leans back by 25° from the vertical and is 90 mm high.
+fn phone_stand() -> Part {
+    let mut z = vec![0.0, 5.0, 12.0, 19.0];
+    z.extend(steps(25.0, 95.0, 14));
+    let y = [-48.0, -43.0, -29.0, -23.5, 0.0, 48.0];
+    let mut mesh = grid_solid(&steps(-36.0, 36.0, 12), &y, &z, |_, j, k| {
+        k == 0 || j == 2 || j == 0 && k < 3
+    });
+    for p in &mut mesh.positions {
+        if p[1] > -40.0 && p[1] < -10.0 {
+            p[1] += (p[2] - 5.0).max(0.0) * 25.0_f32.to_radians().tan();
+        }
+    }
+    let mut stand = part("stand", mesh);
+    stand.infill = 0.25;
+    assert!(stand.stats.watertight);
+    stand
+}
+
+#[test]
+fn leaning_phone_stand_is_weakest_at_the_foot_of_its_back() {
+    let stand = phone_stand();
+    let analysis = analyze(
+        stand.clone(),
+        load("stand", [0.0, 10.0, 0.0], SupportMode::Auto),
+    );
+    let report = &analysis.report;
+    assert_eq!(report.support_point_mm[2], 0.0);
+    assert_close(report.load_point_mm[2], 95.0, 0.001);
+    // A horizontal section of the plate is 72 x 5.5 mm. The cuts across the line from the support to
+    // the load are neither horizontal nor square to the plate, and err on the safe side.
+    let expected = 6.0 * 10.0 * 90.0 / (72.0 * 5.5 * 5.5);
+    let excess = report.max_layer_peel_mpa / expected;
+    assert!((0.97..1.12).contains(&excess), "{report:?}");
+    assert!(report.max_stress_mpa >= report.max_layer_peel_mpa);
+    assert!(
+        (4.0..12.0).contains(&report.critical_point_mm[2]),
+        "{report:?}"
+    );
+    assert!(report.layer_safety_factor < report.safety_factor);
+    assert!(report.summary.contains("25% infill"), "{}", report.summary);
+
+    let lip = highest(severities(&stand, &analysis, |c| {
+        c[1] < -42.9 && c[2] > 5.1
+    }));
+    let foot = highest(severities(&stand, &analysis, |c| {
+        c[1] > -30.0 && c[1] < -20.0 && c[2] > 5.1 && c[2] < 13.0
+    }));
+    let overall = analysis
+        .severity_per_triangle
+        .iter()
+        .copied()
+        .fold(0.0, f32::max);
+    assert_eq!(lip, 0.0);
+    assert_eq!(foot, overall);
+}
+
+/// Gallows: a post of 10 x 10 x 100 mm with an arm of 10 x 10 mm that reaches out to x = 85, on a
+/// foot of 60 x 40 x 5 mm.
+fn gallows() -> Part {
+    let mut x = vec![-30.0, -5.0];
+    x.extend(steps(5.0, 85.0, 16));
+    let mut z = vec![0.0, 5.0];
+    z.extend(steps(10.0, 90.0, 16));
+    z.push(100.0);
+    part(
+        "gallows",
+        grid_solid(&x, &[-20.0, -5.0, 5.0, 20.0], &z, |i, j, k| {
+            k == 0 && i < 7 || j == 1 && (i == 1 || k == 18 && i > 1)
+        }),
+    )
+}
+
+#[test]
+fn bracket_is_strained_in_its_post_and_in_its_arm() {
+    let gallows = gallows();
+    let case = at(
+        [85.0, 0.0, 95.0],
+        load("gallows", [0.0, 0.0, -5.0], SupportMode::Auto),
+    );
+    let analysis = analyze(gallows.clone(), case);
+    let report = &analysis.report;
+    // The whole post is bent by F · 85 mm and pressed by F.
+    assert_close(report.max_stress_mpa, 6.0 * 425.0 / 1000.0 + 0.05, 0.02);
+    assert_close(report.max_layer_peel_mpa, 6.0 * 425.0 / 1000.0 - 0.05, 0.02);
+    let severity =
+        |filter: &dyn Fn([f32; 3]) -> bool| highest(severities(&gallows, &analysis, filter));
+    let post = severity(&|c| c[2] > 40.0 && c[2] < 60.0);
+    assert_close(post, 2.5 / 22.5, 0.05);
+    // The arm, along the layers, is bent by F · 80 mm at its root and by nothing at its tip.
+    let arm = severity(&|c| c[0] > 5.0 && c[0] < 9.0 && c[2] > 90.0);
+    assert_close(arm, 6.0 * 385.0 / 1000.0 / 50.0, 0.1);
+    assert!(severity(&|c| c[0] > 82.0) < 0.1 * arm);
+    assert!(severity(&|c| c[2] < 5.1 && c[0].abs() > 15.0) < 0.2 * post);
+}
+
+#[test]
+fn joints_hold_a_part_in_auto_mode() {
+    let arm = part("arm", beam_mesh());
+    let base = part_at("base", box_mesh([0.0; 3], [5.0; 3]), [0.0, 0.0, -50.0]);
+    let anchored = |kind: JointKind, x: f32| JointDef {
+        anchor: [x, 0.0, 5.0],
+        ..joint("j", kind, "base", "arm")
+    };
+    let solve = |joints: Vec<JointDef>, support: SupportMode| {
+        let case = load("arm", [0.0, 0.0, -10.0], support);
+        analyze_jointed(vec![base.clone(), arm.clone()], joints, case).report
+    };
+    // Held at the end, by a point inside the arm and by one next to it.
+    for x in [0.0, 0.5, -3.0] {
+        let report = solve(vec![anchored(JointKind::Revolute, x)], SupportMode::Auto);
+        assert!(
+            (report.support_point_mm[0] - x.max(0.0)).abs() < 1e-3,
+            "{report:?}"
+        );
+        assert_close(report.load_point_mm[0], 100.0, 1e-3);
+        assert_close(report.max_stress_mpa, 0.06 * (100.0 - x.max(0.0)), 0.02);
+    }
+    // A rigid joint has precedence, and gears hold nothing.
+    let joints = vec![
+        anchored(JointKind::Gear, 90.0),
+        anchored(JointKind::Revolute, 0.0),
+        anchored(JointKind::Fixed, 40.0),
+    ];
+    let report = solve(joints.clone(), SupportMode::Auto);
+    assert_close(report.support_point_mm[0], 40.0, 1e-3);
+    assert_close(report.max_stress_mpa, 3.6, 0.02);
+    // An explicit support ignores the joints.
+    let report = solve(joints, SupportMode::MinX);
+    assert_close(report.max_stress_mpa, 6.0, 0.02);
+    // A gear alone does not hold the arm, so it rests on its underside.
+    let report = solve(vec![anchored(JointKind::Gear, 90.0)], SupportMode::Auto);
+    assert_eq!(report.support_point_mm[2], 0.0);
+}
+
+#[test]
+fn arm_on_a_pin_is_weakest_at_the_hole() {
+    // The hole of 6 x 6 mm leaves two strips of 2 mm on either side of the pin.
+    let mut x = vec![-8.0, -3.0, 3.0];
+    x.extend(steps(8.0, 100.0, 20));
+    let mesh = grid_solid(&x, &[-5.0, -3.0, 3.0, 5.0], &[0.0, 10.0], |i, j, _| {
+        [i, j] != [1, 1]
+    });
+    let hinge = JointDef {
+        anchor: [0.0, 0.0, 5.0],
+        ..joint("pin", JointKind::Revolute, "ground", "arm")
+    };
+    let case = load("arm", [0.0, 0.0, -10.0], SupportMode::Auto);
+    let report = analyze_jointed(vec![part("arm", mesh)], vec![hinge], case).report;
+    assert_eq!(report.support_point_mm, [0.0, 0.0, 5.0]);
+    assert_close(report.max_stress_mpa, 6.0 * 1000.0 / (4.0 * 100.0), 0.03);
+    assert!(report.critical_point_mm[0].abs() < 1.0, "{report:?}");
+}
+
+#[test]
+fn free_branch_and_overhang_carry_nothing() {
+    // Two posts on one foot, of which only the left one is loaded halfway up.
+    let mut z = vec![0.0, 5.0];
+    z.extend(steps(10.0, 100.0, 18));
+    let mesh = grid_solid(&[0.0, 10.0, 40.0, 50.0], &[0.0, 10.0], &z, |i, _, k| {
+        k == 0 || i != 1
+    });
+    let fork = part("fork", mesh);
+    let case = at(
+        [0.0, 5.0, 50.0],
+        load("fork", [10.0, 0.0, 0.0], SupportMode::BedContact),
+    );
+    let analysis = analyze(fork.clone(), case);
+    assert_close(analysis.report.max_stress_mpa, 6.0 * 450.0 / 1000.0, 0.03);
+    let severity =
+        |filter: &dyn Fn([f32; 3]) -> bool| highest(severities(&fork, &analysis, filter));
+    assert_eq!(severity(&|c| c[0] > 30.0 && c[2] > 5.1), 0.0);
+    assert!(severity(&|c| c[0] < 11.0 && c[2] > 5.1 && c[2] < 10.0) > 0.1);
+    assert!(severity(&|c| c[0] < 11.0 && c[2] > 65.0) < 1e-3);
+}
+
+#[test]
+fn push_on_a_corner_does_not_count_the_corner_itself() {
+    let case = load("post", [10.0, 0.0, 0.0], SupportMode::MinZ);
+    let centered = analyze(part("post", post_mesh()), case.clone()).report;
+    let corner = analyze(part("post", post_mesh()), at([5.0, 0.0, 100.0], case)).report;
+    assert_close(corner.max_stress_mpa, centered.max_stress_mpa, 0.02);
+    assert!(corner.critical_point_mm[2] < 1.0, "{corner:?}");
+}
+
+#[test]
+fn load_on_the_support_does_not_bend_the_part() {
+    let case = at([0.0; 3], load("post", [10.0, 0.0, 0.0], SupportMode::MinZ));
+    let report = analyze(part("post", post_mesh()), case).report;
+    assert!(report.max_stress_mpa < 0.5, "{report:?}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("right at the support"))
+    );
+}
+
+#[test]
+fn winding_and_loose_shells_do_not_matter() {
+    let case = || load("post", [10.0, 0.0, 0.0], SupportMode::MinZ);
+    let mut inside_out = post_mesh();
+    for tri in &mut inside_out.indices {
+        tri.swap(0, 1);
+    }
+    let report = analyze(part("post", inside_out), case()).report;
+    assert_close(report.max_stress_mpa, 6.0, 0.02);
+
+    // A post imported as two blocks that touch but share no vertex.
+    let mut stacked = box_mesh([-5.0, -5.0, 0.0], [5.0, 5.0, 50.0]);
+    let top = box_mesh([-5.0, -5.0, 50.0005], [5.0, 5.0, 100.0]);
+    let first = stacked.positions.len() as u32;
+    stacked.positions.extend(top.positions);
+    stacked
+        .indices
+        .extend(top.indices.iter().map(|t| t.map(|v| v + first)));
+    let report = analyze(part("post", stacked), case()).report;
+    assert_close(report.max_stress_mpa, 6.0, 0.02);
+}
+
+#[test]
+fn round_and_detailed_parts_work() {
+    let ball = part_at("ball", sphere_mesh(20.0, 200), [0.0, 0.0, 20.0]);
+    assert!(ball.mesh.indices.len() > 30_000);
+    let analysis = analyze(ball, load("ball", [5.0, 0.0, 0.0], SupportMode::Auto));
+    assert!(
+        analysis.report.max_stress_mpa > 0.0,
+        "{:?}",
+        analysis.report
+    );
+}
+
+#[test]
+fn unusable_loads_are_errors() {
+    let empty = part("empty", MeshData::default());
+    let sheet = MeshData::new(
+        vec![[0.0; 3], [9.0, 0.0, 0.0], [0.0, 9.0, 0.0]],
+        vec![[0, 1, 2]],
+    );
+    let scene = assembly(
+        vec![part("post", post_mesh()), empty, part("sheet", sheet)],
+        vec![],
+    );
+    let push = [1.0, 0.0, 0.0];
+    let auto = SupportMode::Auto;
+    let error = |case: LoadCase| analyze_stress(&scene, &case).unwrap_err().to_string();
+    let unknown = error(load("nope", push, auto));
+    assert!(
+        unknown.contains("nope") && unknown.contains("post"),
+        "{unknown}"
+    );
+    assert!(error(load("empty", push, auto)).contains("no geometry"));
+    assert!(error(load("sheet", push, auto)).contains("no solid cross-section"));
+    assert!(error(load("post", [0.0; 3], auto)).contains("force"));
+    assert!(error(load("post", [f32::NAN, 0.0, 1.0], auto)).contains("force"));
+    assert!(error(load("post", [f32::INFINITY, 0.0, 1.0], auto)).contains("force"));
+    let nowhere = at([0.0, f32::NAN, 0.0], load("post", push, auto));
+    assert!(error(nowhere).contains("point"));
+
+    // Extreme but finite loads still give finite numbers.
+    analyze(
+        part("post", post_mesh()),
+        load("post", [f32::MAX, 0.0, 0.0], auto),
+    );
+    let far = at(
+        [0.0, 0.0, f32::MAX],
+        load("post", [f32::MAX, 0.0, 0.0], auto),
+    );
+    analyze(part("post", post_mesh()), far);
+    analyze(
+        part("post", post_mesh()),
+        load("post", [1.0e-30, 0.0, 0.0], auto),
+    );
+}

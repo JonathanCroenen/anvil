@@ -1,3 +1,4 @@
+mod drag;
 mod report;
 mod working_loads;
 
