@@ -58,7 +58,9 @@ pub struct OverlayData<'a> {
 
 /// Projects a 3D world-space point (mm) into `egui` viewport coordinates.
 ///
-/// Returns `None` when the point lies behind the camera or outside the `0..1` clip depth range.
+/// Returns `None` when the point lies outside the `0..1` clip depth range. That range starts just in
+/// front of a perspective camera, and far behind the eye of an orthographic one, which shows what is
+/// there as well.
 pub fn project_world_to_screen(world: Vec3, view_proj: Mat4, rect: Rect) -> Option<Pos2> {
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return None;
@@ -178,6 +180,14 @@ pub fn draw_viewport_overlay(ui: &egui::Ui, data: &OverlayData<'_>) {
     draw_hud(&painter, data);
 }
 
+fn projection_label(camera: &OrbitCamera) -> &'static str {
+    if camera.orthographic {
+        "Ortho"
+    } else {
+        "Persp"
+    }
+}
+
 /// Shortens a long annotation to its first characters.
 fn preview_text(text: &str) -> String {
     if text.chars().count() <= MAX_PREVIEW_CHARS {
@@ -245,9 +255,10 @@ fn draw_hud(painter: &egui::Painter, data: &OverlayData<'_>) {
         .hover_part
         .map_or_else(String::new, |p| format!("  |  Hover: {p}"));
     let main_line = format!(
-        "Tool: {}  |  View: {}  |  Parts: {}{hover}",
+        "Tool: {}  |  View: {} ({})  |  Parts: {}{hover}",
         data.tool.label(),
         data.active_view_label,
+        projection_label(data.camera),
         data.assembly.parts.len(),
     );
     lines.push((main_line, Color32::from_rgb(226, 232, 240)));
@@ -325,5 +336,41 @@ mod tests {
         // A point behind the camera does not project.
         let behind = camera.eye_position() + camera.basis().2 * 50.0;
         assert!(project_world_to_screen(behind, vp, rect).is_none());
+    }
+
+    #[test]
+    fn orthographic_projection_is_to_scale_at_any_depth() {
+        let rect = Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::new(800.0, 600.0));
+        for distance in [0.5, 250.0, 5000.0] {
+            let camera = OrbitCamera {
+                target: Vec3::new(30.0, -20.0, 10.0),
+                distance,
+                orthographic: true,
+                ..OrbitCamera::default()
+            };
+            let vp = camera.view_proj(rect.aspect_ratio());
+            let (right, up, back) = camera.basis();
+            let visible_mm = 2.0 * distance * (0.5 * camera.fov_y_deg).to_radians().tan();
+            let points_per_mm = rect.height() / visible_mm;
+            let (x, y) = (0.3 * visible_mm, -0.2 * visible_mm);
+            let expected = rect.center() + Vec2::new(x, -y) * points_per_mm;
+
+            // The eye is at `distance`, so the last depths are beside and behind it.
+            for depth in [-1000.0, 0.0, 0.5 * distance, distance, distance + 1000.0] {
+                let world = camera.target + right * x + up * y + back * depth;
+                let shown = project_world_to_screen(world, vp, rect)
+                    .unwrap_or_else(|| panic!("hidden at depth {depth} from {distance}"));
+                assert!(
+                    shown.distance(expected) < 0.5,
+                    "{shown:?} instead of {expected:?} at depth {depth} from {distance}"
+                );
+            }
+
+            // The depth range still ends somewhere.
+            for depth in [-1.0e6, 1.0e6] {
+                let world = camera.target + back * depth;
+                assert!(project_world_to_screen(world, vp, rect).is_none());
+            }
+        }
     }
 }

@@ -2,7 +2,9 @@
 
 use crate::app::{AnvilApp, BridgeStatus, PoseSource};
 use crate::overlay::ViewportTool;
-use anvil_core::{ContactMode, ExportFormat, ParamOverrides, Part};
+use anvil_core::{
+    ContactMode, DEFAULT_PRINT_SPACING_MM, ExportFormat, ExportLayout, ParamOverrides, Part,
+};
 use anvil_render::ViewPreset;
 use eframe::egui::{self, Color32, RichText, Sense, Vec2};
 use glam::Vec3;
@@ -67,6 +69,7 @@ pub enum FileDialogState {
         format: ExportFormat,
         path: String,
         include_payloads: bool,
+        layout: ExportLayout,
     },
 }
 
@@ -129,6 +132,7 @@ impl AnvilApp {
                     format: ExportFormat::Stl,
                     path: format!("{}.stl", safe_stem(&self.assembly.name)),
                     include_payloads: false,
+                    layout: ExportLayout::Assembled,
                 });
             }
             if ui.button("Export 3MF").clicked() {
@@ -136,6 +140,7 @@ impl AnvilApp {
                     format: ExportFormat::ThreeMf,
                     path: format!("{}.3mf", safe_stem(&self.assembly.name)),
                     include_payloads: false,
+                    layout: ExportLayout::Assembled,
                 });
             }
 
@@ -159,6 +164,8 @@ impl AnvilApp {
             if ui.button("Fit").on_hover_text("Fit assembly to view").clicked() {
                 self.fit_camera();
             }
+            ui.toggle_value(&mut self.camera.orthographic, "Ortho")
+                .on_hover_text("Orthographic (parallel) projection instead of perspective");
 
             ui.separator();
 
@@ -570,6 +577,8 @@ impl AnvilApp {
                     });
                 });
 
+                draw_collider_badge(ui, &part.stats.collider_kind);
+
                 let s = part.stats.size_mm;
                 ui.label(
                     RichText::new(format!(
@@ -769,6 +778,18 @@ impl AnvilApp {
                         );
                     });
                     ui.label(RichText::new(&res.summary).small());
+                    draw_messages(
+                        ui,
+                        "Expectation Failures",
+                        &res.expectation_failures,
+                        Color32::from_rgb(248, 113, 113),
+                    );
+                    draw_messages(
+                        ui,
+                        "Warnings",
+                        &res.warnings,
+                        Color32::from_rgb(251, 191, 36),
+                    );
 
                     if let Some(min_c) = res.min_observed_clearance_mm {
                         ui.label(
@@ -1314,6 +1335,7 @@ impl AnvilApp {
                 format,
                 path,
                 include_payloads,
+                layout,
             } => {
                 let title = match format {
                     ExportFormat::Stl => "Export Binary STL",
@@ -1327,6 +1349,15 @@ impl AnvilApp {
                         ui.label("Output path:");
                         ui.add(egui::TextEdit::singleline(path).desired_width(360.0));
                         ui.checkbox(include_payloads, "Include non-printable payloads");
+                        ui.horizontal(|ui| {
+                            ui.label("Layout:");
+                            ui.selectable_value(layout, ExportLayout::Assembled, "Assembled")
+                                .on_hover_text("Parts where the design has them");
+                            ui.selectable_value(layout, ExportLayout::Print, "Print Plate")
+                                .on_hover_text(format!(
+                                    "Parts side by side on the bed, {DEFAULT_PRINT_SPACING_MM} mm apart"
+                                ));
+                        });
                         draw_dialog_error(ui, error);
                         ui.horizontal(|ui| {
                             if ui.button("Export").clicked() {
@@ -1356,7 +1387,8 @@ impl AnvilApp {
                 format,
                 path,
                 include_payloads,
-            } => self.export_to_path(&user_path(path), *format, *include_payloads),
+                layout,
+            } => self.export_to_path(&user_path(path), *format, *include_payloads, *layout),
         };
         match result {
             Ok(message) => self.set_status(message, false),
@@ -1392,6 +1424,59 @@ fn draw_dialog_error(ui: &mut egui::Ui, error: Option<&str>) {
     if let Some(error) = error {
         draw_error_banner(ui, error);
     }
+}
+
+/// Lists messages of a simulation under a title, or nothing if there are none.
+fn draw_messages(ui: &mut egui::Ui, title: &str, messages: &[String], color: Color32) {
+    if messages.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(format!("{title} ({})", messages.len()))
+            .strong()
+            .color(color),
+    );
+    for message in messages {
+        ui.label(RichText::new(format!("! {message}")).small().color(color));
+    }
+}
+
+/// Shows which shape stands in for a part in the physics simulation.
+fn draw_collider_badge(ui: &mut egui::Ui, kind: &str) {
+    if kind.is_empty() {
+        return;
+    }
+    let meaning = match kind {
+        "compound_convex" => {
+            "Convex pieces made by the script, such as the hub and teeth of a gear"
+        }
+        "auto_vhacd" | "trimesh" => {
+            "The mesh itself if the part is fixed, or else convex pieces that approximate it"
+        }
+        "convex_hull" => "Convex hull of the part, which fills its holes and gaps",
+        _ => "Simple shape in place of the mesh",
+    };
+    let color = if kind == "compound_convex" {
+        Color32::from_rgb(74, 222, 128)
+    } else {
+        Color32::from_rgb(203, 213, 225)
+    };
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Collider")
+                .small()
+                .color(Color32::from_rgb(148, 163, 184)),
+        );
+        ui.label(
+            RichText::new(kind)
+                .small()
+                .monospace()
+                .color(color)
+                .background_color(Color32::from_rgb(31, 39, 53)),
+        )
+        .on_hover_text(meaning);
+    });
 }
 
 fn contact_mode_label(mode: ContactMode) -> &'static str {

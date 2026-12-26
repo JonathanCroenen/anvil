@@ -5,6 +5,7 @@ use crate::bridge::handle_command;
 use crate::examples::{MESHING_GEARS_JS, PHONE_STAND_JS};
 use anvil_core::{BridgeCommand, BridgeResponse, PartMotionSummary, Pose, PushDef, SimKeyframe};
 use anvil_render::pick_visible_surface;
+use eframe::egui::{Color32, Pos2, Shape};
 use std::collections::BTreeMap;
 
 /// Parameters whose values are off their step grid, have no step, or have no range.
@@ -59,9 +60,14 @@ impl Gui {
     }
 
     fn frame(&mut self) -> egui::FullOutput {
+        self.frame_with(Vec::new())
+    }
+
+    fn frame_with(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
         let size = egui::vec2(1440.0, 900.0);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
             ..Default::default()
         };
         let app = &mut self.app;
@@ -69,6 +75,82 @@ impl Gui {
         // Nothing uploads the textures, which egui insists on being told.
         output.textures_delta.clear();
         output
+    }
+
+    /// Everything that is drawn once the layout has settled.
+    fn shapes(&mut self) -> Vec<Shape> {
+        fn flatten(shape: Shape, all: &mut Vec<Shape>) {
+            match shape {
+                Shape::Vec(shapes) => shapes.into_iter().for_each(|s| flatten(s, all)),
+                shape => all.push(shape),
+            }
+        }
+        self.frame();
+        self.frame();
+        let mut all = Vec::new();
+        for clipped in self.frame().shapes {
+            flatten(clipped.shape, &mut all);
+        }
+        all
+    }
+
+    /// The texts on screen with their colors and centers.
+    fn texts(&mut self) -> Vec<(String, Color32, Pos2)> {
+        let shapes = self.shapes().into_iter();
+        shapes
+            .filter_map(|shape| match shape {
+                Shape::Text(text) => {
+                    let job = &text.galley.job;
+                    let color = job.sections.first()?.format.color;
+                    Some((
+                        job.text.clone(),
+                        color,
+                        text.visual_bounding_rect().center(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn text_color(&mut self, text: &str) -> Color32 {
+        let texts = self.texts();
+        let found = texts.iter().find(|(shown, ..)| shown == text);
+        found
+            .unwrap_or_else(|| panic!("no `{text}` in {texts:?}"))
+            .1
+    }
+
+    /// The line in the corner of the viewport that starts with the active tool.
+    fn hud(&mut self) -> String {
+        let mut texts = self.texts().into_iter();
+        texts
+            .find(|(text, ..)| text.starts_with("Tool: "))
+            .unwrap()
+            .0
+    }
+
+    /// Clicks with the pointer on the screen.
+    fn click_at(&mut self, pos: Pos2) {
+        self.frame_with(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            self.frame_with(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            }]);
+        }
+    }
+
+    /// Clicks the only widget with this text.
+    fn click_text(&mut self, text: &str) {
+        let texts = self.texts();
+        let found: Vec<_> = texts.iter().filter(|(shown, ..)| shown == text).collect();
+        let [(.., pos)] = found[..] else {
+            panic!("{} times `{text}` in {texts:?}", found.len());
+        };
+        self.click_at(*pos);
     }
 
     /// How long the window sleeps after settling.
@@ -523,9 +605,99 @@ fn crashed_simulation_is_reported_and_wakes_the_window() {
     );
 }
 
+#[test]
+fn physics_panel_lists_missed_expectations_and_warnings() {
+    let mut gui = Gui::new(PLATE_JS);
+    gui.app.right_tab = RightTab::Physics;
+    let failures = [
+        "'body' moved 0.00 mm, expected at least 5.00 mm",
+        "second failure",
+    ];
+    let warning = "motor on joint 'hinge' ('body') produced almost no motion";
+    let titles = ["Expectation Failures (2)", "Warnings (1)"];
+    let shows_any_title = |gui: &mut Gui| {
+        let texts = gui.texts();
+        texts
+            .iter()
+            .any(|(text, ..)| titles.contains(&text.as_str()))
+    };
+
+    gui.app.load_sim_result(Some(sim_result("body", &[])));
+    assert!(!shows_any_title(&mut gui));
+
+    gui.app.load_sim_result(Some(SimResult {
+        passed: false,
+        warnings: vec![warning.into()],
+        expectation_failures: failures.map(String::from).to_vec(),
+        ..sim_result("body", &[])
+    }));
+    let red = gui.text_color("FAIL");
+    let amber = Color32::from_rgb(251, 191, 36);
+    assert_eq!(gui.text_color(titles[0]), red);
+    for failure in failures {
+        assert_eq!(gui.text_color(&format!("! {failure}")), red);
+    }
+    assert_eq!(gui.text_color(titles[1]), amber);
+    assert_eq!(gui.text_color(&format!("! {warning}")), amber);
+
+    gui.app.load_sim_result(None);
+    assert!(!shows_any_title(&mut gui));
+}
+
 // ---------------------------------------------------------------------------------------------
 // Viewport tools
 // ---------------------------------------------------------------------------------------------
+
+#[test]
+fn ortho_button_changes_only_the_projection() {
+    let mut gui = Gui::new(PLATE_JS);
+    assert!(gui.hud().contains("View: Iso (Persp)"));
+    let perspective = gui.app.camera;
+    assert!(!perspective.orthographic);
+
+    gui.click_text("Ortho");
+    let orthographic = OrbitCamera {
+        orthographic: true,
+        ..perspective
+    };
+    assert_eq!(gui.app.camera, orthographic);
+    assert!(gui.hud().contains("View: Iso (Ortho)"));
+
+    // The projection outlasts other views, fitting and other designs.
+    gui.click_text("Front");
+    gui.click_text("Fit");
+    assert!(gui.hud().contains("View: Front (Ortho)"));
+    gui.app.load_example(&BUILT_IN_EXAMPLES[1]);
+    assert!(gui.app.camera.orthographic);
+
+    gui.click_text("Ortho");
+    assert!(!gui.app.camera.orthographic);
+    assert!(gui.hud().contains("View: Front (Persp)"));
+}
+
+#[test]
+fn markers_appear_where_the_surface_was_clicked() {
+    let clicked = Pos2::new(735.0, 470.0);
+    // Zoomed in far enough, the eye of an orthographic camera is inside the plate.
+    for (orthographic, zoom) in [(false, 1.0), (true, 1.0), (true, 40.0)] {
+        let mut gui = Gui::new(PLATE_JS);
+        gui.app.camera.orthographic = orthographic;
+        gui.app.camera.zoom(zoom);
+        gui.frame();
+        gui.click_at(clicked);
+        assert!(gui.app.inspect_hit.is_some(), "{orthographic} {zoom}");
+        let shapes = gui.shapes();
+        let marker = shapes.iter().find_map(|shape| match shape {
+            Shape::Circle(circle) if circle.radius == 6.0 => Some(circle.center),
+            _ => None,
+        });
+        let marker = marker.unwrap_or_else(|| panic!("no marker: {orthographic} {zoom}"));
+        assert!(
+            marker.distance(clicked) < 0.5,
+            "{marker:?} instead of {clicked:?}: {orthographic} {zoom}"
+        );
+    }
+}
 
 /// Views in which the block of [`PUSHED_JS`] is not where it was designed.
 fn displaced_views() -> [(f32, Option<Pose>); 3] {
@@ -759,6 +931,7 @@ fn failed_dialogs_stay_open_with_the_typed_path() {
         format: ExportFormat::Stl,
         path: path.to_owned(),
         include_payloads: true,
+        layout: ExportLayout::Print,
     };
     let mut gui = Gui::new(PLATE_JS);
     let entered = |gui: &Gui| match gui.app.dialog.as_ref().expect("the dialog is open") {
@@ -807,6 +980,42 @@ fn failed_dialogs_stay_open_with_the_typed_path() {
 }
 
 #[test]
+fn export_dialog_offers_a_print_plate() {
+    let dir = TempDir::new("export_layout");
+    let mut gui = Gui::new(PUSHED_JS);
+    let expected = |gui: &Gui, layout| {
+        let assembly = &gui.app.assembly;
+        let spacing = DEFAULT_PRINT_SPACING_MM;
+        anvil_core::export_stl_bytes_with_layout(assembly, false, layout, spacing).unwrap()
+    };
+    let assembled = expected(&gui, ExportLayout::Assembled);
+    let print_plate = expected(&gui, ExportLayout::Print);
+    assert_ne!(assembled, print_plate);
+
+    for (name, choice, contents) in [
+        ("default.stl", None, &assembled),
+        ("print.stl", Some("Print Plate"), &print_plate),
+        ("assembled.stl", Some("Assembled"), &assembled),
+    ] {
+        gui.click_text("Export STL");
+        let file = dir.0.join(name);
+        match &mut gui.app.dialog {
+            Some(FileDialogState::Export { path, layout, .. }) => {
+                *path = file.display().to_string();
+                assert_eq!(*layout, ExportLayout::Assembled);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        if let Some(choice) = choice {
+            gui.click_text(choice);
+        }
+        gui.click_text("Export");
+        assert!(gui.app.dialog.is_none(), "{:?}", gui.app.dialog_error);
+        assert!(std::fs::read(&file).unwrap() == *contents, "{name}");
+    }
+}
+
+#[test]
 fn printability_report_is_outdated_by_any_input() {
     let edits: [fn(&mut AnvilApp); 5] = [
         |app| app.print_nozzle_mm = 0.6,
@@ -828,6 +1037,17 @@ fn printability_report_is_outdated_by_any_input() {
     }
     gui.app.load_example(&BUILT_IN_EXAMPLES[0]);
     assert!(gui.app.print_report.is_none(), "a report of another design");
+}
+
+#[test]
+fn parts_tab_shows_the_collider_of_every_part() {
+    let mut gui = Gui::new(MESHING_GEARS_JS);
+    gui.app.left_tab = LeftTab::Parts;
+    let kinds: Vec<&str> = vec!["auto_vhacd", "compound_convex", "compound_convex"];
+    let texts = gui.texts();
+    let shown = texts.iter().map(|(text, ..)| text.as_str());
+    let shown: Vec<&str> = shown.filter(|text| kinds.contains(text)).collect();
+    assert_eq!(shown, kinds);
 }
 
 #[test]

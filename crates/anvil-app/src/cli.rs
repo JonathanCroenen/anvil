@@ -1,8 +1,8 @@
 //! CLI argument definitions (`clap`) and headless subcommand runners.
 
 use anvil_core::{
-    Assembly, ContactMode, DEFAULT_BRIDGE_PORT, ExportFormat, ParamOverrides, PrintabilityReport,
-    SimResult,
+    Assembly, ContactMode, DEFAULT_BRIDGE_PORT, DEFAULT_PRINT_SPACING_MM, ExportFormat,
+    ExportLayout, ParamOverrides, PrintabilityReport, SimResult,
 };
 use anvil_render::{OffscreenRenderer, RenderOptions, SectionPlane, ViewPreset};
 use anyhow::{Context, Result, bail};
@@ -142,6 +142,23 @@ impl From<CliExportFormat> for ExportFormat {
     }
 }
 
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliExportLayout {
+    /// Parts where the design has them.
+    Assembled,
+    /// Parts side by side, each resting on the print bed.
+    Print,
+}
+
+impl From<CliExportLayout> for ExportLayout {
+    fn from(layout: CliExportLayout) -> Self {
+        match layout {
+            CliExportLayout::Assembled => ExportLayout::Assembled,
+            CliExportLayout::Print => ExportLayout::Print,
+        }
+    }
+}
+
 #[derive(Args, Debug, Clone)]
 pub struct RenderArgs {
     /// Path to the `.js` CAD script.
@@ -152,6 +169,9 @@ pub struct RenderArgs {
     /// Camera preset or `sheet` for a 2x2 contact sheet.
     #[arg(long, value_enum, default_value_t = CliView::Iso)]
     pub view: CliView,
+    /// Use an orthographic (parallel) projection instead of perspective.
+    #[arg(long = "ortho")]
+    pub orthographic: bool,
     /// Image width in pixels.
     #[arg(long, default_value_t = 1024)]
     pub width: u32,
@@ -217,7 +237,7 @@ pub struct CheckArgs {
     #[arg(long, value_parser = parse_bed_size, default_value = "220,220,220")]
     pub bed: [f32; 3],
     /// Minimum desired clearance between separate parts (mm).
-    #[arg(long, default_value_t = 0.2, allow_hyphen_values = true, value_parser = parse_clearance)]
+    #[arg(long, default_value_t = 0.2, allow_hyphen_values = true, value_parser = parse_non_negative)]
     pub clearance: f32,
     /// Print the full [`PrintabilityReport`] as JSON.
     #[arg(long)]
@@ -237,6 +257,12 @@ pub struct ExportArgs {
     /// Output format (inferred from `--out` extension when omitted).
     #[arg(long, value_enum)]
     pub format: Option<CliExportFormat>,
+    /// Where the parts go in the exported file.
+    #[arg(long, value_enum, default_value_t = CliExportLayout::Assembled)]
+    pub layout: CliExportLayout,
+    /// Gap between the parts of the `print` layout in mm.
+    #[arg(long, value_name = "MM", default_value_t = DEFAULT_PRINT_SPACING_MM, allow_hyphen_values = true, value_parser = parse_non_negative)]
+    pub spacing: f32,
     /// Include non-printable payload parts in the exported file.
     #[arg(long)]
     pub include_payloads: bool,
@@ -297,7 +323,7 @@ fn parse_positive(raw: &str) -> Result<f32, String> {
         .ok_or_else(|| format!("must be greater than 0, got `{raw}`"))
 }
 
-fn parse_clearance(raw: &str) -> Result<f32, String> {
+fn parse_non_negative(raw: &str) -> Result<f32, String> {
     Some(parse_finite(raw)?)
         .filter(|&v| v >= 0.0)
         .ok_or_else(|| format!("must not be negative, got `{raw}`"))
@@ -386,6 +412,7 @@ pub fn run_render(args: &RenderArgs) -> Result<RenderOutputSummary> {
         show_payloads: !args.no_payloads,
         overhang_heatmap: args.heatmap,
         overhang_angle_deg: args.overhang_angle,
+        orthographic: args.orthographic,
         ..RenderOptions::default()
     };
 
@@ -460,6 +487,7 @@ pub fn check_passes(report: &PrintabilityReport) -> bool {
 pub struct ExportOutputSummary {
     pub bytes: usize,
     pub format: ExportFormat,
+    pub layout: ExportLayout,
     pub assembly_name: String,
     pub out_path: PathBuf,
 }
@@ -467,10 +495,19 @@ pub struct ExportOutputSummary {
 pub fn run_export(args: &ExportArgs) -> Result<ExportOutputSummary> {
     let format = resolve_export_format(&args.out, args.format)?;
     let assembly = load_and_evaluate(&args.file, &args.params)?;
-    let bytes = anvil_core::export_assembly(&assembly, &args.out, format, args.include_payloads)?;
+    let layout = args.layout.into();
+    let bytes = anvil_core::export_assembly_with_layout(
+        &assembly,
+        &args.out,
+        format,
+        args.include_payloads,
+        layout,
+        args.spacing,
+    )?;
     Ok(ExportOutputSummary {
         bytes,
         format,
+        layout,
         assembly_name: assembly.name,
         out_path: args.out.clone(),
     })
@@ -485,6 +522,17 @@ pub fn format_sim_summary(result: &SimResult) -> String {
         result.test_name, result.duration_s, result.contact_mode
     );
     let _ = writeln!(out, "Summary: {}", result.summary);
+    for (title, messages) in [
+        ("Expectation failures", &result.expectation_failures),
+        ("Warnings", &result.warnings),
+    ] {
+        if !messages.is_empty() {
+            let _ = writeln!(out, "{title} ({}):", messages.len());
+            for message in messages {
+                let _ = writeln!(out, "  ! {message}");
+            }
+        }
+    }
     if let Some(min_c) = result.min_observed_clearance_mm {
         let _ = writeln!(out, "Min observed clearance: {min_c:.3} mm");
     }
@@ -660,6 +708,7 @@ mod tests {
             "out.png",
             "--view",
             "sheet",
+            "--ortho",
             "--width",
             "640",
             "--height",
@@ -684,6 +733,7 @@ mod tests {
         match cli.command {
             Some(Commands::Render(args)) => {
                 assert_eq!(args.view, CliView::Sheet);
+                assert!(args.orthographic);
                 assert_eq!((args.width, args.height), (640, 480));
                 assert_eq!(args.explode, 0.5);
                 assert!(args.heatmap);
@@ -755,12 +805,18 @@ mod tests {
             "--out",
             "stand.3mf",
             "--include-payloads",
+            "--layout",
+            "print",
+            "--spacing",
+            "8",
         ])
         .unwrap();
         match cli.command {
             Some(Commands::Export(args)) => {
                 assert!(args.format.is_none());
                 assert!(args.include_payloads);
+                assert_eq!(args.layout, CliExportLayout::Print);
+                assert_eq!(args.spacing, 8.0);
                 assert_eq!(
                     resolve_export_format(&args.out, args.format).unwrap(),
                     ExportFormat::ThreeMf
@@ -781,6 +837,7 @@ mod tests {
             file: file.clone(),
             out: png_path.clone(),
             view: CliView::Iso,
+            orthographic: false,
             width: 320,
             height: 240,
             explode: 0.0,
@@ -806,6 +863,7 @@ mod tests {
             file: file.clone(),
             out: sheet_path.clone(),
             view: CliView::Sheet,
+            orthographic: false,
             width: 320,
             height: 240,
             explode: 0.0,
@@ -857,6 +915,8 @@ mod tests {
             file: file.clone(),
             out: stl_path.clone(),
             format: None,
+            layout: CliExportLayout::Assembled,
+            spacing: DEFAULT_PRINT_SPACING_MM,
             include_payloads: false,
             params: vec![],
         })
@@ -874,6 +934,8 @@ mod tests {
             file,
             out: mf_path.clone(),
             format: None,
+            layout: CliExportLayout::Assembled,
+            spacing: DEFAULT_PRINT_SPACING_MM,
             include_payloads: true,
             params: vec![],
         })
@@ -920,6 +982,8 @@ mod tests {
             file,
             out: stl_path.clone(),
             format: Some(CliExportFormat::Stl),
+            layout: CliExportLayout::Assembled,
+            spacing: DEFAULT_PRINT_SPACING_MM,
             include_payloads: false,
             params: vec![],
         })
@@ -969,6 +1033,163 @@ mod tests {
         }
     }
 
+    /// Runs the subcommand `args` that writes to `--out`, and returns the file.
+    fn output_of(args: &[&str]) -> Vec<u8> {
+        let cli = Cli::try_parse_from(["anvil"].iter().chain(args)).unwrap();
+        let path = match cli.command {
+            Some(Commands::Render(args)) => run_render(&args).unwrap().out_path,
+            Some(Commands::Export(args)) => run_export(&args).unwrap().out_path,
+            other => panic!("unexpected {other:?}"),
+        };
+        std::fs::read(path).unwrap()
+    }
+
+    /// Smallest and largest coordinates in a binary STL file.
+    fn stl_bounds(stl: &[u8]) -> ([f32; 3], [f32; 3]) {
+        let mut bounds = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for triangle in stl[84..].as_chunks::<50>().0 {
+            // The normal comes first and an attribute follows the three corners.
+            for (i, bytes) in triangle[12..48].as_chunks::<4>().0.iter().enumerate() {
+                let v = f32::from_le_bytes(*bytes);
+                bounds.0[i % 3] = bounds.0[i % 3].min(v);
+                bounds.1[i % 3] = bounds.1[i % 3].max(v);
+            }
+        }
+        bounds
+    }
+
+    #[test]
+    fn ortho_renders_without_perspective() {
+        let dir = temp_dir("ortho");
+        let file = dir.join("tower.js");
+        std::fs::write(&file, r#"assembly("a").part("tower", box(20, 20, 60));"#).unwrap();
+        let out = dir.join("a.png");
+        let render = |extra: &[&str]| {
+            let (file, out) = (file.to_str().unwrap(), out.to_str().unwrap());
+            let args = [
+                "render", file, "--out", out, "--width", "200", "--height", "150",
+            ];
+            output_of(&[&args, extra].concat())
+        };
+        for view in ["iso", "top", "sheet"] {
+            let perspective = render(&["--view", view]);
+            let orthographic = render(&["--view", view, "--ortho"]);
+            assert!(orthographic.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert_ne!(perspective, orthographic, "{view}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn print_layout_spreads_the_parts_over_the_bed() {
+        let dir = temp_dir("print_layout");
+        let file = dir.join("stack.js");
+        let script = r#"assembly("stack")
+            .part("low", box(10, 10, 10))
+            .part("high", box(10, 10, 10).translate(0, 0, 10));"#;
+        std::fs::write(&file, script).unwrap();
+        let export = |name: &str, extra: &[&str]| {
+            let out = dir.join(name);
+            let args = [
+                "export",
+                file.to_str().unwrap(),
+                "--out",
+                out.to_str().unwrap(),
+            ];
+            output_of(&[&args, extra].concat())
+        };
+        let size = |extra: &[&str]| {
+            let (min, max) = stl_bounds(&export("a.stl", extra));
+            assert!(min[2].abs() < 1e-4, "{extra:?} rests on the bed");
+            let [x, y, z] = std::array::from_fn(|i| max[i] - min[i]);
+            [x.min(y), x.max(y), z].map(|mm| (mm * 100.0).round() / 100.0)
+        };
+        assert_eq!(size(&[]), [10.0, 10.0, 20.0]);
+        assert_eq!(size(&["--layout", "assembled"]), [10.0, 10.0, 20.0]);
+        assert_eq!(size(&["--layout", "print"]), [10.0, 26.0, 10.0]);
+        assert_eq!(
+            size(&["--layout", "print", "--spacing", "8"]),
+            [10.0, 28.0, 10.0]
+        );
+        assert_eq!(
+            size(&["--layout", "print", "--spacing", "0"]),
+            [10.0, 20.0, 10.0]
+        );
+
+        let print_plate = export("a.3mf", &["--layout", "print"]);
+        assert!(print_plate.starts_with(b"PK\x03\x04"));
+        assert_ne!(print_plate, export("a.3mf", &[]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_spacing_must_be_finite_and_not_negative() {
+        let parse = |flag: &str, value: &str| {
+            let args = ["anvil", "export", "a.js", "--out", "a.stl", flag, value];
+            Cli::try_parse_from(args).map_err(|err| err.to_string())
+        };
+        for value in ["0", "8", "0.5"] {
+            assert!(parse("--spacing", value).is_ok(), "{value}");
+        }
+        for value in ["-1", "-0.1"] {
+            let error = parse("--spacing", value).unwrap_err();
+            assert!(error.contains("must not be negative"), "{error}");
+        }
+        for value in ["NaN", "inf", "-inf", "x"] {
+            let error = parse("--spacing", value).unwrap_err();
+            assert!(error.contains("finite number"), "{error}");
+        }
+        assert!(parse("--layout", "print").is_ok());
+        assert!(parse("--layout", "pile").is_err());
+    }
+
+    #[test]
+    fn sim_lists_missed_expectations_and_stalled_motors() {
+        let dir = temp_dir("sim_messages");
+        let file = dir.join("stalled.js");
+        let summary = |test: &str| {
+            let script = format!(
+                r#"assembly("stalled")
+                    .part("base", box(40, 40, 5), {{ fixed: true }})
+                    .part("arm", box(30, 5, 5).translate(20, 20, 10))
+                    .joint({{
+                      name: "hinge", kind: "revolute", parent: "base", child: "arm",
+                      anchor: [20, 20, 10], axis: [0, 0, 1], limits: [0, 0], motor_velocity: 3,
+                    }})
+                    .test("turn", {{ duration_s: 0.5, gravity: false, {test} }});"#
+            );
+            std::fs::write(&file, script).unwrap();
+            let cli = Cli::try_parse_from(["anvil", "sim", file.to_str().unwrap()]).unwrap();
+            let Some(Commands::Sim(args)) = cli.command else {
+                panic!("unexpected {cli:?}");
+            };
+            let result = run_sim(&args).unwrap();
+            (result.passed, format_sim_summary(&result))
+        };
+
+        let (passed, text) = summary(r#"expect: [{ part: "arm", min_rotation_deg: 45 }]"#);
+        assert!(!passed && text.starts_with("[FAIL]"), "{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        let after = |title: &str| {
+            let at = lines.iter().position(|line| *line == title);
+            lines[at.unwrap_or_else(|| panic!("no `{title}` in {text}")) + 1]
+        };
+        let failure = after("Expectation failures (1):");
+        assert!(failure.starts_with("  ! 'arm' turned"), "{text}");
+        assert!(failure.contains("expected at least 45.00"), "{text}");
+        let warning = after("Warnings (1):");
+        assert!(warning.starts_with("  ! motor on joint 'hinge'"), "{text}");
+        assert!(warning.contains("stalled or blocked"), "{text}");
+
+        // A stalled motor alone is worth a warning, but no failure.
+        let (passed, text) = summary("");
+        assert!(passed && text.contains("Warnings (1):"), "{text}");
+        assert!(!text.contains("Expectation failures"), "{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn section_offset_needs_an_axis() {
         let parse = |extra: &[&str]| {
@@ -994,6 +1215,7 @@ mod tests {
                 file: file.clone(),
                 out: out.clone(),
                 view: CliView::Iso,
+                orthographic: false,
                 width: 200,
                 height: 150,
                 explode: 0.0,
@@ -1072,6 +1294,7 @@ mod tests {
             file,
             out: out_path.clone(),
             view: CliView::Top,
+            orthographic: false,
             width: 256,
             height: 256,
             explode: 0.4,

@@ -7,8 +7,8 @@ use crate::overlay::{OverlayData, ViewportTool, draw_viewport_overlay};
 use crate::panels::{FileDialogState, LeftTab, RightTab, SectionAxis};
 use crate::placement::Placement;
 use anvil_core::{
-    Annotation, Assembly, ContactMode, ExportFormat, ParamOverrides, PrintabilityReport, SimResult,
-    SimTestDef,
+    Annotation, Assembly, ContactMode, DEFAULT_PRINT_SPACING_MM, ExportFormat, ExportLayout,
+    ParamOverrides, PrintabilityReport, SimResult, SimTestDef,
 };
 use anvil_render::{
     OrbitCamera, PickHit, RenderOptions, SectionPlane, ViewPreset, ViewportRenderer, show_viewport,
@@ -454,9 +454,17 @@ impl AnvilApp {
         path: &Path,
         format: ExportFormat,
         include_payloads: bool,
+        layout: ExportLayout,
     ) -> Result<String, String> {
-        let bytes = anvil_core::export_assembly(&self.assembly, path, format, include_payloads)
-            .map_err(|err| format!("Export failed: {err:#}"))?;
+        let bytes = anvil_core::export_assembly_with_layout(
+            &self.assembly,
+            path,
+            format,
+            include_payloads,
+            layout,
+            DEFAULT_PRINT_SPACING_MM,
+        )
+        .map_err(|err| format!("Export failed: {err:#}"))?;
         let kb = bytes as f64 / 1024.0;
         Ok(format!("Exported {} ({kb:.1} KB)", path.display()))
     }

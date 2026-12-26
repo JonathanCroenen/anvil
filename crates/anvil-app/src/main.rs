@@ -97,9 +97,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
             init_tracing(false);
             let summary = cli::run_export(&args)?;
             println!(
-                "Exported `{}` ({:?}) -> {} ({} bytes)",
+                "Exported `{}` ({:?}, {:?} layout) -> {} ({} bytes)",
                 summary.assembly_name,
                 summary.format,
+                summary.layout,
                 summary.out_path.display(),
                 summary.bytes
             );

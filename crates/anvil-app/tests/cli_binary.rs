@@ -69,6 +69,7 @@ fn binary_render_and_export_write_valid_artifacts() {
         .args([
             "render",
             stand.to_str().unwrap(),
+            "--ortho",
             "--out",
             png_path.to_str().unwrap(),
             "--width",
@@ -90,6 +91,10 @@ fn binary_render_and_export_write_valid_artifacts() {
         .args([
             "export",
             stand.to_str().unwrap(),
+            "--layout",
+            "print",
+            "--spacing",
+            "8",
             "--out",
             stl_path.to_str().unwrap(),
         ])
@@ -100,6 +105,7 @@ fn binary_render_and_export_write_valid_artifacts() {
         "stderr: {}",
         String::from_utf8_lossy(&export_out.stderr)
     );
+    assert!(String::from_utf8_lossy(&export_out.stdout).contains("Print layout"));
     let stl = std::fs::read(&stl_path).unwrap();
     assert!(stl.len() > 84);
 
@@ -138,6 +144,49 @@ fn binary_check_fails_for_designs_that_cannot_be_printed_as_is() {
 }
 
 #[test]
+fn binary_sim_fails_and_explains_missed_expectations() {
+    let dir = temp_dir("sim_exit");
+    let script = dir.join("still.js");
+    std::fs::write(
+        &script,
+        r#"assembly("s")
+            .part("base", box(40, 40, 5), { fixed: true })
+            .part("slider", box(10, 10, 10).translate(15, 15, 6))
+            .joint({
+              name: "rail", kind: "prismatic", parent: "base", child: "slider",
+              anchor: [20, 20, 5], axis: [1, 0, 0], motor_velocity: 20, motor_max_force: 0,
+            })
+            .test("slide", {
+              duration_s: 0.5, gravity: false,
+              expect: [{ part: "slider", min_travel_mm: 5 }],
+            });"#,
+    )
+    .unwrap();
+    let sim = |extra: &[&str]| {
+        let mut command = Command::new(anvil_bin());
+        let out = command.arg("sim").arg(&script).args(extra).output();
+        let out = out.unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let text = sim(&[]);
+    assert!(
+        text.contains("\nExpectation failures (1):\n  ! 'slider' moved"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\nWarnings (1):\n  ! motor on joint 'rail'"),
+        "{text}"
+    );
+
+    let result: serde_json::Value = serde_json::from_str(&sim(&["--json"])).unwrap();
+    for key in ["expectation_failures", "warnings"] {
+        assert_eq!(result[key].as_array().unwrap().len(), 1, "{result}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn binary_rejects_unknown_params_and_out_of_range_settings() {
     let stand = example_path("phone_stand.js");
     let stand = stand.to_str().unwrap();
@@ -147,6 +196,10 @@ fn binary_rejects_unknown_params_and_out_of_range_settings() {
         (vec!["check", stand, "--nozzle", "-1"], "greater than 0"),
         (vec!["check", stand, "--overhang", "120"], "below 90"),
         (vec!["check", stand, "--clearance", "NaN"], "finite"),
+        (
+            vec!["export", stand, "--out", "/dev/null", "--spacing", "-2"],
+            "must not be negative",
+        ),
         (
             vec!["render", stand, "--out", "/dev/null", "--section-offset", "5"],
             "--section-axis",
