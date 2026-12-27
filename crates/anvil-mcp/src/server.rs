@@ -7,6 +7,7 @@ use crate::images::{
     StressHeatmapPlan, ViewPlan,
 };
 use crate::requests::*;
+use crate::skills;
 use crate::summary;
 use anvil_core::ipc::BridgeViewSync;
 use anvil_core::{
@@ -21,9 +22,13 @@ use glam::Vec3;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, Implementation, IntoContents, ServerCapabilities, ServerConfig,
+    CallToolResult, ContentBlock, GetSkillRequestParams, GetSkillResult, Implementation,
+    IntoContents, ListResourcesResult, ListSkillsResult, PaginatedRequestParams,
+    ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult, ReadResourceRequestParams,
+    ReadResourceResponse, ServerCapabilities, ServerConfig,
 };
-use rmcp::{ServerHandler, tool, tool_handler, tool_router};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,19 +42,20 @@ const CLEARANCE_TOLERANCE_MM: f32 = 1.0e-3;
 const WORKFLOW: &str = include_str!("workflow.md");
 
 const INSTRUCTIONS: &str = "\
-Anvil is a parametric 3D CAD, physics and 3D-printing studio. You write a JavaScript script that \
-builds solids with a CSG kernel, and Anvil renders, measures, print-checks, simulates and exports \
-the result. All lengths are millimeters and Z is up.
+Anvil is a parametric 3D CAD, physics, stress-analysis and 3D-printing studio driven by JavaScript \
+scripts (millimeters, +Z up).
 
-Call get_api_reference before you write your first script. The scripting API is specific to Anvil, \
-and guessing it fails.
+Call get_api_reference (or read skill://anvil-cad/SKILL.md) before writing your first script, \
+since the scripting API is specific to Anvil.
 
-Then iterate: set_script -> render_views -> measure / analyze_printability / analyze_stress -> \
-run_simulation -> get_build_guide / export_model. Look at a render after every change of shape. \
-Use update_params to tune dimensions declared with param().
+Available tools cover script evaluation (set_script, load_script_file, update_params), visual \
+inspection (render_views), geometry/print/stress/physics analysis (measure, analyze_printability, \
+analyze_stress, run_simulation), assembly documentation (get_build_guide), and export \
+(export_model). Scripts can optionally declare param() values, print_up directions, .stress() \
+cases, .test() checks, interactive .scene() Physics playgrounds, and .bom()/.step() build guides.
 
-If the user has the Anvil window open, your changes show up there live. get_state returns the notes \
-they pinned to the model.";
+If the Anvil desktop window is open, changes mirror there live (bridge_synced: true), and \
+user_annotations pinned on the model appear in tool responses and get_state.";
 
 const NO_DESIGN: &str = "no design is loaded: call set_script or load_script_file first, or \
                          get_state to adopt the one open in the GUI";
@@ -578,7 +584,10 @@ impl AnvilMcpServer {
         if params_changed {
             fields.insert("bridge_synced".into(), false.into());
         } else {
-            let synced = self.bridge.send_full(BridgeCommand::SetView(view_sync)).await;
+            let synced = self
+                .bridge
+                .send_full(BridgeCommand::SetView(view_sync))
+                .await;
             self.sync_fields(&mut fields, synced).await;
         }
         Ok(success(fields, images.into_iter().map(|image| image.png)))
@@ -1006,7 +1015,10 @@ impl AnvilMcpServer {
                 ("markdown".into(), json!(markdown)),
             ]);
             if let Some(path) = &save_md {
-                fields.insert("saved_markdown_to".into(), path.display().to_string().into());
+                fields.insert(
+                    "saved_markdown_to".into(),
+                    path.display().to_string().into(),
+                );
             }
 
             let mut image = None;
@@ -1060,11 +1072,57 @@ impl AnvilMcpServer {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for AnvilMcpServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(
-                Implementation::new("anvil", env!("CARGO_PKG_VERSION")).with_title("Anvil CAD"),
-            )
-            .with_instructions(INSTRUCTIONS)
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_skills_with_directory_read()
+                .build(),
+        )
+        .with_server_info(
+            Implementation::new("anvil", env!("CARGO_PKG_VERSION")).with_title("Anvil CAD"),
+        )
+        .with_instructions(INSTRUCTIONS)
+    }
+
+    async fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, McpError> {
+        Ok(skills::list_skills())
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, McpError> {
+        skills::get_skill(&request.uri)
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        Ok(skills::list_resources())
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        skills::read_resource(&request.uri)
+    }
+
+    async fn read_resource_directory(
+        &self,
+        request: ReadResourceDirectoryRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceDirectoryResult, McpError> {
+        skills::read_resource_directory(&request.uri)
     }
 }
 
@@ -1121,8 +1179,7 @@ async fn read_script(path: &Path) -> Result<String> {
         path.display(),
         MAX_SCRIPT_BYTES
     );
-    String::from_utf8(buf)
-        .with_context(|| format!("script {} is not valid UTF-8", path.display()))
+    String::from_utf8(buf).with_context(|| format!("script {} is not valid UTF-8", path.display()))
 }
 
 /// Result with `fields` as JSON text, followed by PNG images.
@@ -1488,9 +1545,27 @@ fn format_stress_label(load: &LoadCase) -> String {
     let [fx, fy, fz] = load.force_n;
     let mag = (fx * fx + fy * fy + fz * fz).sqrt();
     let dir = match (fx.abs() > 1e-3, fy.abs() > 1e-3, fz.abs() > 1e-3) {
-        (true, false, false) => if fx > 0.0 { "+X".into() } else { "-X".into() },
-        (false, true, false) => if fy > 0.0 { "+Y".into() } else { "-Y".into() },
-        (false, false, true) => if fz > 0.0 { "+Z".into() } else { "-Z".into() },
+        (true, false, false) => {
+            if fx > 0.0 {
+                "+X".into()
+            } else {
+                "-X".into()
+            }
+        }
+        (false, true, false) => {
+            if fy > 0.0 {
+                "+Y".into()
+            } else {
+                "-Y".into()
+            }
+        }
+        (false, false, true) => {
+            if fz > 0.0 {
+                "+Z".into()
+            } else {
+                "-Z".into()
+            }
+        }
         _ => format!("[{fx:.1},{fy:.1},{fz:.1}]"),
     };
     let mut extras = Vec::new();

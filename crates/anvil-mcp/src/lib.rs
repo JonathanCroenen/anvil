@@ -9,6 +9,7 @@ mod images;
 pub mod requests;
 mod server;
 mod sheet;
+mod skills;
 mod summary;
 
 pub use server::{AnvilMcpServer, ToolError, ToolResult};

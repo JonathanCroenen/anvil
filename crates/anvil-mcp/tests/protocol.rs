@@ -77,6 +77,11 @@ async fn handshake_introduces_the_server() {
     let (client, info) = Client::connect().await;
     assert_eq!(info["serverInfo"]["name"], "anvil");
     assert!(info["capabilities"]["tools"].is_object());
+    assert!(info["capabilities"]["resources"].is_object());
+    assert_eq!(
+        info["capabilities"]["extensions"]["io.modelcontextprotocol/skills"]["directoryRead"],
+        true
+    );
     let instructions = info["instructions"].as_str().unwrap();
     assert!(instructions.contains("get_api_reference"));
 
@@ -207,4 +212,63 @@ async fn mistakes_come_back_as_tool_errors() {
     assert_ne!(cleared.is_error, Some(true));
     let reference = client.call("get_api_reference", json!({})).await;
     assert_ne!(reference.is_error, Some(true));
+}
+
+#[tokio::test]
+async fn embedded_skill_is_discoverable_and_readable() {
+    let (mut client, _) = Client::connect().await;
+
+    let listed = client.request("skills/list", json!({})).await;
+    let skills = listed["result"]["skills"].as_array().unwrap();
+    assert_eq!(skills.len(), 1);
+    let skill = &skills[0];
+    assert_eq!(skill["uri"], "skill://anvil-cad/SKILL.md");
+    assert_eq!(skill["frontmatter"]["name"], "anvil-cad");
+    assert_eq!(skill["resources"].as_array().unwrap().len(), 3);
+
+    let fetched = client
+        .request("skills/get", json!({ "uri": "skill://anvil-cad/SKILL.md" }))
+        .await;
+    assert_eq!(
+        fetched["result"]["skill"]["uri"],
+        "skill://anvil-cad/SKILL.md"
+    );
+
+    let missing = client
+        .request("skills/get", json!({ "uri": "skill://nope/SKILL.md" }))
+        .await;
+    assert_eq!(missing["error"]["code"], -32602);
+
+    let resources = client.request("resources/list", json!({})).await;
+    assert_eq!(
+        resources["result"]["resources"][0]["uri"],
+        "skill://anvil-cad/SKILL.md"
+    );
+
+    let skill_md = client
+        .request(
+            "resources/read",
+            json!({ "uri": "skill://anvil-cad/SKILL.md" }),
+        )
+        .await;
+    let text = skill_md["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(text.contains("name: anvil-cad"));
+
+    let api_ref = client
+        .request(
+            "resources/read",
+            json!({ "uri": "skill://anvil-cad/references/api_reference.md" }),
+        )
+        .await;
+    let ref_text = api_ref["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(ref_text.contains("Assembly"));
+
+    let root_dir = client
+        .request(
+            "resources/directory/read",
+            json!({ "uri": "skill://anvil-cad" }),
+        )
+        .await;
+    let entries = root_dir["result"]["resources"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
 }

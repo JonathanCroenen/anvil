@@ -1,0 +1,18 @@
+---
+name: anvil-cad
+description: Parametric 3D CAD, rendering, printability, stress analysis, physics simulation, build guides, and STL/3MF export via the Anvil MCP server.
+---
+
+# Anvil CAD
+
+Anvil builds watertight 3D models from JavaScript scripts (millimeters, `+Z` up) and provides tools to render, measure, check printability, estimate static/layer-line stress, simulate mechanisms, generate build guides, and export `.stl`/`.3mf`.
+
+## Notes
+
+- **API reference:** Anvil's JavaScript API is specific to Anvil — read `references/api_reference.md` (or call `get_api_reference`) before writing scripts. `references/workflow.md` summarizes the MCP tools and their options.
+- **Tunable dimensions:** Dimensions declared with `param()` can be adjusted later via `update_params` or in the GUI without rewriting the script.
+- **Visual inspection:** `render_views` supports orthographic projection, section planes, per-part hiding/opacity, exploded views, custom cameras, and previewing named `.scene()` presets.
+- **Print & stress orientation:** Printability and FDM layer-peel checks default to each part's modeled orientation (`+Z` up) unless `print_up` is set on the part (or `auto_orient` / `layer_normal` is passed).
+- **Physics tests vs. interactive scenes:** Automated checks live in `.test()` (with optional per-test `fixed_parts`, `params`, `motors`, and `expect` assertions), while `.scene()` can define interactive Physics playgrounds for the GUI. Keeping joints and stops physically real (rather than locking poses globally) makes interactive dragging behave naturally.
+- **Build guides & export:** Optional `asm.bom()` and `asm.step()` metadata enrich `get_build_guide`, and `export_model` supports `layout: "print"` to auto-orient and pack printable parts on a bed.
+- **Live GUI & annotations:** When the `anvil` desktop window is open, edits mirror there live (`bridge_synced: true`). Any `user_annotations` returned in tool responses or `get_state` are notes pinned on the 3D model by the user (clearable with `clear_annotations`). Saved `.js` scripts can also be opened directly with `anvil <script.js>`.
