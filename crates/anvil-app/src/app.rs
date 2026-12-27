@@ -346,11 +346,17 @@ pub fn launch_gui(args: OpenArgs) -> Result<()> {
         }
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id("anvil")
+        .with_title("Anvil CAD Studio")
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([900.0, 600.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Anvil CAD Studio")
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([900.0, 600.0]),
+        viewport,
         ..eframe::NativeOptions::default()
     };
 
@@ -384,6 +390,38 @@ pub fn launch_gui(args: OpenArgs) -> Result<()> {
         }),
     )
     .map_err(|err| anyhow::anyhow!("eframe exited with error: {err}"))
+}
+
+fn load_window_icon() -> Option<egui::IconData> {
+    const ICON_PNG: &[u8] = include_bytes!("../../../assets/anvil.png");
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(ICON_PNG));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
+        png::ColorType::Rgb => buf[..info.buffer_size()]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b]| [r, g, b, 255])
+            .collect(),
+        _ => return None,
+    };
+    Some(egui::IconData {
+        rgba,
+        width: info.width,
+        height: info.height,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn window_icon_decodes_to_128x128_rgba() {
+    let icon = load_window_icon().expect("embedded icon PNG must decode");
+    assert_eq!((icon.width, icon.height), (128, 128));
+    assert_eq!(icon.rgba.len(), 128 * 128 * 4);
 }
 
 struct StartupBundle {

@@ -76,6 +76,20 @@ impl Client {
 async fn handshake_introduces_the_server() {
     let (client, info) = Client::connect().await;
     assert_eq!(info["serverInfo"]["name"], "anvil");
+    let icons = info["serverInfo"]["icons"].as_array().unwrap();
+    assert_eq!(icons.len(), 2);
+    assert!(
+        icons[0]["src"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/svg+xml;base64,")
+    );
+    assert!(
+        icons[1]["src"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,")
+    );
     assert!(info["capabilities"]["tools"].is_object());
     assert!(info["capabilities"]["resources"].is_object());
     assert_eq!(

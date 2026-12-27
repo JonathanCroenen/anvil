@@ -22,7 +22,7 @@ use glam::Vec3;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, GetSkillRequestParams, GetSkillResult, Implementation,
+    CallToolResult, ContentBlock, GetSkillRequestParams, GetSkillResult, Icon, Implementation,
     IntoContents, ListResourcesResult, ListSkillsResult, PaginatedRequestParams,
     ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult, ReadResourceRequestParams,
     ReadResourceResponse, ServerCapabilities, ServerConfig,
@@ -40,6 +40,8 @@ const MAX_SCRIPT_BYTES: u64 = 2 * 1024 * 1024;
 const CLEARANCE_TOLERANCE_MM: f32 = 1.0e-3;
 
 const WORKFLOW: &str = include_str!("workflow.md");
+const ICON_SVG: &[u8] = include_bytes!("../../../assets/anvil.svg");
+const ICON_PNG: &[u8] = include_bytes!("../../../assets/anvil.png");
 
 const INSTRUCTIONS: &str = "\
 Anvil is a parametric 3D CAD, physics, stress-analysis and 3D-printing studio driven by JavaScript \
@@ -1072,6 +1074,20 @@ impl AnvilMcpServer {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for AnvilMcpServer {
     fn get_info(&self) -> ServerConfig {
+        let icons = vec![
+            Icon::new(format!(
+                "data:image/svg+xml;base64,{}",
+                BASE64_STANDARD.encode(ICON_SVG)
+            ))
+            .with_mime_type("image/svg+xml")
+            .with_sizes(vec!["any".into()]),
+            Icon::new(format!(
+                "data:image/png;base64,{}",
+                BASE64_STANDARD.encode(ICON_PNG)
+            ))
+            .with_mime_type("image/png")
+            .with_sizes(vec!["128x128".into()]),
+        ];
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
@@ -1080,7 +1096,12 @@ impl ServerHandler for AnvilMcpServer {
                 .build(),
         )
         .with_server_info(
-            Implementation::new("anvil", env!("CARGO_PKG_VERSION")).with_title("Anvil CAD"),
+            Implementation::new("anvil", env!("CARGO_PKG_VERSION"))
+                .with_title("Anvil CAD")
+                .with_description(
+                    "Parametric 3D CAD, rigid-body physics, stress analysis, and 3D-printing studio",
+                )
+                .with_icons(icons),
         )
         .with_instructions(INSTRUCTIONS)
     }

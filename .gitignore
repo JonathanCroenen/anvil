@@ -3,4 +3,5 @@ Cargo.lock
 *.stl
 *.3mf
 *.png
+!assets/anvil.png
 .DS_Store
