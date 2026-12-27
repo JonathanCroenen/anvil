@@ -213,7 +213,10 @@ is simulated but not printed, such as a phone. Options:
 - `ground_plane` (true), `ground_z_mm` (lowest printed part), `ground_friction` (0.6)
 - `pushes: [{ target, dir, force_n, point?, start_s?, duration_s? }]`: forces on a part along
   `dir`, at `point` in world mm or else the center of mass. `start_s` is 0 and `duration_s` is 0.5
-- `sweep_forces_n: [1, 2, 5]`: repeats the first push with each force to find the tipping point
+- `sweep_forces_n: [1, 2, 5]`: force sweep. Repeats the test with the first push at each of these
+  forces, and evaluates every run against the test's own `expect`, `check` and interference checks.
+  Without `pushes` it pushes a free-standing part. Each force gets its own entry in `force_sweep`
+  and never changes the `status` of the test itself
 - `check_interference` (true), `min_clearance_mm` (0.2)
 - `contact_mode`: `"hybrid"` (default), `"kinematic_coupled"` or `"full_contact"`. In
   `"full_contact"` mode, `gear` and `rack_and_pinion` couplings are driven by actual tooth
@@ -227,9 +230,13 @@ is simulated but not printed, such as a phone. Options:
 - `expect: [{ part, min_travel_mm?, max_travel_mm?, min_rotation_deg?, max_rotation_deg?, max_tilt_deg? }]`:
   motion assertions checked against each named part (bounds must be non-negative, at least one
   bound is required, and `min <= max`). Any failed assertion fails the test, e.g.
-  `expect: [{ part: "gear_driven", min_rotation_deg: 45 }]`. The rotation bounds apply to
-  cumulative rotation, so back-and-forth wobble adds up; `max_tilt_deg` limits the net tilt from
-  the starting orientation, which suits "stays upright" checks
+  `expect: [{ part: "gear_driven", min_rotation_deg: 45 }]`. The travel bounds apply to
+  `max_displacement_mm`, the peak straight-line distance of the center of mass from its start. The
+  rotation bounds apply to `total_rotation_deg`, the cumulative rotation, so back-and-forth wobble
+  adds up. `max_tilt_deg` limits the peak tilt from the starting orientation at any moment of the
+  run, which suits "stays upright" checks
+- `check: (res, params) => ...`: custom pass/fail function for anything `expect` cannot say, see
+  [Test results and `check`](#test-results-and-check)
 
 Keep mechanisms physically real in physics tests, so that the solver tests the actual hinge and
 stops under gravity:
@@ -240,8 +247,8 @@ stops under gravity:
 - Do not set `fixed: true` on a free-standing object just for one swing test. It pins the part in
   every test, so tipping and stability tests pass without testing anything. List the part in that
   test's `fixed_parts` instead.
-- Use `.test()` for automated verification checks (pushes, tipping sweeps, `expect` assertions)
-  and `.scene()` to curate interactive Physics mode playgrounds for the user.
+- Use `.test()` for automated verification checks (pushes, force sweeps, `expect` and `check`
+  assertions) and `.scene()` to curate interactive Physics mode playgrounds for the user.
 
 ```text
 .joint({ name: "hinge", kind: "revolute", parent: "base", child: "lid", anchor: [0, 20, 10],
@@ -249,6 +256,83 @@ stops under gravity:
 .test("lid_swings", { fixed_parts: ["base"], expect: [{ part: "lid", min_rotation_deg: 60 }] })
 .test("stands_open", { motors: false, expect: [{ part: "base", max_tilt_deg: 2 }] })
 ```
+
+### Test results and `check`
+
+Every test ends with a `status`:
+
+- `"failed"`: the solver diverged, parts jammed into each other (`check_interference`), an `expect`
+  bound was missed, or `check` failed or threw. The reasons are listed in `failures`
+- `"passed"`: nothing failed, and the test has an `expect` bound or a `check`
+- `"completed"`: nothing failed, but the test asserts nothing, so it is **not** a verification of
+  the design. Read the motion of the parts, or add `expect` or `check`
+
+Motion alone never fails a test: a part that tips, rolls or falls only fails it through `expect` or
+`check`.
+
+`check(res, params)` runs after the simulation and decides from the measured motion. It is skipped
+when the solver diverged, and cannot override a jam or a missed `expect` bound.
+
+```text
+.test("brush_rolls_in_cradle", {
+  duration_s: 2,
+  check(res, params) {
+    const { stand, brush } = res.parts;
+    if (stand.max_tilt_deg > params.max_stand_tilt) return `stand tilted ${stand.max_tilt_deg.toFixed(1)} deg`;
+    const drop = brush.start_com_mm[2] - brush.min_com_z_mm;
+    return drop < 3 || `brush dropped ${drop.toFixed(1)} mm`;
+  },
+})
+```
+
+- Write it as an arrow function, `function` or method, or as a string with the source of one. It
+  cannot be `async` or a generator
+- It runs in an isolated sandbox with a 1 s limit. Variables and functions of the script, `param()`
+  and the CAD functions do **not** exist there: define helpers inside the function, and read
+  parameter values from `params` (`params.width` for `param("width", ...)`). `console.log()` does
+  nothing
+- Return `true` or `[]` to pass. Return `false`, a non-empty reason string, an array of reasons, or
+  `{ passed, message?, messages? }` to fail with those reasons. Returning nothing, `null`, a number
+  or an empty string is an error and fails the test
+- Reading a property that does not exist on `res`, `res.parts`, a part or `params` throws and lists
+  the valid names. Test for an optional one with `"name" in res.parts`
+
+`res` holds:
+
+- `test_name`, `duration_s`, `contact_mode`, `warnings`
+- `sweep_force_n`: the force of the current `sweep_forces_n` run, `null` in the main run
+- `parts`: an object keyed by part name (`res.parts.stand`, `res.parts["left arm"]`). The
+  `run_simulation` tool returns the same entries as an array named `part_summaries`
+- `interference_events: [{ time_s, part_a, part_b, signed_distance_mm }]`: a negative distance is the
+  overlap depth, a positive one a gap below `min_clearance_mm`
+- `min_observed_clearance_mm`: smallest gap seen between parts that are not joined, or `null` when
+  `check_interference` is off or no such pair was sampled. `null < 0.2` is `true` in JavaScript,
+  so test for `null` first
+
+Each part has the fields below. "World" is in the axes of the assembly. "Local" is in the axes the
+part had at the start, as set by its `rot` option; without `rot` both are the same, also when the
+solid itself was turned with `.rotate()`.
+
+- `name`
+- `start_pose`, `final_pose`: `{ position, rotation }` of the part's **origin**, in mm and as unit
+  quaternion `[x, y, z, w]`. All other positions are of the center of mass
+- `start_com_mm`, `final_com_mm`: center of mass `[x, y, z]` in the world
+- `delta_position_world_mm`, `delta_position_local_mm`: net move of the center of mass
+- `max_displacement_mm`: peak distance of the center of mass from its start
+- `min_com_z_mm`, `max_com_z_mm`: lowest and highest center of mass. The peak drop is
+  `start_com_mm[2] - min_com_z_mm`
+- `max_tilt_deg`: peak angle between the part's initially vertical direction and world +Z. Turning
+  about Z does not count as tilt, rolling about a horizontal axis does
+- `total_rotation_deg`: cumulative rotation, above 360 for parts that spin
+- `net_rotation_deg`: angle between the start and final orientation, 0 to 180
+- `net_rotation_axis_world`, `net_rotation_axis_local`: unit axis of that net rotation, which is
+  positive about it; `[0, 0, 0]` when the part did not turn
+- `delta_rotation_world_deg`, `delta_rotation_local_deg`: the net rotation as `[rx, ry, rz]`, in the
+  order of `.rotate()`. These angles wrap at ±180° and the middle one stays within ±90°, so use them
+  for small or single-axis turns only. For larger turns use `net_rotation_deg` with its axis, and
+  for full revolutions `total_rotation_deg`
+- `final_linvel_mm_s`, `final_angvel_deg_s`: final velocities `[x, y, z]` in the world, near 0 for a
+  part that came to rest
 
 `.scene(name, opts?)` declares a curated interactive playground shown as a one-click pill in
 Physics mode (separate from automated `.test()` verification checks) and returns the assembly for

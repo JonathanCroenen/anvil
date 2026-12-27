@@ -2,6 +2,7 @@
 
 use crate::assembly::JsAssembly;
 use crate::bindings::{JsProfile, JsSolid};
+use crate::check::function_source;
 use crate::geom::{MAX_PROFILE_VERTICES, Profile2D, Solid};
 use crate::runtime::Host;
 use rquickjs::{Ctx, Error, Exception, Object, Result, Value};
@@ -94,6 +95,14 @@ impl<'js> Checked<'js> {
             .as_string()
             .and_then(|s| s.to_string().ok())
             .ok_or_else(|| self.expected("a string"))
+    }
+
+    fn function_source(&self) -> Parsed<String> {
+        match self.value.as_function() {
+            Some(f) => function_source(f).map_err(|e| format!("{}: {e}", self.label)),
+            None if self.value.is_string() => self.string(),
+            None => Err(self.expected("a function or a string with its source")),
+        }
     }
 
     fn numbers(&self) -> Parsed<Vec<f64>> {
@@ -406,6 +415,11 @@ impl<'js> Opts<'js> {
 
     pub fn string(&self, key: &str) -> Result<Option<String>> {
         self.read(key, Checked::string)
+    }
+
+    /// Source text of a function that is given directly or as a string.
+    pub fn function_source(&self, key: &str) -> Result<Option<String>> {
+        self.read(key, Checked::function_source)
     }
 
     pub fn strings(&self, key: &str) -> Result<Option<Vec<String>>> {

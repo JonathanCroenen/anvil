@@ -2,6 +2,7 @@
 
 use crate::args::{Args, Opts};
 use crate::bindings::{Entry, JsSolid, define, script_class};
+use crate::check::validate_sim_check;
 use crate::geom::{MAX_COMPOUND_UNION_HULLS, Solid, convex_hull_points, rotation_xyz_deg};
 use crate::runtime::HostRef;
 use anvil_core::{
@@ -572,6 +573,7 @@ fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         "motors",
         "params",
         "expect",
+        "check",
     ];
     let o = a.opts(1, &format!("test({name:?})"), keys)?;
     let push_keys = &["target", "point", "dir", "force_n", "start_s", "duration_s"];
@@ -585,6 +587,10 @@ fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         "max_tilt_deg",
     ];
     let expect = o.list("expect", expect_keys)?;
+    let check = o
+        .function_source("check")?
+        .map(|source| validate_sim_check(&source).map_err(|e| o.error(e)))
+        .transpose()?;
     let params = parse_param_overrides(&o)?;
     let d = SimTestDef::default();
     let test = SimTestDef {
@@ -605,6 +611,7 @@ fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         motors: o.boolean("motors")?,
         params,
         expect: expect.iter().map(add_expectation).collect::<Result<_>>()?,
+        check,
         name,
     };
     let mut assembly = a.host.assembly.borrow_mut();

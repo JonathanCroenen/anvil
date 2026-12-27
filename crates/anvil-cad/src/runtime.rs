@@ -21,7 +21,7 @@ use std::thread;
 use std::time::Duration;
 
 /// File name of the script in stack traces.
-const SCRIPT_NAME: &str = "script.js";
+pub(crate) const SCRIPT_NAME: &str = "script.js";
 /// Triangles that all live solids and assembly parts of a script may hold together.
 const MAX_LIVE_TRIANGLES: usize = 4 * geom::MAX_TRIANGLES;
 /// Total 2D vertices that all live profiles of a script may hold together.
@@ -29,7 +29,7 @@ const MAX_LIVE_PROFILE_VERTICES: usize = 500_000;
 const MAX_CONSOLE_LINES: usize = 20;
 const MAX_CONSOLE_LINE_BYTES: usize = 2048;
 const TRUNCATION_MARKER: &str = "... (truncated)";
-const STACK_LIMIT_BYTES: usize = 512 * 1024;
+pub(crate) const STACK_LIMIT_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct EvalLimits {
@@ -330,16 +330,10 @@ fn display(value: &Value<'_>) -> String {
         .unwrap_or_else(|| value.type_name().into())
 }
 
-/// Error text with the message, stack trace, offending source line and recent console output.
-fn report(
-    script: &str,
-    error: &CaughtError<'_>,
-    console: &RefCell<Vec<String>>,
-    limits: &EvalLimits,
-) -> String {
-    // Evaluate all JS property/getter/toJSON formatting before borrowing `console`, because
-    // custom getters or `toJSON()` methods on thrown values may invoke `console.log()`.
-    let (message, stack) = match error {
+/// Message and stack trace of a script error. The message starts with the name of the error's
+/// class, unless that is plain `Error`.
+pub(crate) fn error_text(error: &CaughtError<'_>) -> (String, String) {
+    match error {
         CaughtError::Exception(e) => {
             let name: String = e.get("name").catch(e.ctx()).ok().unwrap_or_default();
             let message = e.message().unwrap_or_else(|| {
@@ -360,7 +354,19 @@ fn report(
         CaughtError::Value(v) if v.is_null() => ("out of memory".into(), String::new()),
         CaughtError::Value(v) => (format!("uncaught {}", display(v)), String::new()),
         CaughtError::Error(e) => (e.to_string(), String::new()),
-    };
+    }
+}
+
+/// Error text with the message, stack trace, offending source line and recent console output.
+fn report(
+    script: &str,
+    error: &CaughtError<'_>,
+    console: &RefCell<Vec<String>>,
+    limits: &EvalLimits,
+) -> String {
+    // Evaluate all JS property/getter/toJSON formatting before borrowing `console`, because
+    // custom getters or `toJSON()` methods on thrown values may invoke `console.log()`.
+    let (message, stack) = error_text(error);
 
     let mut out = format!("script error: {message}");
     if message.contains("out of memory") {
@@ -400,7 +406,7 @@ fn report(
 }
 
 /// Line and optional column of the innermost script frame in a stack trace.
-fn script_location(stack: &str) -> Option<(usize, Option<usize>)> {
+pub(crate) fn script_location(stack: &str) -> Option<(usize, Option<usize>)> {
     let position = stack.split(&format!("{SCRIPT_NAME}:")).nth(1)?;
     let line_len = position.bytes().take_while(|b| b.is_ascii_digit()).count();
     let line = position[..line_len].parse().ok().filter(|&n| n > 0)?;
