@@ -304,6 +304,10 @@ impl AnvilApp {
         };
         let analysis = anvil_sim::analyze_stress(self.display_assembly(), &load);
         let newtons = Vec3::from(load.force_n).length();
+        // A part that was faded to see another one is itself the subject now.
+        if self.stress_run.as_ref().is_none_or(|run| run.inputs.part != load.part) {
+            self.stress_part_opacity.remove(&load.part);
+        }
         self.show_stress_analysis(analysis.map(|analysis| StressRun {
             label: format!("Custom: {} ({newtons:.1} N)", load.part),
             description: None,
@@ -386,12 +390,10 @@ impl AnvilApp {
             let mut opacities = BTreeMap::new();
             let mut any_non_default = false;
             for part in &assembly.parts {
-                if part.name == run.inputs.part {
-                    opacities.insert(part.name.clone(), 1.0);
-                    continue;
-                }
                 let opacity = if let Some(&custom) = self.stress_part_opacity.get(&part.name) {
                     custom
+                } else if part.name == run.inputs.part {
+                    1.0
                 } else if run.hide_parts.contains(&part.name) {
                     0.0
                 } else if run.ghost_parts.contains(&part.name) {
@@ -411,7 +413,8 @@ impl AnvilApp {
             self.render_options.show_payloads = needs_payloads;
             self.render_options.part_opacity_overrides = any_non_default.then_some(opacities);
         } else {
-            self.render_options.part_opacity_overrides = None;
+            self.render_options.part_opacity_overrides =
+                (!self.stress_part_opacity.is_empty()).then(|| self.stress_part_opacity.clone());
         }
     }
 

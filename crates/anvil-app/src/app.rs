@@ -49,6 +49,8 @@ const STATUS_DURATION: Duration = Duration::from_secs(5);
 const POKE_DURATION_S: f32 = 0.04;
 const POKE_SPEED_M_S: f32 = 1.0;
 const EDIT_ATTEMPTS: usize = 3;
+/// Opacity from which a part counts as fully opaque.
+const OPAQUE: f32 = 0.995;
 const SUPERSEDED: &str = "An MCP client changed the design at the same moment. Review it and try again.";
 
 /// Dedicated top-bar workspace modes, each with tailored 3D staging and minimal viewport controls.
@@ -167,6 +169,8 @@ pub struct AnvilApp {
     /// Whether the collapsible contextual inspector drawer is open.
     pub(crate) drawer_open: bool,
     pub(crate) cad_drawer_tab: CadDrawerTab,
+    /// Whether the parts sidebar on the left is open, in whichever mode.
+    pub(crate) parts_sidebar_open: bool,
     /// Remembered CAD settings restored when returning from other modes.
     pub(crate) cad_show_payloads: bool,
     pub(crate) cad_show_grid: bool,
@@ -412,6 +416,7 @@ impl AnvilApp {
             mode: WorkspaceMode::Cad,
             drawer_open: true,
             cad_drawer_tab: CadDrawerTab::Parameters,
+            parts_sidebar_open: false,
             cad_show_payloads: true,
             cad_show_grid: true,
             cad_explode_factor: 0.0,
@@ -811,25 +816,14 @@ impl AnvilApp {
         self.sync_part_visibility();
     }
 
+    /// The opacity that the part is drawn with, which Stress and Assembly mode combine from their
+    /// own choice and that of the user.
     pub(crate) fn effective_part_opacity(&self, name: &str) -> f32 {
-        if self.mode == WorkspaceMode::Stress
-            && let Some(&op) = self.stress_part_opacity.get(name)
-        {
-            return op;
-        }
-        if let Some(&op) = self.user_part_opacity.get(name) {
-            return op;
-        }
-        if self.mode == WorkspaceMode::Stress
-            && let Some(op) = self
-                .render_options
-                .part_opacity_overrides
-                .as_ref()
-                .and_then(|m| m.get(name).copied())
-        {
-            return op;
-        }
-        1.0
+        self.render_options
+            .part_opacity_overrides
+            .as_ref()
+            .and_then(|opacities| opacities.get(name).copied())
+            .unwrap_or(1.0)
     }
 
     pub(crate) fn set_part_opacity(&mut self, name: &str, opacity: f32) {
@@ -839,12 +833,24 @@ impl AnvilApp {
             self.sync_stress_heatmap();
             return;
         }
-        if clamped >= 0.995 {
+        // Assembly mode fades the parts of earlier steps, so there an opaque part is a choice too.
+        if clamped >= OPAQUE && self.mode != WorkspaceMode::Assembly {
             self.user_part_opacity.remove(name);
         } else {
             self.user_part_opacity.insert(name.to_owned(), clamped);
         }
         self.sync_part_visibility();
+    }
+
+    /// Whether the user changed the opacity of any part in the current mode.
+    pub(crate) fn has_opacity_overrides(&self) -> bool {
+        match self.mode {
+            WorkspaceMode::Stress => !self.stress_part_opacity.is_empty(),
+            WorkspaceMode::Assembly => !self.user_part_opacity.is_empty(),
+            WorkspaceMode::Cad | WorkspaceMode::Print | WorkspaceMode::Physics => {
+                self.user_part_opacity.values().any(|&op| op < OPAQUE)
+            }
+        }
     }
 
     pub(crate) fn show_all_parts(&mut self) {
@@ -1509,7 +1515,7 @@ impl AnvilApp {
             self.user_part_opacity = opacities
                 .into_iter()
                 .filter(|(n, v)| {
-                    self.assembly.part_by_name(n).is_some() && v.is_finite() && *v < 0.995
+                    self.assembly.part_by_name(n).is_some() && v.is_finite() && *v < OPAQUE
                 })
                 .map(|(n, v)| (n, v.clamp(0.05, 1.0)))
                 .collect();
@@ -2181,6 +2187,17 @@ impl AnvilApp {
                 self.draw_top_toolbar(ui);
             });
 
+        // Parts sidebar on the left, the same in every mode
+        let mut parts_open = self.parts_sidebar_open;
+        let closed = egui::Panel::left("anvil_parts_sidebar")
+            .resizable(true)
+            .default_size(248.0)
+            .size_range(200.0..=340.0)
+            .frame(crate::theme::side_panel_frame())
+            .show_collapsible(ui, &mut parts_open, |ui| self.draw_parts_sidebar(ui))
+            .is_some_and(|panel| panel.inner);
+        self.parts_sidebar_open = parts_open && !closed;
+
         // Single collapsible contextual inspector drawer on the right (keeps the 3D viewport dominant)
         let mut drawer_open = self.drawer_open;
         egui::Panel::right("anvil_inspector_drawer")
@@ -2188,12 +2205,7 @@ impl AnvilApp {
             .default_size(310.0)
             .min_size(250.0)
             .max_size(520.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(crate::theme::BG_DRAWER)
-                    .stroke(egui::Stroke::new(1.0, crate::theme::BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::same(12)),
-            )
+            .frame(crate::theme::side_panel_frame())
             .show_collapsible(ui, &mut drawer_open, |ui| {
                 self.draw_inspector_drawer(ui);
             });

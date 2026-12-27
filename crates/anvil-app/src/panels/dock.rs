@@ -1105,7 +1105,7 @@ impl AnvilApp {
                             }
                         }
                     }
-                    if (!self.user_part_opacity.is_empty() || !self.stress_part_opacity.is_empty())
+                    if self.has_opacity_overrides()
                         && icon_menu_row(ui, IconKind::Reset, "Reset All Opacity", false).clicked()
                     {
                         self.reset_part_opacity();

@@ -42,7 +42,7 @@ fn assert_live(gui: &Gui) {
     assert!(gui.app.live_sim.is_some() && gui.app.live_playing);
 }
 
-fn right_click(gui: &mut Gui, pos: Pos2) {
+pub(super) fn right_click(gui: &mut Gui, pos: Pos2) {
     gui.move_to(pos);
     for pressed in [true, false] {
         gui.frame_with(vec![egui::Event::PointerButton {

@@ -1,27 +1,25 @@
-//! Top studio bar, contextual collapsible inspector drawer, floating viewport docks, and modals.
+//! Top studio bar, parts sidebar, contextual collapsible inspector drawer, floating viewport docks,
+//! and modals.
 
 use crate::app::{AnvilApp, BridgeStatus, WorkspaceMode};
 use crate::theme::{
     ACCENT, ACCENT_HOVER, ACCENT_SURFACE, AMBER, BG_CARD, BG_INPUT, BG_PILL, BORDER_SUBTLE, GREEN,
-    GREEN_SURFACE, IconKind, RED, RED_SURFACE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    dock_toggle, icon_pill_button, mode_tab, primary_button, section_label, status_pill,
-    studio_card,
+    GREEN_SURFACE, RED, RED_SURFACE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, dock_toggle, mode_tab,
+    primary_button, section_label, status_pill, studio_card,
 };
-use anvil_core::{
-    ContactMode, ExportFormat, ExportLayout, InterferenceEvent, ParamOverrides, Part,
-};
+use anvil_core::{ContactMode, ExportFormat, ExportLayout, InterferenceEvent, ParamOverrides};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 mod build;
 mod dock;
+mod parts;
 mod stress;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CadDrawerTab {
     Parameters,
-    Parts,
     Script,
 }
 
@@ -78,12 +76,14 @@ pub enum FileDialogState {
 }
 
 impl AnvilApp {
-    /// Clean 3-zone top studio header bar: File/Examples | 5 Mode Tabs | Bridge & Drawer toggle.
+    /// Clean 3-zone top studio header bar: File/Examples/Parts | 5 Mode Tabs | Bridge & Drawer toggle.
     pub(crate) fn draw_top_toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
+            // The mode tabs keep their room in a small window.
+            let narrow = ui.available_width() < 1080.0;
 
-            // --- Left: Brand, File menu, Undo/Redo, Examples ---
+            // --- Left: Brand, File menu, Undo/Redo, Examples, Parts sidebar toggle ---
             ui.label(
                 RichText::new("ANVIL")
                     .strong()
@@ -164,7 +164,8 @@ impl AnvilApp {
                 .map_or_else(|| self.assembly.name.as_str(), |e| e.label);
             egui::ComboBox::from_id_salt("example_switcher")
                 .selected_text(RichText::new(current_label).size(12.5))
-                .width(168.0)
+                .width(if narrow { 112.0 } else { 168.0 })
+                .truncate()
                 .show_ui(ui, |ui| {
                     for ex in self.built_in_examples() {
                         let selected = self.active_example_id == Some(ex.id);
@@ -174,11 +175,15 @@ impl AnvilApp {
                     }
                 });
 
+            self.draw_parts_toggle(ui, narrow);
+
             // --- Center: Dedicated 5-mode segmented tab bar ---
             let avail_w = ui.available_width();
             let tabs_w = 376.0;
             let right_w = 248.0;
-            let lead_space = ((avail_w - tabs_w - right_w) * 0.5).max(8.0);
+            // Centered in the window, so that they stay in place when the texts next to them change.
+            let centered = ui.max_rect().center().x - tabs_w * 0.5 - ui.cursor().left();
+            let lead_space = centered.min(avail_w - tabs_w - right_w).max(8.0);
             ui.add_space(lead_space);
 
             egui::Frame::NONE
@@ -320,7 +325,7 @@ impl AnvilApp {
     }
 
     // -----------------------------------------------------------------------------------------
-    // CAD Mode Drawer (Parameters | Parts | Script)
+    // CAD Mode Drawer (Parameters | Script)
     // -----------------------------------------------------------------------------------------
 
     fn draw_cad_drawer(&mut self, ui: &mut egui::Ui) {
@@ -330,14 +335,10 @@ impl AnvilApp {
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(3))
             .show(ui, |ui| {
-                ui.columns(3, |cols| {
+                ui.columns(2, |cols| {
                     let tabs = [
-                        (CadDrawerTab::Parameters, "Parameters".to_owned()),
-                        (
-                            CadDrawerTab::Parts,
-                            format!("Parts ({})", self.assembly.parts.len()),
-                        ),
-                        (CadDrawerTab::Script, "Script".to_owned()),
+                        (CadDrawerTab::Parameters, "Parameters"),
+                        (CadDrawerTab::Script, "Script"),
                     ];
                     for (col, (tab, title)) in cols.iter_mut().zip(tabs) {
                         let active = self.cad_drawer_tab == tab;
@@ -362,7 +363,6 @@ impl AnvilApp {
 
         match self.cad_drawer_tab {
             CadDrawerTab::Parameters => self.draw_parameters_tab(ui),
-            CadDrawerTab::Parts => self.draw_parts_tab(ui),
             CadDrawerTab::Script => self.draw_script_tab(ui),
         }
     }
@@ -558,256 +558,6 @@ impl AnvilApp {
                         .lock_focus(true),
                 );
             });
-    }
-
-    fn draw_parts_tab(&mut self, ui: &mut egui::Ui) {
-        let assembly = self.assembly.clone();
-        let printable: Vec<&Part> = assembly.parts.iter().filter(|p| !p.is_payload).collect();
-        let payloads: Vec<&Part> = assembly.parts.iter().filter(|p| p.is_payload).collect();
-
-        egui::ScrollArea::vertical()
-            .id_salt("parts_scroll")
-            .show(ui, |ui| {
-                if !self.user_hidden_parts.is_empty() || !self.user_part_opacity.is_empty() {
-                    studio_card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let hidden_n = self.user_hidden_parts.len();
-                            let faded_n = self.user_part_opacity.len();
-                            let summary = match (hidden_n, faded_n) {
-                                (h, 0) => format!("{h} hidden"),
-                                (0, f) => format!("{f} translucent"),
-                                (h, f) => format!("{h} hidden · {f} translucent"),
-                            };
-                            ui.label(RichText::new(summary).small().color(AMBER));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    if !self.user_part_opacity.is_empty()
-                                        && icon_pill_button(
-                                            ui,
-                                            IconKind::Reset,
-                                            Some("Reset Opacity"),
-                                            false,
-                                            "Reset opacity of all parts to 100%",
-                                        )
-                                        .clicked()
-                                    {
-                                        self.reset_part_opacity();
-                                    }
-                                    if !self.user_hidden_parts.is_empty()
-                                        && icon_pill_button(
-                                            ui,
-                                            IconKind::Eye,
-                                            Some("Show All"),
-                                            false,
-                                            "Unhide all hidden parts",
-                                        )
-                                        .clicked()
-                                    {
-                                        self.show_all_parts();
-                                    }
-                                },
-                            );
-                        });
-                    });
-                    ui.add_space(6.0);
-                }
-
-                section_label(ui, &format!("Printable Parts ({})", printable.len()));
-                ui.add_space(4.0);
-                for part in printable {
-                    self.draw_part_card(ui, part);
-                    ui.add_space(5.0);
-                }
-
-                if !payloads.is_empty() {
-                    ui.add_space(8.0);
-                    section_label(ui, &format!("Payloads ({})", payloads.len()));
-                    ui.add_space(4.0);
-                    for part in payloads {
-                        self.draw_part_card(ui, part);
-                        ui.add_space(5.0);
-                    }
-                }
-
-                if !assembly.joints.is_empty() {
-                    ui.add_space(8.0);
-                    section_label(ui, &format!("Joints ({})", assembly.joints.len()));
-                    ui.add_space(4.0);
-                    for joint in &assembly.joints {
-                        studio_card(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&joint.name).strong());
-                                status_pill(
-                                    ui,
-                                    &format!("{:?}", joint.kind),
-                                    ACCENT_HOVER,
-                                    ACCENT_SURFACE,
-                                );
-                            });
-                            ui.label(
-                                RichText::new(format!("{} -> {}", joint.parent, joint.child))
-                                    .small()
-                                    .color(TEXT_MUTED),
-                            );
-                            if let Some(vel) = joint.motor_velocity {
-                                ui.label(
-                                    RichText::new(format!("Motor: {vel:.2}"))
-                                        .small()
-                                        .color(GREEN),
-                                );
-                            }
-                            if let Some(ratio) = joint.gear_ratio {
-                                ui.label(
-                                    RichText::new(format!("Ratio: {ratio:.3}"))
-                                        .small()
-                                        .color(AMBER),
-                                );
-                            }
-                        });
-                        ui.add_space(5.0);
-                    }
-                }
-            });
-    }
-
-    fn draw_part_card(&mut self, ui: &mut egui::Ui, part: &Part) {
-        let is_highlighted = self.render_options.highlight_part.as_deref() == Some(&part.name);
-        let is_hidden = self.user_hidden_parts.contains(&part.name);
-        let is_isolated = self.is_part_isolated(&part.name);
-        let mut opacity_pct = (self.effective_part_opacity(&part.name) * 100.0).round() as u32;
-        let border = if is_highlighted {
-            Stroke::new(1.5, ACCENT)
-        } else {
-            Stroke::new(1.0, BORDER_SUBTLE)
-        };
-
-        let resp = egui::Frame::NONE
-            .fill(BG_CARD)
-            .stroke(border)
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::same(10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let swatch_color = Color32::from_rgb(
-                        (part.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-                        (part.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-                        (part.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-                    );
-                    let swatch_draw = if is_hidden {
-                        swatch_color.gamma_multiply(0.35)
-                    } else {
-                        swatch_color
-                    };
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(rect, CornerRadius::same(3), swatch_draw);
-
-                    let name_text = if is_hidden {
-                        RichText::new(&part.name).strong().color(TEXT_MUTED)
-                    } else {
-                        RichText::new(&part.name).strong()
-                    };
-                    let name_btn = ui.selectable_label(is_highlighted, name_text);
-                    if name_btn.clicked() {
-                        self.render_options.highlight_part = if is_highlighted {
-                            None
-                        } else {
-                            Some(part.name.clone())
-                        };
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (badge, fg, bg) = if part.stats.watertight {
-                            ("WT", GREEN, GREEN_SURFACE)
-                        } else {
-                            ("OPEN", RED, RED_SURFACE)
-                        };
-                        status_pill(ui, badge, fg, bg);
-                        if part.fixed {
-                            ui.label(RichText::new("FIXED").small().color(TEXT_MUTED));
-                        }
-                    });
-                });
-
-                let s = part.stats.size_mm;
-                ui.label(
-                    RichText::new(format!(
-                        "{:.1} g  ·  {:.1} × {:.1} × {:.1} mm  ·  {}",
-                        part.stats.mass_g, s[0], s[1], s[2], part.material.name
-                    ))
-                    .small()
-                    .color(TEXT_SECONDARY),
-                );
-                draw_collider_badge(ui, &part.stats.collider_kind);
-
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    if icon_pill_button(
-                        ui,
-                        if is_hidden {
-                            IconKind::EyeOff
-                        } else {
-                            IconKind::Eye
-                        },
-                        None,
-                        is_hidden,
-                        if is_hidden {
-                            "Show part in the 3D viewport"
-                        } else {
-                            "Hide part in the 3D viewport"
-                        },
-                    )
-                    .clicked()
-                    {
-                        self.toggle_part_hidden(&part.name);
-                    }
-                    if self.assembly.parts.len() > 1
-                        && icon_pill_button(
-                            ui,
-                            IconKind::Isolate,
-                            None,
-                            is_isolated,
-                            if is_isolated {
-                                "Show all parts"
-                            } else {
-                                "Isolate part (hide all others)"
-                            },
-                        )
-                        .clicked()
-                    {
-                        self.isolate_part(&part.name);
-                    }
-                    if !is_hidden {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().slider_width = 96.0;
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut opacity_pct, 10..=100)
-                                        .suffix("%")
-                                        .clamping(egui::SliderClamping::Edits),
-                                )
-                                .on_hover_text("Part opacity in the 3D viewport")
-                                .changed()
-                            {
-                                self.set_part_opacity(&part.name, opacity_pct as f32 / 100.0);
-                            }
-                        });
-                    }
-                });
-            })
-            .response;
-
-        if resp.clicked() {
-            self.render_options.highlight_part = if is_highlighted {
-                None
-            } else {
-                Some(part.name.clone())
-            };
-        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1433,16 +1183,6 @@ fn contact_mode_label(mode: ContactMode) -> &'static str {
         ContactMode::KinematicCoupled => "Kinematic",
         ContactMode::FullContact => "Full Contact",
     }
-}
-
-fn draw_collider_badge(ui: &mut egui::Ui, kind: &str) {
-    let color = if kind == "compound_convex" {
-        GREEN
-    } else {
-        TEXT_MUTED
-    };
-    let label = if kind.is_empty() { "unknown" } else { kind };
-    ui.label(RichText::new(format!("Collider: {label}")).small().color(color));
 }
 
 pub(super) fn draw_error_banner(ui: &mut egui::Ui, err: &str) {

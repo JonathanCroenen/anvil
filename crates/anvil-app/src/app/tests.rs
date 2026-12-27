@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 mod build_preview;
 mod grab;
 mod history;
+mod parts_sidebar;
 mod physics_scenes;
 mod staging;
 mod stress;
@@ -1081,9 +1082,9 @@ fn printability_report_is_outdated_by_any_input() {
 }
 
 #[test]
-fn parts_tab_shows_the_collider_of_every_part() {
+fn parts_sidebar_shows_the_collider_of_every_part() {
     let mut gui = Gui::new(MESHING_GEARS_JS);
-    gui.app.cad_drawer_tab = CadDrawerTab::Parts;
+    gui.app.parts_sidebar_open = true;
     let kinds: Vec<&str> = vec![
         "Collider: auto_vhacd",
         "Collider: compound_convex",
@@ -1126,11 +1127,14 @@ fn built_in_examples_open_and_draw_across_all_modes() {
         gui.app.load_example(example);
         for mode in WorkspaceMode::ALL {
             gui.app.set_mode(mode);
-            gui.frame();
+            for open in [true, false] {
+                gui.app.parts_sidebar_open = open;
+                gui.frame();
+            }
         }
         gui.app.set_mode(WorkspaceMode::Cad);
         gui.app.drawer_open = true;
-        for tab in [CadDrawerTab::Parameters, CadDrawerTab::Parts, CadDrawerTab::Script] {
+        for tab in [CadDrawerTab::Parameters, CadDrawerTab::Script] {
             gui.app.cad_drawer_tab = tab;
             gui.frame();
         }

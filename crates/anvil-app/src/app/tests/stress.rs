@@ -232,9 +232,9 @@ fn cad_settings_and_drawer_survive_param_edits_and_print_notes_pill_opens_drawer
 }
 
 #[test]
-fn part_visibility_and_opacity_work_from_parts_tab_and_viewport_context_menu() {
+fn part_visibility_and_opacity_work_from_parts_sidebar_and_viewport_context_menu() {
     let mut gui = Gui::new(POLE_JS);
-    gui.app.cad_drawer_tab = CadDrawerTab::Parts;
+    gui.app.parts_sidebar_open = true;
     gui.frame();
 
     // Hide & isolate via app controls, verify render_options reflects them and survives param edits.
@@ -271,6 +271,7 @@ fn part_visibility_and_opacity_work_from_parts_tab_and_viewport_context_menu() {
     // Clicking Show All restores hidden parts cleanly.
     gui.click_text("Show All");
     assert!(gui.app.render_options.hidden_parts.is_empty());
+    gui.app.parts_sidebar_open = false;
 
     // Open viewport right-click context menu on a part and hide/fade it.
     gui.app.context_menu = Some(crate::app::ViewportContextMenu {

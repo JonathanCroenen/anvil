@@ -150,7 +150,15 @@ pub fn floating_card_frame() -> egui::Frame {
         })
 }
 
-/// Elevated card inside the collapsible inspector drawer.
+/// Background, border and margins of the panels at the sides of the viewport.
+pub fn side_panel_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(BG_DRAWER)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .inner_margin(Margin::same(12))
+}
+
+/// Elevated card inside a side panel.
 pub fn studio_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) -> egui::Response {
     egui::Frame::NONE
         .fill(BG_CARD)
@@ -193,6 +201,25 @@ pub fn dock_toggle(ui: &mut egui::Ui, active: bool, label: &str) -> egui::Respon
             .corner_radius(CornerRadius::same(7))
             .min_size(Vec2::new(0.0, 28.0)),
     )
+}
+
+/// Low pill toggle of a fixed width for rows of presets inside cards.
+pub fn compact_pill(ui: &mut egui::Ui, active: bool, label: &str, width: f32) -> egui::Response {
+    let fill = if active { ACCENT_SURFACE } else { BG_PILL };
+    let stroke = Stroke::new(1.0, if active { ACCENT } else { BORDER_SUBTLE });
+    let fg = if active { ACCENT_HOVER } else { TEXT_SECONDARY };
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
+        ui.spacing_mut().interact_size.y = 20.0;
+        ui.add_sized(
+            Vec2::new(width, 20.0),
+            egui::Button::new(RichText::new(label).size(11.0).color(fg))
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(CornerRadius::same(6)),
+        )
+    })
+    .inner
 }
 
 /// Primary blue accent button for key actions.
@@ -246,6 +273,7 @@ pub enum IconKind {
     Fit,
     Reset,
     Anchor,
+    Pin,
 }
 
 /// Paints a crisp vector icon centered inside `rect`.
@@ -355,6 +383,21 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: IconKind, color: Co
                 })
                 .collect();
             painter.add(egui::Shape::line(flukes, stroke));
+        }
+        IconKind::Pin => {
+            let at = |x: f32, y: f32| Pos2::new(c.x + r * x, c.y + r * y);
+            painter.line_segment([at(-0.52, -0.88), at(0.52, -0.88)], stroke);
+            // The body widens into the collar that the needle comes out of.
+            let body = vec![
+                at(-0.32, -0.88),
+                at(-0.32, -0.2),
+                at(-0.72, 0.22),
+                at(0.72, 0.22),
+                at(0.32, -0.2),
+                at(0.32, -0.88),
+            ];
+            painter.add(egui::Shape::line(body, stroke));
+            painter.line_segment([at(0.0, 0.22), at(0.0, 0.95)], stroke);
         }
         IconKind::Reset => {
             let arc_r = r * 0.78;
