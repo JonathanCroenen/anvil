@@ -79,15 +79,16 @@ pub fn simulation(result: &SimResult) -> Map<String, Value> {
         "test_name": result.test_name,
         "duration_s": result.duration_s,
         "contact_mode": result.contact_mode,
-        "passed": result.passed,
+        "status": result.status,
+        "diverged": result.diverged,
         "summary": result.summary,
         "part_summaries": result.part_summaries,
-        "tip_sweep": result.tip_sweep,
+        "force_sweep": result.force_sweep,
         "interference_events": events,
         "interference_event_count": result.interference_events.len(),
         "min_observed_clearance_mm": result.min_observed_clearance_mm,
         "warnings": result.warnings,
-        "expectation_failures": result.expectation_failures,
+        "failures": result.failures,
         "keyframe_count": result.keyframes.len(),
     }))
 }
@@ -194,7 +195,7 @@ fn hex_color(color: [f32; 4]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anvil_core::{ContactMode, ParamDef};
+    use anvil_core::{ContactMode, ParamDef, SimStatus};
 
     #[test]
     fn tidy_removes_float_noise_but_keeps_values() {
@@ -302,14 +303,15 @@ mod tests {
             test_name: "t".into(),
             duration_s: 1.0,
             contact_mode: ContactMode::Hybrid,
-            passed: false,
+            status: SimStatus::Failed,
+            diverged: false,
             summary: String::new(),
             part_summaries: Vec::new(),
-            tip_sweep: Vec::new(),
+            force_sweep: Vec::new(),
             interference_events: events.collect(),
             min_observed_clearance_mm: None,
             warnings: Vec::new(),
-            expectation_failures: Vec::new(),
+            failures: Vec::new(),
             keyframes: Vec::new(),
         };
         let summary = simulation(&result);
@@ -318,8 +320,10 @@ mod tests {
         assert_eq!(listed[0]["time_s"], json!(30.0));
         assert_eq!(listed[19]["time_s"], json!(49.0));
         assert_eq!(summary["interference_event_count"], json!(50));
+        assert_eq!(summary["status"], json!("failed"));
+        assert_eq!(summary["diverged"], json!(false));
         assert_eq!(summary["warnings"], json!([]));
-        assert_eq!(summary["expectation_failures"], json!([]));
+        assert_eq!(summary["failures"], json!([]));
         assert!(!summary.contains_key("keyframes"));
     }
 }

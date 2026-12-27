@@ -461,9 +461,11 @@ async fn simulation_of_the_gears_reports_telemetry_and_keyframes() {
     let (sim, images) = unpack(server.run_simulation(defaults()).await);
     assert_eq!(sim["test_name"], "gear_drive_test");
     assert_eq!(sim["contact_mode"], "hybrid");
-    assert_eq!(sim["passed"], true, "{}", sim["summary"]);
+    assert_eq!(sim["status"], "passed", "{}", sim["summary"]);
+    assert_eq!(sim["diverged"], false);
     assert_eq!(sim["bridge_synced"], false);
     assert!(sim.get("keyframes").is_none());
+    assert!(sim.get("passed").is_none());
     assert_eq!(sim["part_summaries"].as_array().unwrap().len(), 3);
     let shown = sim["keyframe_times_shown_s"].as_array().unwrap();
     assert_eq!(shown.len(), 4);
@@ -493,8 +495,16 @@ async fn simulation_of_the_stand_sweeps_forces() {
         ..Default::default()
     };
     let (sim, images) = unpack(server.run_simulation(Parameters(request)).await);
-    assert_eq!(sim["tip_sweep"].as_array().unwrap().len(), 4);
+    assert_eq!(sim["status"], "passed", "{}", sim["summary"]);
+    let sweep = sim["force_sweep"].as_array().unwrap();
+    assert_eq!(sweep.len(), 4);
+    assert_eq!(sweep[0]["status"], "passed");
+    assert_eq!(sweep[3]["status"], "failed");
+    assert!(sim.get("tip_sweep").is_none());
     assert_eq!(sim["part_summaries"][1]["name"], "phone");
+    assert!(sim["part_summaries"][1]["start_com_mm"].is_array());
+    assert!(sim["part_summaries"][1]["delta_rotation_local_deg"].is_array());
+    assert!(sim["part_summaries"][1]["net_rotation_axis_local"].is_array());
     assert_eq!(images[0].size, [640, 240]);
 }
 
@@ -930,8 +940,9 @@ async fn simulation_surfaces_expectation_failures_and_stalled_motor_warnings() {
             }))
             .await,
     );
-    assert_eq!(failed["passed"], false);
-    let failures = failed["expectation_failures"].as_array().unwrap();
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["diverged"], false);
+    let failures = failed["failures"].as_array().unwrap();
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert!(failures[0].as_str().unwrap().contains("plate"));
 
@@ -2025,4 +2036,123 @@ async fn scenes_that_cannot_be_previewed_are_explained() {
         vanishing.contains("no longer declares scene 'vanishing'"),
         "{vanishing}"
     );
+}
+
+#[tokio::test]
+async fn simulation_supports_completed_status_script_check_and_override_check() {
+    let script = r#"
+const maxTilt = param("max_tilt", 5.0, { min: 1, max: 30 });
+const stand = box(60, 40, 6).translate(-30, -20, 0)
+  .union(box(60, 6, 18).translate(-30, -20, 6))
+  .union(box(60, 6, 18).translate(-30, 14, 6));
+const brush = cylinder(5, 80, 24).translate(0, 0, -40).rotate(0, 90, 0);
+
+assembly("brush_cradle")
+  .part("stand", stand, { material: "PLA" })
+  .payload("brush", brush, {
+    mass_g: 15,
+    at: [0, 0, 11.5],
+    rot: [0, 0, 0],
+    material: "PLA",
+  })
+  .test("exploratory", {
+    duration_s: 0.6,
+    gravity: true,
+    ground_plane: true,
+    check_interference: false,
+    pushes: [{ target: "brush", point: [0, 0, 16.5], dir: [0, 1, 0], force_n: 0.4, start_s: 0.1, duration_s: 0.25 }],
+  })
+  .test("stand_stays_upright", {
+    duration_s: 0.6,
+    gravity: true,
+    ground_plane: true,
+    check_interference: false,
+    pushes: [{ target: "brush", point: [0, 0, 16.5], dir: [0, 1, 0], force_n: 0.4, start_s: 0.1, duration_s: 0.25 }],
+    check(res, params) {
+      const s = res.parts.stand;
+      const b = res.parts.brush;
+      if (s.max_tilt_deg > params.max_tilt) {
+        return `stand tilted ${s.max_tilt_deg.toFixed(1)} deg`;
+      }
+      if (b.total_rotation_deg < 20) {
+        return `brush barely rolled (${b.total_rotation_deg.toFixed(1)} deg)`;
+      }
+      return true;
+    },
+  });
+"#;
+    let server = loaded(script).await;
+
+    // Exploratory run without expect/check returns `completed` even when the brush rolls >20°.
+    let exploratory = json(
+        server
+            .run_simulation(Parameters(RunSimulationRequest {
+                test_name: Some("exploratory".into()),
+                render_keyframes: Some(false),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(exploratory["status"], "completed", "{exploratory}");
+    assert_eq!(exploratory["diverged"], false);
+    assert!(exploratory["failures"].as_array().unwrap().is_empty());
+    let brush = exploratory["part_summaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "brush")
+        .unwrap();
+    assert!(
+        brush["total_rotation_deg"].as_f64().unwrap() > 20.0,
+        "expected brush to roll >20 deg, got {brush}"
+    );
+
+    // Script `check(res, params)` passes even though the brush rolled >20°, because the stand stays upright.
+    let checked = json(
+        server
+            .run_simulation(Parameters(RunSimulationRequest {
+                test_name: Some("stand_stays_upright".into()),
+                render_keyframes: Some(false),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(checked["status"], "passed", "{checked}");
+    assert!(checked["failures"].as_array().unwrap().is_empty());
+
+    // `override_test.check` executes custom JS predicate and reports failures cleanly.
+    let override_fail = json(
+        server
+            .run_simulation(Parameters(RunSimulationRequest {
+                override_test: Some(SimTestDef {
+                    name: "strict_override".into(),
+                    duration_s: 0.3,
+                    check_interference: false,
+                    check: Some("(res, params) => res.parts.stand.max_tilt_deg < -1 ? true : `limit ${params.max_tilt}`".into()),
+                    ..Default::default()
+                }),
+                render_keyframes: Some(false),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(override_fail["status"], "failed", "{override_fail}");
+    assert_eq!(override_fail["failures"], json!(["limit 5"]));
+
+    // Invalid `override_test.check` fails up front during validation before simulation runs.
+    let bad_syntax = error(
+        server
+            .run_simulation(Parameters(RunSimulationRequest {
+                override_test: Some(SimTestDef {
+                    name: "bad_check".into(),
+                    duration_s: 10.0,
+                    check: Some("res => true;".into()),
+                    ..Default::default()
+                }),
+                render_keyframes: Some(false),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert!(bad_syntax.contains("check"), "{bad_syntax}");
 }

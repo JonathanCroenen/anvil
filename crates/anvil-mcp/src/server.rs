@@ -1081,12 +1081,15 @@ impl AnvilMcpServer {
     /// Runs a physics test.
     #[tool(
         description = "Run a rigid-body physics test on the current design: gravity, pushes, \
-                       motors, gears and joints. Reports whether it passed, how far each part \
-                       moved, tilted and turned, the force at which it tips over, and collisions \
-                       or too small gaps between moving parts. Attaches an image of evenly spaced \
-                       moments. `timeout_s` limits the computing time (default 30 s). A test with `params` runs on the design rebuilt with them \
-                       (`params_applied`), which leaves the current design as it is. Other results \
-                       also play in the Anvil window when one is open.",
+                       motors, gears and joints. Reports `status` (`passed`, `failed`, or \
+                       `completed` when no explicit `expect`/`check` assertions are declared), \
+                       world and local per-part motion telemetry, `force_sweep` entries, \
+                       `failures`, `warnings`, and interference events between moving parts. \
+                       `override_test.check` accepts a JS function expression string `check(res, params)` \
+                       (no trailing semicolon). Attaches an image of evenly spaced moments. \
+                       `timeout_s` limits computing time (default 30 s). A test with `params` runs \
+                       on a rebuilt copy (`params_applied`), leaving the current design unchanged. \
+                       Other results also play in the Anvil window when one is open.",
         annotations(
             title = "Run simulation",
             read_only_hint = false,
@@ -1115,8 +1118,13 @@ impl AnvilMcpServer {
             .unwrap_or(true)
             .then(|| KeyframePlan::new(&request))
             .transpose()?;
+        let mut override_test = request.override_test;
+        if let Some(test) = override_test.as_mut()
+            && let Some(src) = test.check.as_deref()
+        {
+            test.check = Some(anvil_cad::validate_sim_check(src)?);
+        }
         let design = self.design().await?;
-        let override_test = request.override_test;
         let declared = match (&override_test, &request.test_name) {
             (Some(_), _) => None,
             (None, Some(name)) => Some(find_test(&design.assembly, name)?),
@@ -1136,11 +1144,14 @@ impl AnvilMcpServer {
         let result = {
             let assembly = assembly.clone();
             blocking(move || {
-                anvil_sim::run_simulation_with_timeout(
+                anvil_sim::run_simulation_with_options(
                     &assembly,
                     test_name.as_deref(),
                     override_test,
-                    Some(timeout),
+                    anvil_sim::SimRunOptions {
+                        timeout: Some(timeout),
+                        check_hook: Some(&anvil_cad::evaluate_sim_check),
+                    },
                 )
             })
             .await?

@@ -34,9 +34,16 @@ guides and export them. The server holds one design at a time, and every tool wo
    orientation (or declare `print_up` on the part). Use `resolution` (`"fast"`, `"standard"`, or
    `"fine"`) to control cross-section and display mesh density, and `ghost_parts` / `hide_parts` to
    manage surrounding part visibility.
-5. `run_simulation` runs a `.test()` of the script, or an `override_test`, and reports tipping,
-   motion, `warnings` (such as stalled motors), `expectation_failures` and collisions with images of
-   key moments. Add `expect` motion assertions in `.test()` to verify mechanisms move as intended.
+5. `run_simulation` runs a `.test()` of the script, or an `override_test`, and reports `status`
+   (`"passed"`, `"failed"`, or `"completed"` when no explicit assertions were declared), neutral
+   world and local per-part motion telemetry (`part_summaries`), `force_sweep` entries, `warnings`
+   (such as stalled motors), `failures` (divergence, interference jams, `expect` bounds, and
+   `check()` failures), and collisions with images of key moments. Add declarative `expect` bounds
+   or a JS `check(res, params)` predicate in `.test()` (or as a function expression string without a
+   trailing semicolon in `override_test.check`) to verify mechanisms behave as intended — inside
+   `check()`, parts are keyed by name in `res.parts` (whereas MCP JSON uses the `part_summaries`
+   array), `res.sweep_force_n` identifies sweep entries (`null` on the main run), and
+   `res.min_observed_clearance_mm` is `null` when clearance was not sampled.
    Tests, stress cases and scene previews with `params` use a copy of the design rebuilt with those
    values, and the result lists the values in effect as `params_applied`, with a warning for each
    one that was limited to the range of its parameter. The current design keeps its parameters, so
