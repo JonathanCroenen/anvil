@@ -25,16 +25,18 @@ guides and export them. The server holds one design at a time, and every tool wo
    on a single part under a force vector, returning safety factors and a 2-view FEA stress heatmap
    with a colorbar legend, a red force arrow, a green support pin and an amber ring at the peak.
    `stress_name` runs a `.stress()` case of the script, and any other field given with it replaces
-   that of the case. Without arguments the first case runs. For a load of your own, give `part` and
-   `force_n`. Set `layer_normal` when the part is not printed in its assembled orientation (or
-   declare `print_up` on the part). Use `resolution` (`"fast"`, `"standard"`, or `"fine"`) to control
-   cross-section and display mesh density, and `ghost_parts` / `hide_parts` to manage surrounding
-   part visibility.
+   that of the case. Giving another `part` also drops the case's `point_mm` and `layer_normal`,
+   which belong to the original part. Without arguments the first case runs. For a load of your own,
+   give `part` and `force_n`. Set `layer_normal` when the part is not printed in its assembled
+   orientation (or declare `print_up` on the part). Use `resolution` (`"fast"`, `"standard"`, or
+   `"fine"`) to control cross-section and display mesh density, and `ghost_parts` / `hide_parts` to
+   manage surrounding part visibility.
 5. `run_simulation` runs a `.test()` of the script, or an `override_test`, and reports tipping,
    motion, `warnings` (such as stalled motors), `expectation_failures` and collisions with images of
    key moments. Add `expect` motion assertions in `.test()` to verify mechanisms move as intended.
    Tests and stress cases with `params` run on a copy of the design rebuilt with those values, and
-   the result lists them as `params_applied`. The current design keeps its parameters, so when they
+   the result lists the values in effect as `params_applied`, with a warning for each one that was
+   limited to the range of its parameter. The current design keeps its parameters, so when they
    differ the result is not shown in the Anvil window (`"bridge_synced": false`).
 6. `get_build_guide` builds the printed parts list, hardware BOM (`asm.bom()`), ordered assembly
    steps (`asm.step()`, or auto-generated from topology), printable Markdown and a step-by-step

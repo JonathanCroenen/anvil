@@ -184,7 +184,7 @@ pub struct AnalyzeStressRequest {
     /// the case. Without `stress_name`, `part` and `force_n`, the script's first case is used.
     pub stress_name: Option<String>,
     /// Name of the part to analyze. Required together with `force_n` unless a `.stress()` case is
-    /// used.
+    /// used. Another part than that of the case drops the case's `point_mm` and `layer_normal`.
     pub part: Option<String>,
     /// Static force vector `[fx, fy, fz]` in Newtons (world coordinates, must be non-zero). Required
     /// together with `part` unless a `.stress()` case is used.

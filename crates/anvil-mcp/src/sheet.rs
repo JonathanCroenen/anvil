@@ -1,7 +1,7 @@
 //! Draws on rendered images and combines them into one labeled grid.
 
 use anyhow::{Context, Result, ensure};
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 
 const SEPARATOR_PX: u32 = 2;
 const SEPARATOR_COLOR: [u8; 3] = [148, 158, 172];
@@ -305,7 +305,35 @@ impl Image {
     /// Pixel position of world point `point` when the image shows the scene through `view_proj`.
     /// `None` for points behind the eye.
     pub fn project(&self, view_proj: &Mat4, point: Vec3) -> Option<Vec2> {
-        let clip = *view_proj * point.extend(1.0);
+        self.clip_to_pixel(*view_proj * point.extend(1.0))
+    }
+
+    /// Pixel positions of the ends of the part of a world segment that lies beyond the near plane,
+    /// in the order of `ends`. `None` when the whole segment is nearer than that.
+    pub fn project_segment(&self, view_proj: &Mat4, ends: [Vec3; 2]) -> Option<[Vec2; 2]> {
+        const MIN_W: f32 = 1e-5;
+        let [a, b] = ends.map(|point| *view_proj * point.extend(1.0));
+        let (mut start, mut end) = (0.0_f32, 1.0_f32);
+        // Distances to each clip plane, negative on the hidden side.
+        for (from, to) in [(a.z, b.z), (a.w - MIN_W, b.w - MIN_W)] {
+            let crossing = from / (from - to);
+            match (from < 0.0, to < 0.0) {
+                (true, true) => return None,
+                (true, false) => start = start.max(crossing),
+                (false, true) => end = end.min(crossing),
+                (false, false) => {}
+            }
+        }
+        if start > end {
+            return None;
+        }
+        Some([
+            self.clip_to_pixel(a.lerp(b, start))?,
+            self.clip_to_pixel(a.lerp(b, end))?,
+        ])
+    }
+
+    fn clip_to_pixel(&self, clip: Vec4) -> Option<Vec2> {
         if clip.w <= 1e-6 {
             return None;
         }
@@ -657,6 +685,36 @@ mod tests {
         let perspective = Mat4::perspective_rh(1.0, 2.0, 0.1, 100.0);
         assert!(image.project(&perspective, Vec3::NEG_Z).is_some());
         assert_eq!(image.project(&perspective, Vec3::Z), None);
+    }
+
+    #[test]
+    fn segments_are_clipped_at_the_near_plane() {
+        const INK: [u8; 3] = [255, 0, 0];
+        let mut image = Image::filled([200, 100], [0; 3]);
+        let view_proj = Mat4::perspective_rh(1.0, 2.0, 0.1, 100.0);
+        let ahead = Vec3::new(0.0, 0.0, -10.0);
+        let behind = Vec3::new(4.0, 0.0, 10.0);
+        assert_eq!(image.project(&view_proj, behind), None);
+
+        // From the center, the line leaves the image on the right.
+        let [from, to] = image.project_segment(&view_proj, [ahead, behind]).unwrap();
+        assert!(from.distance(Vec2::new(100.0, 50.0)) < 1e-3, "{from}");
+        assert!(to.x > 200.0 && (to.y - 50.0).abs() < 1e-2, "{to}");
+        image.draw_line([from, to], 3.0, INK);
+        assert_eq!([image.at(101, 50), image.at(199, 50)], [INK; 2]);
+        assert_eq!(image.at(90, 50), [0; 3]);
+        // The order of the ends is kept.
+        let reversed = image.project_segment(&view_proj, [behind, ahead]).unwrap();
+        assert!(reversed[0].distance(to) < 1.0 && reversed[1].distance(from) < 1e-3);
+
+        // Between the eye and the near plane counts as hidden as well.
+        let near = Vec3::new(0.0, 0.0, -0.05);
+        assert_eq!(image.project_segment(&view_proj, [near, behind]), None);
+        // Segments that are fully visible keep their ends.
+        let other = Vec3::new(1.0, 1.0, -20.0);
+        let whole = image.project_segment(&view_proj, [ahead, other]).unwrap();
+        let ends = [ahead, other].map(|point| image.project(&view_proj, point).unwrap());
+        assert_eq!(whole, ends);
     }
 
     #[test]

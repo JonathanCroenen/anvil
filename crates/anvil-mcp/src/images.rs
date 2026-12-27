@@ -32,6 +32,8 @@ const SUPPORT_COLOR: [u8; 3] = [34, 197, 94];
 const SUPPORT_CORE: [u8; 3] = [255; 3];
 const CRITICAL_COLOR: [u8; 3] = [245, 158, 11];
 const GUIDE_COLOR: [u8; 3] = [56, 189, 248];
+/// Parts count as seated from this step progress on, and get no guides.
+const SEATED_PROGRESS: f32 = 0.99;
 
 /// A finished PNG and the views it shows, in reading order.
 pub struct RenderedImage {
@@ -160,6 +162,7 @@ impl ViewPlan {
             show_payloads: Some(self.options.show_payloads),
             overhang_heatmap: Some(self.options.overhang_heatmap),
             overhang_angle_deg: Some(self.options.overhang_angle_deg),
+            auto_orient: None,
             hidden_parts: Some(self.options.hidden_parts.iter().cloned().collect()),
             part_opacity: Some(
                 self.options
@@ -480,11 +483,13 @@ fn draw_stress_markers(
 fn draw_step_guides(image: &mut Image, view_proj: &Mat4, frame: &BuildStepFrame) {
     let scale = marker_scale(image);
     for guide in &frame.guides {
-        let [from, to] = guide.map(|point| image.project(view_proj, point.into()));
-        if let (Some(from), Some(to)) = (from, to) {
+        let ends = guide.map(Vec3::from);
+        if let Some(line) = image.project_segment(view_proj, ends) {
             let dashes = [7.0 * scale, 4.0 * scale];
-            image.draw_dashed_line([from, to], 2.5 * scale, dashes, GUIDE_COLOR);
-            image.draw_disc(to, 4.0 * scale, GUIDE_COLOR);
+            image.draw_dashed_line(line, 2.5 * scale, dashes, GUIDE_COLOR);
+        }
+        if let Some(seat) = image.project(view_proj, ends[1]) {
+            image.draw_disc(seat, 4.0 * scale, GUIDE_COLOR);
         }
     }
 }
@@ -572,18 +577,30 @@ impl BuildStepsPlan {
             })
             .collect();
 
-        // One camera over the assembled parts and all of their positions along the way keeps the
-        // assembly steady from cell to cell.
-        let printed_bounds = |options: &RenderOptions| {
-            let options = RenderOptions {
+        let show_guides = self.step_progress < SEATED_PROGRESS;
+
+        // One camera over the assembled printed parts and everything the steps show, both on its way
+        // and seated, keeps the assembly steady from cell to cell.
+        let mut bounds = visible_bounds(
+            assembly,
+            &RenderOptions {
                 show_payloads: false,
-                ..options.clone()
-            };
-            visible_bounds(assembly, &options)
-        };
-        let mut bounds = printed_bounds(&RenderOptions::default());
-        for (_, options) in &scenes {
-            bounds = bounds.union(&printed_bounds(options));
+                ..RenderOptions::default()
+            },
+        );
+        for (&index, (frame, options)) in chosen_indices.iter().zip(&scenes) {
+            let seated = step_options(&assembly.build_step_frame(steps, index, 1.0));
+            bounds = bounds
+                .union(&visible_bounds(assembly, options))
+                .union(&visible_bounds(assembly, &seated));
+            if show_guides {
+                for &point in frame.guides.iter().flatten() {
+                    bounds = bounds.union(&Aabb3 {
+                        min: point,
+                        max: point,
+                    });
+                }
+            }
         }
         if !bounds.is_valid() {
             bounds = assembly.bounds();
@@ -611,7 +628,9 @@ impl BuildStepsPlan {
                 ..options
             };
             let (mut image, view_proj) = render_cell(renderer, assembly, &camera, options)?;
-            draw_step_guides(&mut image, &view_proj, &frame);
+            if show_guides {
+                draw_step_guides(&mut image, &view_proj, &frame);
+            }
             frames.push(Frame {
                 label: format!("STEP {}", index + 1),
                 image,

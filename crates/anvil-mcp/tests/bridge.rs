@@ -492,6 +492,81 @@ async fn render_views_syncs_hide_opacity_and_surfaces_gui_annotations() {
 }
 
 #[tokio::test]
+async fn printability_tells_the_gui_which_print_poses_it_checked() {
+    let gui = MockGui::start();
+    let server = gui.server();
+    set_script(&server, PLATE, &[]).await;
+    gui.take_changes();
+    for (requested, sent) in [(None, false), (Some(false), false), (Some(true), true)] {
+        let request = AnalyzePrintabilityRequest {
+            auto_orient: requested,
+            render_heatmap: Some(false),
+            ..Default::default()
+        };
+        let report = json(server.analyze_printability(Parameters(request)).await);
+        assert_eq!(report["auto_orient"], sent);
+        let changes = gui.take_changes();
+        let [BridgeCommand::SetView(view)] = &changes[..] else {
+            panic!("{changes:?}");
+        };
+        assert_eq!(view.mode.as_deref(), Some("print"));
+        assert_eq!(view.auto_orient, Some(sent));
+    }
+}
+
+#[tokio::test]
+async fn stress_cases_moved_to_another_part_drop_their_point_and_layers() {
+    let script = r#"
+assembly("pair")
+  .part("beam", box(60, 10, 10))
+  .part("other", box(60, 10, 10).translate(0, 30, 0))
+  .stress("press", {
+    part: "beam", force_n: [0, 0, -10], support: "min_x", resolution: "fast",
+    point_mm: [40, 5, 10], layer_normal: [1, 0, 0],
+  });
+"#;
+    let gui = MockGui::start();
+    let server = gui.server();
+    set_script(&server, script, &[]).await;
+    gui.take_changes();
+    let on_part = |part: &str| AnalyzeStressRequest {
+        stress_name: Some("press".into()),
+        part: Some(part.into()),
+        render_heatmap: Some(false),
+        ..Default::default()
+    };
+    let explicit = AnalyzeStressRequest {
+        point_mm: Some([50.0, 35.0, 10.0]),
+        layer_normal: Some([0.0, 1.0, 0.0]),
+        ..on_part("other")
+    };
+    for (request, point_mm, layer_normal) in [
+        (on_part("other"), None, None),
+        (explicit, Some([50.0, 35.0, 10.0]), Some([0.0, 1.0, 0.0])),
+        (
+            on_part("beam"),
+            Some([40.0, 5.0, 10.0]),
+            Some([1.0, 0.0, 0.0]),
+        ),
+    ] {
+        let part = request.part.clone().unwrap();
+        let report = json(server.analyze_stress(Parameters(request)).await);
+        assert_eq!(report["part"], json!(part));
+        assert_eq!(
+            report["layer_normal"],
+            json!(layer_normal.unwrap_or([0.0, 0.0, 1.0]))
+        );
+        let changes = gui.take_changes();
+        let [BridgeCommand::SetStressResult { load, .. }] = &changes[..] else {
+            panic!("{changes:?}");
+        };
+        assert_eq!(load.part, part);
+        assert_eq!((load.point_mm, load.layer_normal), (point_mm, layer_normal));
+        assert_eq!(load.support, anvil_core::SupportMode::MinX);
+    }
+}
+
+#[tokio::test]
 async fn declared_stress_cases_reach_the_gui_unless_their_params_differ() {
     let script = r#"
 const lift = param("lift", 0);

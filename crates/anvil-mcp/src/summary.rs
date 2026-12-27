@@ -92,7 +92,7 @@ pub fn override_warnings(assembly: &Assembly, overrides: &ParamOverrides) -> Vec
         let Some(param) = assembly.params.iter().find(|p| &p.name == name) else {
             return Some(format!("the script has no parameter '{name}'"));
         };
-        (param.value != *requested).then(|| {
+        (!same_value(param.value, *requested)).then(|| {
             format!(
                 "'{name}' was set to {requested} but is limited to {}",
                 param.value
@@ -123,9 +123,14 @@ pub fn overrides_match(assembly: &Assembly, overrides: &ParamOverrides) -> bool 
             v.max(param.min.unwrap_or(f64::NEG_INFINITY))
                 .min(param.max.unwrap_or(f64::INFINITY))
         });
-        // Values that went through JSON can differ in the last digit.
-        (value - param.value).abs() <= 1e-9 * param.value.abs().max(1.0)
+        same_value(param.value, value)
     })
+}
+
+/// Whether two parameter values are equal. Values that went through JSON can differ in the last
+/// digit.
+fn same_value(value: f64, other: f64) -> bool {
+    (other - value).abs() <= 1e-9 * value.abs().max(1.0)
 }
 
 /// Rounds away floating point noise, which costs tokens without carrying information.

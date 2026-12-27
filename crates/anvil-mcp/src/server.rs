@@ -86,6 +86,27 @@ struct Design {
     assembly: Arc<Assembly>,
 }
 
+/// The design as a declared test or stress case sees it.
+struct CaseDesign {
+    assembly: Arc<Assembly>,
+    /// Whether `assembly` differs from the current one.
+    params_changed: bool,
+    /// Values in effect for the params that the case sets.
+    params_applied: ParamOverrides,
+    /// Overrides that the script did not take over as given.
+    warnings: Vec<String>,
+}
+
+impl CaseDesign {
+    /// Records which parameter values of the case are in effect, and where they were limited.
+    fn insert_fields(self, fields: &mut Map<String, Value>) {
+        if !self.params_applied.is_empty() {
+            fields.insert("params_applied".into(), json!(self.params_applied));
+        }
+        push_warnings(fields, self.warnings);
+    }
+}
+
 impl Design {
     async fn evaluate(
         script: String,
@@ -107,23 +128,29 @@ impl Design {
         .await
     }
 
-    /// The assembly with the `params` of a declared test or stress case applied on top of the
-    /// current values, and whether it differs from the current one. The script only runs again if
-    /// it does.
-    async fn evaluate_for_case_params(
-        &self,
-        case_params: &ParamOverrides,
-    ) -> Result<(Arc<Assembly>, bool)> {
-        if case_params.is_empty() || self.assembly.params_match(case_params) {
-            return Ok((self.assembly.clone(), false));
+    /// The design with the `params` of a declared test or stress case applied on top of the current
+    /// values. The script only runs again if that changes any of them.
+    async fn evaluate_for_case_params(&self, case_params: &ParamOverrides) -> Result<CaseDesign> {
+        if self.assembly.params_match(case_params) {
+            return Ok(CaseDesign {
+                assembly: self.assembly.clone(),
+                params_changed: false,
+                params_applied: summary::normalize_overrides(&self.assembly, case_params),
+                warnings: summary::override_warnings(&self.assembly, case_params),
+            });
         }
         ensure_known_params(&self.assembly, case_params)?;
         let mut params = self.params.clone();
         params.extend(case_params.clone());
-        let (staged, _) = Self::evaluate(self.script.clone(), params)
+        let (staged, warnings) = Self::evaluate(self.script.clone(), params)
             .await
             .with_context(|| format!("the design fails with the params {}", json!(case_params)))?;
-        Ok((staged.assembly, true))
+        Ok(CaseDesign {
+            params_applied: summary::normalize_overrides(&staged.assembly, case_params),
+            assembly: staged.assembly,
+            params_changed: true,
+            warnings,
+        })
     }
 
     /// Identifies the script and parameters towards the GUI.
@@ -627,6 +654,7 @@ impl AnvilMcpServer {
                 mode: Some("print".into()),
                 overhang_heatmap: Some(true),
                 overhang_angle_deg: Some(overhang_angle),
+                auto_orient: Some(auto_orient),
                 expected_design_hash: Some(design_hash),
                 ..BridgeViewSync::default()
             }))
@@ -692,7 +720,8 @@ impl AnvilMcpServer {
             .map(|test| test.params.clone())
             .unwrap_or_default();
         let test_name = declared.map(|test| test.name.clone());
-        let (assembly, params_changed) = design.evaluate_for_case_params(&case_params).await?;
+        let staged = design.evaluate_for_case_params(&case_params).await?;
+        let (assembly, params_changed) = (staged.assembly.clone(), staged.params_changed);
         if let (true, Some(name)) = (params_changed, &test_name) {
             find_test(&assembly, name).with_context(|| under_own_params("test", name))?;
         }
@@ -704,7 +733,7 @@ impl AnvilMcpServer {
             .await?
         };
         let mut fields = summary::simulation(&result);
-        insert_params_applied(&mut fields, &case_params);
+        staged.insert_fields(&mut fields);
 
         // The design may have been replaced while the simulation ran.
         let is_current = {
@@ -728,12 +757,7 @@ impl AnvilMcpServer {
         }
         if !is_current {
             let warning = "the design was replaced during this simulation";
-            match fields.get_mut("warnings").and_then(Value::as_array_mut) {
-                Some(warnings) => warnings.push(warning.into()),
-                None => {
-                    fields.insert("warnings".into(), json!([warning]));
-                }
-            }
+            push_warnings(&mut fields, vec![warning.into()]);
         }
 
         let mut image = None;
@@ -800,7 +824,8 @@ impl AnvilMcpServer {
                        one part under a static force vector (in Newtons). Pass the `stress_name` \
                        of a script `.stress()` case, or `part` and `force_n` for a load of your \
                        own; without any of these the first case is used. Fields given next to \
-                       `stress_name` replace those of the case. Reports peak MPa, XY and \
+                       `stress_name` replace those of the case; another `part` also drops the \
+                       case's `point_mm` and `layer_normal`. Reports peak MPa, XY and \
                        layer-line safety factors (for layers stacked along `layer_normal`), \
                        critical 3D point and warnings, and attaches a 2-view FEA stress heatmap \
                        PNG that marks the load, the support and the critical point.",
@@ -825,7 +850,8 @@ impl AnvilMcpServer {
         let declared = stress_case(&design.assembly, &request)?;
         let stress_name = declared.map(|case| case.name.clone());
         let case_params = declared.map(|case| case.params.clone()).unwrap_or_default();
-        let (assembly, params_changed) = design.evaluate_for_case_params(&case_params).await?;
+        let staged = design.evaluate_for_case_params(&case_params).await?;
+        let (assembly, params_changed) = (staged.assembly.clone(), staged.params_changed);
         let declared = match &stress_name {
             Some(name) if params_changed => Some(
                 find_stress_case(&assembly, name)
@@ -863,7 +889,7 @@ impl AnvilMcpServer {
         if let Some(name) = stress_name {
             fields.insert("stress_name".into(), name.into());
         }
-        insert_params_applied(&mut fields, &case_params);
+        staged.insert_fields(&mut fields);
         if params_changed {
             fields.insert("bridge_synced".into(), false.into());
         } else {
@@ -1212,7 +1238,8 @@ struct StressSetup {
 }
 
 impl StressSetup {
-    /// The setup of `case` with the fields given in `request` in place of its own.
+    /// The setup of `case` with the fields given in `request` in place of its own. The load point
+    /// and layer direction of the case describe its part, so they do not carry over to another one.
     fn new(case: Option<&StressCaseDef>, request: AnalyzeStressRequest) -> Result<Self> {
         let layer_normal = request.layer_normal.map(layer_normal).transpose()?;
         let changes_load = request.part.is_some()
@@ -1229,7 +1256,11 @@ impl StressSetup {
                 "give both part and force_n, or the stress_name of a .stress() case of the script"
             );
         };
-        let base = base.unwrap_or_default();
+        let mut base = base.unwrap_or_default();
+        if part != base.part {
+            base.point_mm = None;
+            base.layer_normal = None;
+        }
         let load = LoadCase {
             part,
             force_n,
@@ -1238,7 +1269,8 @@ impl StressSetup {
             layer_normal: layer_normal.or(base.layer_normal),
             resolution: request.resolution.unwrap_or(base.resolution),
         };
-        // The GUI recognizes a declared case by its name.
+        // A case that runs as declared is labeled with its name alone. The label of any other load
+        // describes that load.
         let label = match case {
             Some(case) if !changes_load => case.name.clone(),
             Some(case) => format!("{}: {}", case.name, format_stress_label(&load)),
@@ -1258,10 +1290,14 @@ impl StressSetup {
     }
 }
 
-/// Records which parameter values of a test or stress case are in effect.
-fn insert_params_applied(fields: &mut Map<String, Value>, params: &ParamOverrides) {
-    if !params.is_empty() {
-        fields.insert("params_applied".into(), json!(params));
+/// Adds to the `warnings` of a result.
+fn push_warnings(fields: &mut Map<String, Value>, warnings: Vec<String>) {
+    if warnings.is_empty() {
+        return;
+    }
+    let listed = fields.entry("warnings").or_insert_with(|| json!([]));
+    if let Value::Array(listed) = listed {
+        listed.extend(warnings.into_iter().map(Value::from));
     }
 }
 

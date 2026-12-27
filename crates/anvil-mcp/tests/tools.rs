@@ -1638,6 +1638,46 @@ async fn override_tests_apply_their_own_params() {
 }
 
 #[tokio::test]
+async fn limited_case_params_are_reported_as_applied() {
+    let script = r#"
+const len = param("len", 40, { min: 20, max: 60 });
+assembly("limited")
+  .part("beam", box(len, 10, 10))
+  .stress("long", {
+    part: "beam", force_n: [0, 0, -10], support: "min_x", resolution: "fast",
+    params: { len: 500 },
+  })
+  .test("long", { duration_s: 0.1, params: { len: 500 } });
+"#;
+    let server = loaded(script).await;
+    let limited = "'len' was set to 500 but is limited to 60";
+    let check = async || {
+        let report = stress(&server, Default::default()).await;
+        let request = RunSimulationRequest {
+            render_keyframes: Some(false),
+            ..Default::default()
+        };
+        let sim = json(server.run_simulation(Parameters(request)).await);
+        for result in [&report, &sim] {
+            assert_eq!(result["params_applied"], json!({ "len": 60.0 }));
+            let warnings = result["warnings"].as_array().unwrap();
+            let count = warnings.iter().filter(|w| **w == json!(limited)).count();
+            assert_eq!(count, 1, "{warnings:?}");
+        }
+        assert!(number(&report["load_point_mm"][0]) > 50.0, "{report}");
+    };
+    check().await;
+
+    // The same holds when the current design already is at the limit.
+    let request = UpdateParamsRequest {
+        params: [("len".to_string(), 60.0)].into(),
+        reset_others: None,
+    };
+    json(server.update_params(Parameters(request)).await);
+    check().await;
+}
+
+#[tokio::test]
 async fn printability_auto_orient_checks_the_best_print_pose() {
     let script = r#"
 const tilted = box(40, 20, 4, { centered: true }).rotate(35, 0, 0).translate(0, 0, 25);
@@ -1720,4 +1760,82 @@ assembly("moving")
             assert!(message.contains("step_progress"), "{message}");
         }
     }
+}
+
+#[tokio::test]
+async fn build_guide_frames_moving_payloads() {
+    let script = r##"
+assembly("case")
+  .part("case", box(30, 30, 10, { centered: true }).translate(0, 0, 5), { color: "#808080" })
+  .payload("phone", box(20, 20, 20, { centered: true }).translate(0, 0, 20), { color: "#ff0000" })
+  .step("Case", { parts: ["case"], instruction: "Place it.", part_motion: { case: {} } })
+  .step("Phone", {
+    parts: ["case", "phone"],
+    instruction: "Drop it in.",
+    part_motion: { case: {}, phone: { from_offset_mm: [400, 0, 0] } },
+  });
+"##;
+    let server = loaded(script).await;
+    let cell = async |step_progress| {
+        let request = GetBuildGuideRequest {
+            step_progress: Some(step_progress),
+            width: Some(642),
+            height: Some(320),
+            view: Some("front".into()),
+            orthographic: Some(true),
+            ..Default::default()
+        };
+        let (guide, images) = unpack(server.get_build_guide(Parameters(request)).await);
+        assert!(guide.get("steps_image_error").is_none(), "{guide}");
+        images[0].crop([322, 0], [320, 320])
+    };
+    let is_guide = |pixel: [u8; 3]| pixel == [56, 189, 248];
+    // Columns with much red, which the thin axes do not have.
+    let phone_columns = |cell: &[[u8; 3]]| -> Vec<usize> {
+        let is_red = |[r, g, b]: [u8; 3]| i32::from(r) > i32::from(g.max(b)) + 60;
+        let reds = |x: &usize| cell.iter().skip(*x).step_by(320).filter(|p| is_red(**p));
+        (0..320).filter(|x| reds(x).count() > 10).collect()
+    };
+
+    // The phone is shown whole, to the right of the case, with a guide back to its seat.
+    let moving = cell(0.5).await;
+    let columns = phone_columns(&moving);
+    let (left, right) = (columns[0], columns[columns.len() - 1]);
+    assert!(left > 160 && right < 318, "{left}..{right}");
+    assert!(right - left > 15, "{left}..{right}");
+    assert!(moving.iter().any(|&pixel| is_guide(pixel)));
+
+    // Close to its seat, the phone still has 2 mm to go, but no guide is drawn.
+    let seated = cell(0.995).await;
+    assert!(!phone_columns(&seated).is_empty());
+    assert!(!seated.iter().any(|&pixel| is_guide(pixel)));
+}
+
+#[tokio::test]
+async fn build_guide_lines_from_behind_the_camera_stay_visible() {
+    let script = r##"
+assembly("close_up")
+  .part("pin", box(4, 4, 4, { centered: true }), { color: "#808080" })
+  .step("Pin", {
+    parts: ["pin"],
+    instruction: "Insert it.",
+    view: { eye: [0, -60, 0], target: [0, 0, 0] },
+    part_motion: { pin: { from_offset_mm: [40, -300, 0] } },
+  });
+"##;
+    let server = loaded(script).await;
+    let request = GetBuildGuideRequest {
+        step_progress: Some(0.0),
+        width: Some(320),
+        height: Some(320),
+        ..Default::default()
+    };
+    let (_, images) = unpack(server.get_build_guide(Parameters(request)).await);
+    // From the seat in the center, the line leaves the image on the right.
+    let guide = |x| {
+        let column = images[0].crop([x, 150], [20, 20]);
+        column.contains(&[56, 189, 248])
+    };
+    assert!(guide(180) && guide(300));
+    assert!(!guide(100));
 }
