@@ -397,7 +397,7 @@ pub struct MotionExpectation {
     /// Maximum cumulative rotation (deg) allowed during the test.
     #[serde(default)]
     pub max_rotation_deg: Option<f32>,
-    /// Maximum net tilt from starting orientation (deg) allowed during the test.
+    /// Maximum peak tilt from starting orientation (deg) allowed during the test.
     #[serde(default)]
     pub max_tilt_deg: Option<f32>,
 }
@@ -428,7 +428,7 @@ pub struct SimTestDef {
     /// Timed forces applied during the simulation.
     #[serde(default)]
     pub pushes: Vec<PushDef>,
-    /// Optional tipping sweep: applies increasing horizontal forces to the first push's target/dir.
+    /// Optional force sweep: applies increasing forces and evaluates each against the test's assertions.
     #[serde(default)]
     pub sweep_forces_n: Option<Vec<f32>>,
     /// Whether to sample part-to-part clearance and interference across motion.
@@ -454,6 +454,9 @@ pub struct SimTestDef {
     /// Optional motion assertions checked against part summaries; any failure fails the test.
     #[serde(default)]
     pub expect: Vec<MotionExpectation>,
+    /// Optional JavaScript predicate `check(res, params)` evaluated after the simulation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
 }
 
 fn default_sim_duration() -> f32 {
@@ -491,6 +494,7 @@ impl Default for SimTestDef {
             motors: None,
             params: ParamOverrides::new(),
             expect: Vec::new(),
+            check: None,
         }
     }
 }
@@ -885,6 +889,37 @@ impl Assembly {
     }
 }
 
+/// Outcome of a simulation run or force-sweep entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SimStatus {
+    /// No failure occurred and at least one explicit assertion (`expect` or `check`) was evaluated.
+    Passed,
+    /// Solver diverged, interference jammed, or an explicit assertion (`expect` or `check`) failed.
+    Failed,
+    /// No failure occurred and no explicit assertions were declared (exploratory run).
+    Completed,
+}
+
+impl SimStatus {
+    pub fn is_failed(self) -> bool {
+        matches!(self, Self::Failed)
+    }
+
+    pub fn is_passed(self) -> bool {
+        matches!(self, Self::Passed)
+    }
+
+    /// Consistent uppercase display label used across text summaries, CLI, and GUI.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Passed => "PASS",
+            Self::Failed => "FAIL",
+            Self::Completed => "DONE",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SimKeyframe {
     pub time_s: f32,
@@ -892,11 +927,14 @@ pub struct SimKeyframe {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct TipSweepEntry {
+pub struct ForceSweepEntry {
     pub force_n: f32,
-    pub tipped: bool,
+    pub status: SimStatus,
+    pub diverged: bool,
     pub max_tilt_deg: f32,
     pub max_displacement_mm: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -911,11 +949,46 @@ pub struct InterferenceEvent {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PartMotionSummary {
     pub name: String,
-    pub max_tilt_deg: f32,
-    pub max_displacement_mm: f32,
-    pub total_rotation_deg: f32,
+    /// Starting part-origin world pose (mm + unit quaternion `[x, y, z, w]`).
+    pub start_pose: Pose,
+    /// Final part-origin world pose at the end of the simulation (mm + unit quaternion).
     pub final_pose: Pose,
-    pub tipped: bool,
+    /// Starting world center of mass (mm).
+    pub start_com_mm: [f32; 3],
+    /// Final world center of mass (mm).
+    pub final_com_mm: [f32; 3],
+    /// Net center-of-mass displacement in world space: `final_com - start_com` (mm).
+    pub delta_position_world_mm: [f32; 3],
+    /// Net center-of-mass displacement in the part's starting local frame (mm):
+    /// `start_rot.inverse() * (final_com - start_com)`.
+    pub delta_position_local_mm: [f32; 3],
+    /// Peak Euclidean center-of-mass displacement from `start_com` over the run (mm).
+    pub max_displacement_mm: f32,
+    /// Net orientation change in world axes as extrinsic XYZ Euler angles (deg, Rz*Ry*Rx),
+    /// matching `Pose::from_pos_euler_deg` and `anvil-cad`'s `.rotate()`.
+    pub delta_rotation_world_deg: [f32; 3],
+    /// Net orientation change in the part's starting local axes as extrinsic XYZ Euler angles (deg).
+    pub delta_rotation_local_deg: [f32; 3],
+    /// Unit axis of the shortest-arc net rotation in world space (`[0, 0, 0]` when `net_rotation_deg < 1e-4`),
+    /// oriented so rotation about this axis is positive (`+net_rotation_deg`).
+    pub net_rotation_axis_world: [f32; 3],
+    /// Unit axis of the shortest-arc net rotation in the part's starting local frame (`[0, 0, 0]` when `net_rotation_deg < 1e-4`),
+    /// oriented so rotation about this axis is positive (`+net_rotation_deg`).
+    pub net_rotation_axis_local: [f32; 3],
+    /// Net shortest-arc angle between starting and final orientation (deg, in `0..=180`).
+    pub net_rotation_deg: f32,
+    /// Cumulative path rotation over the run (deg; can exceed 360° for spinning parts).
+    pub total_rotation_deg: f32,
+    /// Peak angle (deg) the part's initial world-+Z vector tilted away from world +Z.
+    pub max_tilt_deg: f32,
+    /// Lowest world Z reached by the part's center of mass over the run (mm).
+    pub min_com_z_mm: f32,
+    /// Highest world Z reached by the part's center of mass over the run (mm).
+    pub max_com_z_mm: f32,
+    /// Final center-of-mass linear velocity in world space (mm/s).
+    pub final_linvel_mm_s: [f32; 3],
+    /// Final angular velocity in world space (deg/s).
+    pub final_angvel_deg_s: [f32; 3],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -923,17 +996,54 @@ pub struct SimResult {
     pub test_name: String,
     pub duration_s: f32,
     pub contact_mode: ContactMode,
-    pub passed: bool,
+    pub status: SimStatus,
+    pub diverged: bool,
     pub summary: String,
     pub part_summaries: Vec<PartMotionSummary>,
-    pub tip_sweep: Vec<TipSweepEntry>,
+    pub force_sweep: Vec<ForceSweepEntry>,
     pub interference_events: Vec<InterferenceEvent>,
     pub min_observed_clearance_mm: Option<f32>,
     #[serde(default)]
     pub warnings: Vec<String>,
     #[serde(default)]
-    pub expectation_failures: Vec<String>,
+    pub failures: Vec<String>,
     pub keyframes: Vec<SimKeyframe>,
+}
+
+impl SimResult {
+    pub fn is_failed(&self) -> bool {
+        self.status.is_failed()
+    }
+
+    pub fn is_passed(&self) -> bool {
+        self.status.is_passed()
+    }
+}
+
+/// Telemetry payload handed to a user/agent `check(res, params)` predicate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimCheckInput {
+    pub test_name: String,
+    pub duration_s: f32,
+    pub contact_mode: ContactMode,
+    /// `Some(force_n)` when evaluating a `force_sweep` entry; `None` on the main run.
+    pub sweep_force_n: Option<f32>,
+    /// Per-part motion summaries keyed by part name for direct lookup (`res.parts.stand`).
+    pub parts: BTreeMap<String, PartMotionSummary>,
+    pub interference_events: Vec<InterferenceEvent>,
+    /// Minimum pairwise clearance observed (mm), or `None` if unchecked / no non-adjacent pair sampled.
+    pub min_observed_clearance_mm: Option<f32>,
+    pub warnings: Vec<String>,
+    /// Evaluated `param()` values of the assembly (passed to JS as the 2nd arg `params`, not on `res`).
+    #[serde(default, skip_serializing)]
+    pub params: ParamOverrides,
+}
+
+/// Result returned by evaluating a `check(res, params)` predicate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimCheckOutcome {
+    pub passed: bool,
+    pub messages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

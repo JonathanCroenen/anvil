@@ -369,4 +369,104 @@ mod tests {
         let unknown = ParamOverrides::from([("missing".into(), 1.0)]);
         assert!(!asm.params_match(&unknown));
     }
+
+    #[test]
+    fn pose_extrinsic_xyz_round_trips_multi_axis_euler() {
+        let euler = [20.0_f32, 30.0, 40.0];
+        let pose = Pose::from_pos_euler_deg([0.0; 3], euler);
+        let q = glam::Quat::from_array(pose.rotation);
+        let (rx, ry, rz) = q.to_euler(glam::EulerRot::XYZEx);
+        let decoded = [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()];
+        for i in 0..3 {
+            assert!(
+                (decoded[i] - euler[i]).abs() < 1e-4,
+                "axis {i}: expected {}, got {}",
+                euler[i],
+                decoded[i]
+            );
+        }
+    }
+
+    #[test]
+    fn sim_result_and_check_types_round_trip_serde() {
+        let test_def = SimTestDef {
+            name: "check_test".into(),
+            check: Some("(res) => res.parts.stand.max_tilt_deg < 20".into()),
+            ..Default::default()
+        };
+        let decoded_def: SimTestDef =
+            serde_json::from_str(&serde_json::to_string(&test_def).unwrap()).unwrap();
+        assert_eq!(decoded_def.check, test_def.check);
+
+        let summary = PartMotionSummary {
+            name: "stand".into(),
+            start_pose: Pose::default(),
+            final_pose: Pose::from_pos_euler_deg([1.0, 2.0, 3.0], [5.0, 10.0, 15.0]),
+            start_com_mm: [0.0, 0.0, 10.0],
+            final_com_mm: [1.0, 2.0, 13.0],
+            delta_position_world_mm: [1.0, 2.0, 3.0],
+            delta_position_local_mm: [1.0, 2.0, 3.0],
+            max_displacement_mm: 3.74,
+            delta_rotation_world_deg: [5.0, 10.0, 15.0],
+            delta_rotation_local_deg: [5.0, 10.0, 15.0],
+            net_rotation_axis_world: [0.27, 0.53, 0.80],
+            net_rotation_axis_local: [0.27, 0.53, 0.80],
+            net_rotation_deg: 18.5,
+            total_rotation_deg: 21.0,
+            max_tilt_deg: 11.2,
+            min_com_z_mm: 9.8,
+            max_com_z_mm: 13.1,
+            final_linvel_mm_s: [0.0, 0.0, 0.0],
+            final_angvel_deg_s: [0.0, 0.0, 0.0],
+        };
+        let result = SimResult {
+            test_name: "check_test".into(),
+            duration_s: 2.0,
+            contact_mode: ContactMode::Hybrid,
+            status: SimStatus::Completed,
+            diverged: false,
+            summary: "DONE".into(),
+            part_summaries: vec![summary.clone()],
+            force_sweep: vec![ForceSweepEntry {
+                force_n: 2.0,
+                status: SimStatus::Failed,
+                diverged: false,
+                max_tilt_deg: 45.0,
+                max_displacement_mm: 12.0,
+                failures: vec!["stand max_tilt_deg 45.0 > 20.0".into()],
+            }],
+            interference_events: Vec::new(),
+            min_observed_clearance_mm: Some(0.5),
+            warnings: Vec::new(),
+            failures: Vec::new(),
+            keyframes: Vec::new(),
+        };
+        assert!(!result.is_failed());
+        assert!(!result.is_passed());
+        assert_eq!(result.status.label(), "DONE");
+        assert_eq!(SimStatus::Passed.label(), "PASS");
+        assert_eq!(SimStatus::Failed.label(), "FAIL");
+
+        let json = serde_json::to_string(&result).unwrap();
+        let round_tripped: SimResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped.status, SimStatus::Completed);
+        assert_eq!(round_tripped.force_sweep.len(), 1);
+        assert_eq!(round_tripped.force_sweep[0].status, SimStatus::Failed);
+        assert_eq!(round_tripped.force_sweep[0].failures.len(), 1);
+
+        let check_input = SimCheckInput {
+            test_name: "check_test".into(),
+            duration_s: 2.0,
+            contact_mode: ContactMode::Hybrid,
+            sweep_force_n: Some(2.0),
+            parts: std::collections::BTreeMap::from([("stand".into(), summary)]),
+            interference_events: Vec::new(),
+            min_observed_clearance_mm: Some(0.5),
+            warnings: Vec::new(),
+            params: ParamOverrides::from([("angle".into(), 45.0)]),
+        };
+        let check_json = serde_json::to_value(&check_input).unwrap();
+        assert!(check_json.get("params").is_none());
+        assert_eq!(check_json["sweep_force_n"], 2.0);
+    }
 }
