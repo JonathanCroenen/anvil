@@ -116,6 +116,9 @@ assembly("meshing_gears")
     check_interference: true,
     min_clearance_mm: 0.15,
     contact_mode: "hybrid",
+    expect: [
+      { part: "gear_driven", min_rotation_deg: 180 },
+    ],
   })
   .stress("drive_tooth_load", {
     part: "gear_drive",

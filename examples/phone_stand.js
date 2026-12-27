@@ -100,6 +100,10 @@ assembly("phone_stand")
         duration_s: 0.6,
       },
     ],
+    expect: [
+      { part: "stand", max_tilt_deg: 20 },
+      { part: "phone", max_tilt_deg: 20 },
+    ],
     sweep_forces_n: [1.0, 2.0, 3.0, 5.0],
   })
   .stress("backrest_push", {

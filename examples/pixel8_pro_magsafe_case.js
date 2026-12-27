@@ -396,6 +396,10 @@ if (printPose >= 0.5) {
           duration_s: 0.4,
         },
       ],
+      expect: [
+        { part: "case_body", max_tilt_deg: 20 },
+        { part: "pixel8_pro", max_tilt_deg: 20 },
+      ],
       sweep_forces_n: [0.5, 1.0, 1.5, 2.0, 3.0, 5.0],
     })
     .stress("kickstand_hinge_load", {
