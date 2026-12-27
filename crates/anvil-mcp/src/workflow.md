@@ -65,4 +65,6 @@ If the user has the Anvil window open, changes appear there live and results say
 `"bridge_synced": true`. When the user has pinned notes on the 3D model, active `user_annotations`
 are automatically attached to tool responses (and returned by `get_state`), each with a part, a
 point in mm and a text. Address them promptly and call `clear_annotations` once they are dealt with.
-`get_state` with `pull_from_gui` adopts edits that the user made in the window.
+`get_state` with `pull_from_gui` adopts edits that the user made in the window. A window with a
+design from outside this session is left unchanged: results then say `"bridge_synced": false` with a
+`bridge_error`, and `open_window` opens a separate window.

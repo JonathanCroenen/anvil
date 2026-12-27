@@ -1,7 +1,7 @@
 //! The MCP server: shared design state and the tools that work on it.
 
 use crate::McpConfig;
-use crate::bridge::{BridgeClient, BridgeError, BridgeReply};
+use crate::bridge::{BridgeClient, BridgeError, BridgeReply, HealthInfo};
 use crate::images::{
     self, BuildStepsPlan, BuildStepsSheet, KeyframePlan, KeyframeSheet, RenderedImage,
     StressHeatmapPlan, ViewPlan,
@@ -34,8 +34,7 @@ use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, tool, tool_handler,
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex, RwLock};
@@ -192,6 +191,8 @@ struct State {
     design: Option<Design>,
     /// Pins last seen in the GUI.
     annotations: Vec<Annotation>,
+    /// Counts the changes after which pins that were requested earlier are out of date.
+    annotations_rev: u64,
     /// Summary of the latest simulation of the current design.
     last_sim: Option<Map<String, Value>>,
     /// Commands that show the latest simulation and stress analysis of the current design in a
@@ -202,6 +203,7 @@ struct State {
 
 impl State {
     fn replace_design(&mut self, design: Design) -> &Design {
+        self.annotations_rev += 1;
         self.last_sim = None;
         self.sim_command = None;
         self.stress_command = None;
@@ -214,6 +216,12 @@ impl State {
     }
 }
 
+/// Window that may show the design of this session.
+struct WindowTarget {
+    port: u16,
+    window_id: Option<String>,
+}
+
 /// MCP server over one shared design. Clones share their state.
 ///
 /// Tools that mutate the design or synchronize with the GUI serialize on `mutation_lock`, while
@@ -223,9 +231,10 @@ pub struct AnvilMcpServer {
     mutation_lock: Arc<Mutex<()>>,
     state: Arc<RwLock<State>>,
     bridge: BridgeClient,
-    /// Whether the window on the bridge port has shown the design of this session or was opened by
-    /// it. Any other window with a script may belong to the user or to another session.
-    window_claimed: Arc<AtomicBool>,
+    /// Identifies the window on the bridge port that this session opened or has shown its design
+    /// in, with an empty id for a window that does not report one. Any other window may belong to
+    /// the user or to another session. Accessed with `mutation_lock` held.
+    owned_window_id: Arc<std::sync::Mutex<Option<String>>>,
     /// Port on which windows listen unless told otherwise.
     default_window_port: u16,
     window_launcher: WindowLauncher,
@@ -242,7 +251,7 @@ impl AnvilMcpServer {
             mutation_lock: Arc::default(),
             state: Arc::default(),
             bridge: BridgeClient::new(config.bridge_port),
-            window_claimed: Arc::default(),
+            owned_window_id: Arc::default(),
             default_window_port: DEFAULT_BRIDGE_PORT,
             window_launcher: Arc::new(window::launch_this_executable),
             renderer: Arc::new(OffscreenRenderer::new()),
@@ -250,11 +259,11 @@ impl AnvilMcpServer {
         }
     }
 
-    /// Replaces how [`Self::open_window`] starts a window that listens on the given port. A
-    /// returned process is watched for an early exit.
+    /// Replaces how [`Self::open_window`] starts a window that listens on the given port and
+    /// reports the given token on `/health`. A returned process is watched for an early exit.
     pub fn with_window_launcher(
         mut self,
-        launcher: impl Fn(u16) -> Result<Option<Child>> + Send + Sync + 'static,
+        launcher: impl Fn(u16, &str) -> Result<Option<Child>> + Send + Sync + 'static,
     ) -> Self {
         self.window_launcher = Arc::new(launcher);
         self
@@ -293,7 +302,6 @@ impl AnvilMcpServer {
     ) {
         let annotations = match &synced {
             Ok(reply) => {
-                self.window_claimed.store(true, Ordering::Relaxed);
                 let mut state = self.state.write().await;
                 state.annotations = reply.annotations.clone();
                 reply.annotations.clone()
@@ -355,18 +363,92 @@ impl AnvilMcpServer {
         self.sync_fields(fields, synced).await;
     }
 
-    /// Whether `open_window` may show the design in the window on the bridge port, which has
-    /// `shown` open. On the default port, a script from elsewhere marks a window that the user or
-    /// another session works in.
-    async fn may_use_window(&self, port: u16, shown: Option<&BridgeStateSnapshot>) -> bool {
-        if port != self.default_window_port || self.window_claimed.load(Ordering::Relaxed) {
+    fn owned_window(&self) -> MutexGuard<'_, Option<String>> {
+        let owned = self.owned_window_id.lock();
+        owned.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Makes the window on the bridge port the one of this session.
+    fn claim_window(&self, window_id: Option<String>) {
+        *self.owned_window() = Some(window_id.unwrap_or_default());
+    }
+
+    /// Whether the window on the bridge port, which reports `health`, is the one of this session.
+    /// If another window answers there, the owned one is gone and the claim ends.
+    fn owns_window(&self, health: &HealthInfo) -> bool {
+        let mut owned = self.owned_window();
+        if owned.as_deref() == Some(health.window_id.as_deref().unwrap_or_default()) {
             return true;
         }
-        let state = self.state.read().await;
-        let own_script = state.design.as_ref().map(|d| d.script.as_str());
-        shown.is_none_or(|gui| {
-            gui.script.trim().is_empty() || own_script == Some(gui.script.as_str())
+        *owned = None;
+        false
+    }
+
+    /// The window on the bridge port, if this session may change what it shows: its own window, or
+    /// one that the user opened and that is idle or shows a script that `is_ours` accepts.
+    async fn window_for_changes(
+        &self,
+        is_ours: impl Fn(&str) -> bool,
+    ) -> Result<WindowTarget, BridgeError> {
+        let port = self.bridge.port().ok_or(BridgeError::Disabled)?;
+        let health = self.bridge.check_health_info(port).await;
+        let health = health
+            .ok_or_else(|| BridgeError::Unreachable(format!("nothing answers on port {port}")))?;
+        if !self.owns_window(&health) {
+            if health.token.is_some() {
+                return Err(BridgeError::NotOwned);
+            }
+            let reply = self.bridge.send_to_port(port, BridgeCommand::GetState);
+            if let Some(gui) = reply.await?.state
+                && !gui.script.trim().is_empty()
+                && !is_ours(&gui.script)
+            {
+                return Err(BridgeError::NotOwned);
+            }
+        }
+        Ok(WindowTarget {
+            port,
+            window_id: health.window_id,
         })
+    }
+
+    /// Shows a design of this session in `window`, which makes that the window of this session.
+    async fn show_design(
+        &self,
+        window: Result<WindowTarget, BridgeError>,
+        command: BridgeCommand,
+    ) -> Result<BridgeReply, BridgeError> {
+        let window = window?;
+        let reply = self.bridge.send_to_port(window.port, command).await?;
+        self.claim_window(window.window_id);
+        Ok(reply)
+    }
+
+    /// What the window on `port` shows, if it is idle and was opened by the user rather than by
+    /// another session.
+    async fn idle_window(&self, port: u16) -> Option<(HealthInfo, BridgeStateSnapshot)> {
+        let health = self.bridge.check_health_info(port).await?;
+        if health.token.is_some() {
+            return None;
+        }
+        let reply = self.bridge.send_to_port(port, BridgeCommand::GetState);
+        let gui = reply.await.ok()?.state?;
+        gui.script.trim().is_empty().then_some((health, gui))
+    }
+
+    /// Waits up to [`CLOSE_TIMEOUT`] for the window of this session to be gone from `port`.
+    async fn wait_until_closed(&self, port: u16) -> bool {
+        let deadline = Instant::now() + CLOSE_TIMEOUT;
+        loop {
+            match self.bridge.check_health_info(port).await {
+                Some(health) if self.owns_window(&health) => {}
+                _ => return true,
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// Makes `script` the current design here and in the GUI.
@@ -375,8 +457,14 @@ impl AnvilMcpServer {
         let (design, warnings) = Design::evaluate(script, params).await?;
         let assembly = design.assembly.clone();
         let command = design.set_script_command();
+        let previous = self.state.read().await.design.clone();
+        let window = self
+            .window_for_changes(|shown| {
+                shown == design.script || previous.as_ref().is_some_and(|d| d.script == shown)
+            })
+            .await;
         self.state.write().await.replace_design(design);
-        let synced = self.bridge.send_full(command).await;
+        let synced = self.show_design(window, command).await;
         let mut fields = summary::assembly(&assembly);
         self.sync_fields(&mut fields, synced).await;
         if !warnings.is_empty() {
@@ -468,9 +556,6 @@ impl AnvilMcpServer {
     ) -> ToolResult {
         let reset_others = request.reset_others.unwrap_or(false);
         let _guard = self.mutation_lock.lock().await;
-        let gui = self.bridge.send(BridgeCommand::GetState).await;
-        let gui_state = gui.as_ref().ok().and_then(Option::as_ref);
-
         let existing = {
             let state = self.state.read().await;
             state
@@ -478,6 +563,28 @@ impl AnvilMcpServer {
                 .as_ref()
                 .map(|d| (d.script.clone(), d.params.clone(), d.assembly.clone()))
         };
+
+        // Without a design here, the one that the user has open is updated.
+        let mut window = self
+            .window_for_changes(|shown| {
+                existing
+                    .as_ref()
+                    .is_none_or(|(script, _, _)| script == shown)
+            })
+            .await;
+        let mut gui_state = None;
+        if let Ok(WindowTarget { port, .. }) = window {
+            match self
+                .bridge
+                .send_to_port(port, BridgeCommand::GetState)
+                .await
+            {
+                Ok(reply) => gui_state = reply.state,
+                Err(error) if error.rejection().is_none() => window = Err(error),
+                Err(_) => {}
+            }
+        }
+        let gui_state = gui_state.as_ref();
 
         if let (Some((mcp_script, _, _)), Some(gui)) = (&existing, gui_state)
             && !gui.script.trim().is_empty()
@@ -533,10 +640,7 @@ impl AnvilMcpServer {
         };
         let assembly = design.assembly.clone();
         self.state.write().await.replace_design(design);
-        let synced = match gui {
-            Err(error) if error.rejection().is_none() => Err(error),
-            _ => self.bridge.send_full(command).await,
-        };
+        let synced = self.show_design(window, command).await;
         let mut fields = summary::assembly(&assembly);
         self.sync_fields(&mut fields, synced).await;
         if !warnings.is_empty() {
@@ -561,23 +665,28 @@ impl AnvilMcpServer {
     )]
     pub async fn get_state(&self, Parameters(request): Parameters<GetStateRequest>) -> ToolResult {
         // Only adopting the design of the GUI has to wait for other changes to the design.
-        let may_pull =
-            request.pull_from_gui.unwrap_or(false) || self.state.read().await.design.is_none();
+        let pull_requested = request.pull_from_gui.unwrap_or(false);
+        let may_pull = pull_requested || self.state.read().await.design.is_none();
         let _guard = if may_pull {
             Some(self.mutation_lock.lock().await)
         } else {
             None
         };
+        let annotations_rev = self.state.read().await.annotations_rev;
         let gui = self.bridge.send(BridgeCommand::GetState).await;
         let connected = is_connected(&gui);
+        let shows_script = matches!(&gui, Ok(Some(gui)) if !gui.script.trim().is_empty());
         let mut fields = Map::new();
         let to_pull = if let Ok(Some(gui)) = gui {
             let mut state = self.state.write().await;
-            state.annotations = gui.annotations;
+            // Pins that were cleared while this request was under way stay cleared.
+            if state.annotations_rev == annotations_rev {
+                state.annotations = gui.annotations;
+            }
             let same = state.design.as_ref().is_some_and(|d| {
                 d.script == gui.script && summary::overrides_match(&d.assembly, &gui.params)
             });
-            let wanted = request.pull_from_gui.unwrap_or(false) || state.design.is_none();
+            let wanted = pull_requested || state.design.is_none();
             if !same && !gui.script.trim().is_empty() {
                 if wanted {
                     Some((gui.script, gui.params))
@@ -604,6 +713,18 @@ impl AnvilMcpServer {
             }
         }
 
+        // A window of another session stays with that session.
+        if pull_requested
+            && shows_script
+            && !fields.contains_key("pull_error")
+            && let Some(port) = self.bridge.port()
+            && let Some(health) = self.bridge.check_health_info(port).await
+            && !self.owns_window(&health)
+            && health.token.is_none()
+        {
+            self.claim_window(health.window_id);
+        }
+
         let state = self.state.read().await;
         let design = state.design.as_ref();
         let assembly = design.map(|d| summary::assembly(&d.assembly));
@@ -622,8 +743,9 @@ impl AnvilMcpServer {
     #[tool(
         description = "Open an Anvil window with a live preview of the design. The current design \
                        appears in it at once, and later changes follow (`bridge_synced`). A \
-                       window that is already connected or idle is used if there is one \
-                       (`already_open`); its script is replaced by the design loaded here. The \
+                       window that this session already uses, or an idle one that the user \
+                       opened, is used if there is one (`already_open`); its script is replaced by \
+                       the design loaded here. Windows with other designs are left alone. The \
                        window stays open after this session ends.",
         annotations(
             title = "Open window",
@@ -644,12 +766,14 @@ impl AnvilMcpServer {
         let _guard = self.mutation_lock.lock().await;
         let mut fields = Map::from_iter([("opened".to_string(), json!(true))]);
 
-        if let Some(port) = self.bridge.port()
+        let connected_port = self.bridge.port();
+        if let Some(port) = connected_port
+            && let Some(health) = self.bridge.check_health_info(port).await
+            && self.owns_window(&health)
             && let Ok(reply) = self
                 .bridge
                 .send_to_port(port, BridgeCommand::GetState)
                 .await
-            && self.may_use_window(port, reply.state.as_ref()).await
         {
             fields.insert("already_open".into(), true.into());
             fields.insert("port".into(), port.into());
@@ -658,37 +782,39 @@ impl AnvilMcpServer {
         }
 
         let default_port = self.default_window_port;
-        if self.bridge.port() != Some(default_port)
-            && let Ok(reply) = self
-                .bridge
-                .send_to_port(default_port, BridgeCommand::GetState)
-                .await
-            && let Some(gui) = &reply.state
-            && gui.script.trim().is_empty()
-        {
-            self.bridge.set_port(Some(default_port));
+        let other_port = (connected_port != Some(default_port)).then_some(default_port);
+        for port in connected_port.into_iter().chain(other_port) {
+            let Some((health, gui)) = self.idle_window(port).await else {
+                continue;
+            };
+            self.bridge.set_port(Some(port));
+            self.claim_window(health.window_id.or(gui.window_id.clone()));
             fields.insert("already_open".into(), true.into());
-            fields.insert("adopted_idle_window".into(), true.into());
-            fields.insert("port".into(), default_port.into());
-            self.sync_window(&mut fields, Some(gui)).await;
+            if connected_port != Some(port) {
+                fields.insert("adopted_idle_window".into(), true.into());
+            }
+            fields.insert("port".into(), port.into());
+            self.sync_window(&mut fields, Some(&gui)).await;
             return Ok(success(fields, []));
         }
 
-        let port = window::free_port(default_port)?;
-        window::open(&self.window_launcher, &self.bridge, port).await?;
-        self.bridge.set_port(Some(port));
-        self.window_claimed.store(true, Ordering::Relaxed);
+        let launched =
+            window::launch_window(&self.window_launcher, &self.bridge, default_port).await?;
+        self.bridge.set_port(Some(launched.port));
+        self.claim_window(launched.window_id);
         fields.insert("already_open".into(), false.into());
-        fields.insert("port".into(), port.into());
+        fields.insert("port".into(), launched.port.into());
         self.sync_window(&mut fields, None).await;
         Ok(success(fields, []))
     }
 
     /// Closes the connected GUI window.
     #[tool(
-        description = "Close the connected Anvil window. The design stays loaded here, and \
+        description = "Close the Anvil window of this session. The design stays loaded here, and \
                        open_window shows it again. `was_connected` is false when no window was \
-                       reachable.",
+                       reachable. A window that this session neither opened nor used stays open \
+                       (`reason`). `close_requested` with `closed` false means that the window \
+                       has not closed yet.",
         annotations(
             title = "Close window",
             read_only_hint = false,
@@ -699,24 +825,33 @@ impl AnvilMcpServer {
     )]
     pub async fn close_window(&self, _: Parameters<EmptyRequest>) -> ToolResult {
         let _guard = self.mutation_lock.lock().await;
-        let answer = self.bridge.send(BridgeCommand::CloseWindow).await;
-        let closed = answer.is_ok();
         let mut fields = Map::from_iter([
-            ("closed".to_string(), closed.into()),
-            ("was_connected".to_string(), is_connected(&answer).into()),
+            ("closed".to_string(), json!(false)),
+            ("was_connected".to_string(), json!(false)),
         ]);
+        let Some(port) = self.bridge.port() else {
+            return Ok(success(fields, []));
+        };
+        let Some(health) = self.bridge.check_health_info(port).await else {
+            return Ok(success(fields, []));
+        };
+        fields.insert("was_connected".into(), true.into());
+        if !self.owns_window(&health) {
+            let reason = "window is not owned by this session";
+            fields.insert("reason".into(), reason.into());
+            return Ok(success(fields, []));
+        }
+        let answer = self
+            .bridge
+            .send_to_port(port, BridgeCommand::CloseWindow)
+            .await;
         if let Some(message) = answer.as_ref().err().and_then(BridgeError::rejection) {
             fields.insert("bridge_error".into(), message.into());
-        }
-        if closed {
-            self.window_claimed.store(false, Ordering::Relaxed);
-            // An open_window right after this must not find the window that is going away.
-            if let Some(port) = self.bridge.port() {
-                let deadline = Instant::now() + CLOSE_TIMEOUT;
-                while Instant::now() < deadline && self.bridge.check_health(port).await {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
+        } else if self.wait_until_closed(port).await {
+            *self.owned_window() = None;
+            fields.insert("closed".into(), true.into());
+        } else {
+            fields.insert("close_requested".into(), true.into());
         }
         Ok(success(fields, []))
     }
@@ -734,7 +869,18 @@ impl AnvilMcpServer {
     )]
     pub async fn clear_annotations(&self, _: Parameters<EmptyRequest>) -> ToolResult {
         let _guard = self.mutation_lock.lock().await;
-        let synced = self.bridge.send(BridgeCommand::ClearAnnotations).await;
+        let design = self.state.read().await.design.clone();
+        let window = self
+            .window_for_changes(|shown| design.as_ref().is_some_and(|d| d.script == shown))
+            .await;
+        let synced = match window {
+            Ok(WindowTarget { port, .. }) => {
+                self.bridge
+                    .send_to_port(port, BridgeCommand::ClearAnnotations)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         let cleared = if synced
             .as_ref()
             .err()
@@ -743,7 +889,9 @@ impl AnvilMcpServer {
         {
             0
         } else {
-            std::mem::take(&mut self.state.write().await.annotations).len()
+            let mut state = self.state.write().await;
+            state.annotations_rev += 1;
+            std::mem::take(&mut state.annotations).len()
         };
         let mut fields = Map::from_iter([("cleared".to_string(), json!(cleared))]);
         insert_sync(&mut fields, synced);
@@ -1462,9 +1610,12 @@ fn is_connected<T>(answer: &Result<T, BridgeError>) -> bool {
 /// Records whether the GUI took over a change, and why it did not if it said so.
 fn insert_sync<T>(fields: &mut Map<String, Value>, synced: Result<T, BridgeError>) {
     fields.insert("bridge_synced".into(), synced.is_ok().into());
-    if let Some(message) = synced.as_ref().err().and_then(BridgeError::rejection) {
-        fields.insert("bridge_error".into(), message.into());
-    }
+    let reason = match synced {
+        Err(BridgeError::Rejected(message)) => message,
+        Err(error @ BridgeError::NotOwned) => error.to_string(),
+        Ok(_) | Err(BridgeError::Disabled | BridgeError::Unreachable(_)) => return,
+    };
+    fields.insert("bridge_error".into(), reason.into());
 }
 
 fn ensure_known_params(assembly: &Assembly, requested: &ParamOverrides) -> Result<()> {

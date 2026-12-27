@@ -10,13 +10,20 @@ use common::*;
 use rmcp::handler::server::wrapper::Parameters;
 use serde_json::{Value, json};
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 
 struct Gui {
     state: BridgeStateSnapshot,
     /// Answer to every change.
     refusal: Option<String>,
+    /// Reported on `/health`, as by a window that was started with `--token`.
+    token: Option<String>,
+    /// Keeps the window open when it is asked to close.
+    ignores_close: bool,
+    /// Holds back the answer to the next `GetState`: tells when it is ready, then waits.
+    held_state: Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
     /// Set by `CloseWindow`, after which nothing is answered properly any more.
     closed: bool,
     received: Vec<BridgeCommand>,
@@ -31,29 +38,40 @@ struct MockGui {
 
 impl MockGui {
     fn start() -> Self {
-        Self::start_on(0)
+        Self::start_on(0, None, None)
     }
 
-    fn start_on(port: u16) -> Self {
+    /// Window that reports who it is.
+    fn start_named(window_id: &str, token: Option<&str>) -> Self {
+        Self::start_on(0, Some(window_id), token)
+    }
+
+    fn start_on(port: u16, window_id: Option<&str>, token: Option<&str>) -> Self {
         let http = Arc::new(tiny_http::Server::http(("127.0.0.1", port)).unwrap());
         let gui = Arc::new(Mutex::new(Gui {
             state: BridgeStateSnapshot {
                 script: String::new(),
                 params: ParamOverrides::new(),
                 annotations: Vec::new(),
-                window_id: None,
+                window_id: window_id.map(Into::into),
             },
             refusal: None,
+            token: token.map(Into::into),
+            ignores_close: false,
+            held_state: None,
             closed: false,
             received: Vec::new(),
         }));
         let (server, shared) = (http.clone(), gui.clone());
         std::thread::spawn(move || {
             for mut request in server.incoming_requests() {
-                let closed = shared.lock().unwrap().closed;
-                if closed || request.url() == "/health" {
-                    let status = if closed { 503 } else { 200 };
-                    let _ = request.respond(tiny_http::Response::empty(status));
+                if shared.lock().unwrap().closed {
+                    let _ = request.respond(tiny_http::Response::empty(503));
+                    continue;
+                }
+                if request.url() == "/health" {
+                    let body = shared.lock().unwrap().health().to_string();
+                    let _ = request.respond(tiny_http::Response::from_string(body));
                     continue;
                 }
                 assert_eq!(request.method(), &tiny_http::Method::Post);
@@ -62,6 +80,10 @@ impl MockGui {
                 let content_type = headers.find(|h| h.field.equiv("content-type")).unwrap();
                 assert!(content_type.value.as_str().starts_with("application/json"));
                 let command = serde_json::from_reader(request.as_reader()).unwrap();
+                let held = match command {
+                    BridgeCommand::GetState => shared.lock().unwrap().held_state.take(),
+                    _ => None,
+                };
                 let response = shared.lock().unwrap().handle(command);
                 let body = serde_json::to_string(&response).unwrap();
                 let status = match response {
@@ -69,7 +91,15 @@ impl MockGui {
                     BridgeResponse::Error { .. } => 400,
                 };
                 let response = tiny_http::Response::from_string(body).with_status_code(status);
-                request.respond(response).unwrap();
+                if let Some((ready, release)) = held {
+                    std::thread::spawn(move || {
+                        ready.send(()).unwrap();
+                        let _ = release.recv_timeout(Duration::from_secs(1));
+                        request.respond(response).unwrap();
+                    });
+                } else {
+                    request.respond(response).unwrap();
+                }
             }
         });
         Self {
@@ -93,6 +123,10 @@ impl MockGui {
         received.retain(|command| !matches!(command, BridgeCommand::GetState));
         received
     }
+
+    fn script(&self) -> String {
+        self.gui.lock().unwrap().state.script.clone()
+    }
 }
 
 impl Drop for MockGui {
@@ -102,6 +136,15 @@ impl Drop for MockGui {
 }
 
 impl Gui {
+    /// Windows without an id answer like versions that report nothing about themselves.
+    fn health(&self) -> Value {
+        match &self.state.window_id {
+            Some(id) => json!({ "status": "ok", "window_id": id, "token": self.token }),
+            None if self.token.is_some() => json!({ "status": "ok", "token": self.token }),
+            None => json!({ "status": "ok" }),
+        }
+    }
+
     fn handle(&mut self, command: BridgeCommand) -> BridgeResponse {
         self.received.push(command.clone());
         let mut state = None;
@@ -122,7 +165,7 @@ impl Gui {
             | (BridgeCommand::SetStressResult { .. }, _)
             | (BridgeCommand::SetView(_), _) => {}
             (BridgeCommand::ClearAnnotations, _) => self.state.annotations.clear(),
-            (BridgeCommand::CloseWindow, _) => self.closed = true,
+            (BridgeCommand::CloseWindow, _) => self.closed = !self.ignores_close,
         }
         BridgeResponse::Ok {
             message: None,
@@ -425,7 +468,9 @@ async fn read_only_tools_do_not_block_behind_slow_bridge_mutation() {
         for mut request in server_http.incoming_requests() {
             let mut body = String::new();
             let _ = request.as_reader().read_to_string(&mut body);
-            count += 1;
+            if body.contains("set_script") {
+                count += 1;
+            }
             if count == 2 {
                 if let Some(tx) = entered_tx.take() {
                     let _ = tx.send(());
@@ -728,8 +773,10 @@ fn server_with_windows(bridge_port: u16, default_port: u16) -> (AnvilMcpServer, 
     let windows = opened.clone();
     let server = server(Some(bridge_port))
         .with_default_window_port(default_port)
-        .with_window_launcher(move |port| {
-            windows.lock().unwrap().push(MockGui::start_on(port));
+        .with_window_launcher(move |port, token| {
+            let id = format!("launched-{token}");
+            let window = MockGui::start_on(port, Some(&id), Some(token));
+            windows.lock().unwrap().push(window);
             Ok(None)
         });
     (server, opened)
@@ -836,7 +883,6 @@ async fn open_window_adopts_an_idle_window_on_the_default_port() {
 
 #[tokio::test]
 async fn open_window_leaves_a_window_with_another_script_alone() {
-    const OTHER: &str = "assembly(\"other\").part(\"cube\", box(1, 1, 1));";
     let gui = MockGui::start();
     gui.edit(|gui| gui.state.script = OTHER.into());
     // Sessions start out on the default port unless configured otherwise.
@@ -860,7 +906,7 @@ async fn failed_launch_keeps_the_bridge_port() {
     let port = unused_port();
     let server = server(Some(port))
         .with_default_window_port(port)
-        .with_window_launcher(|_| Err(std::io::Error::other("no display").into()));
+        .with_window_launcher(|_, _| Err(std::io::Error::other("no display").into()));
     let message = error(server.open_window(defaults()).await);
     assert!(message.contains("no display"), "{message}");
     assert_eq!(get_state(&server, false).await["gui_connected"], false);
@@ -896,9 +942,11 @@ async fn close_window_reports_whether_a_window_was_there() {
 #[tokio::test]
 async fn refused_close_is_reported() {
     let gui = MockGui::start();
+    let server = gui.server();
+    json(server.open_window(defaults()).await);
     gui.edit(|gui| gui.refusal = Some("busy".into()));
     assert_eq!(
-        json(gui.server().close_window(defaults()).await),
+        json(server.close_window(defaults()).await),
         json!({ "closed": false, "was_connected": true, "bridge_error": "busy" })
     );
 }
@@ -912,7 +960,7 @@ async fn get_state_does_not_wait_for_a_design_change() {
     // A launch in progress holds the lock on design changes.
     let server = server(Some(port))
         .with_default_window_port(port)
-        .with_window_launcher(move |_| {
+        .with_window_launcher(move |_, _| {
             let mut sync = sync.lock().unwrap();
             sync.0.take().unwrap().send(()).unwrap();
             let _ = sync.1.recv_timeout(Duration::from_secs(10));
@@ -942,4 +990,206 @@ async fn get_state_does_not_wait_for_a_design_change() {
     );
     release_tx.send(()).unwrap();
     assert!(slow.join().unwrap().contains("released"));
+}
+
+const OTHER: &str = "assembly(\"other\").part(\"cube\", box(1, 1, 1));";
+
+fn not_owned() -> Value {
+    json!({
+        "closed": false,
+        "was_connected": true,
+        "reason": "window is not owned by this session",
+    })
+}
+
+#[tokio::test]
+async fn window_that_lost_its_port_to_another_session_is_not_shared() {
+    let port = unused_port();
+    let windows = Opened::default();
+    let opened = windows.clone();
+    let first = server(Some(port))
+        .with_default_window_port(port)
+        .with_window_launcher(move |port, token| {
+            let mut windows = windows.lock().unwrap();
+            // The window of another session starts to listen on the first port.
+            let token = if windows.is_empty() { "theirs" } else { token };
+            let id = format!("w{}", windows.len());
+            windows.push(MockGui::start_on(port, Some(&id), Some(token)));
+            Ok(None)
+        });
+    set_script(&first, PLATE, &[]).await;
+    let result = json(first.open_window(defaults()).await);
+    assert_eq!(result["already_open"], false);
+    assert_eq!(result["bridge_synced"], true);
+    {
+        let opened = opened.lock().unwrap();
+        assert_eq!(opened.len(), 2);
+        assert_eq!(opened[0].port, port);
+        assert_eq!(result["port"], opened[1].port);
+        assert!(opened[0].gui.lock().unwrap().received.is_empty());
+        assert_eq!(opened[1].script(), PLATE);
+    }
+
+    // A session that starts out on the port of the stolen window gets one of its own as well.
+    let (second, own) = server_with_windows(port, port);
+    let result = json(second.open_window(defaults()).await);
+    assert_eq!(set_script(&second, OTHER, &[]).await["bridge_synced"], true);
+    let own = own.lock().unwrap();
+    assert_eq!(result["port"], own[0].port);
+    assert_eq!(own[0].script(), OTHER);
+    let opened = opened.lock().unwrap();
+    assert!(opened[0].take_changes().is_empty());
+    assert_eq!(opened[1].script(), PLATE);
+}
+
+#[tokio::test]
+async fn close_window_leaves_windows_of_others_open() {
+    for (token, script) in [(None, OTHER), (None, ""), (Some("theirs"), "")] {
+        let gui = MockGui::start_named("w1", token);
+        gui.edit(|gui| gui.state.script = script.into());
+        let (server, _) = server_with_windows(gui.port, gui.port);
+        assert_eq!(json(server.close_window(defaults()).await), not_owned());
+        assert!(gui.take_changes().is_empty());
+        assert!(!gui.gui.lock().unwrap().closed);
+    }
+
+    // The same goes for a window that took the place of the one that this session used.
+    let gui = MockGui::start_named("w1", None);
+    let (server, _) = server_with_windows(gui.port, gui.port);
+    json(server.open_window(defaults()).await);
+    gui.take_changes();
+    gui.edit(|gui| gui.state.window_id = Some("w2".into()));
+    assert_eq!(json(server.close_window(defaults()).await), not_owned());
+    assert!(gui.take_changes().is_empty());
+}
+
+#[tokio::test]
+async fn window_that_replaced_a_closed_one_is_left_alone() {
+    let gui = MockGui::start_named("w1", None);
+    let (server, opened) = server_with_windows(gui.port, gui.port);
+    set_script(&server, PLATE, &[]).await;
+    assert_eq!(gui.script(), PLATE);
+
+    // The user closes the window and opens another one, which gets the same port.
+    gui.edit(|gui| {
+        gui.state.window_id = Some("w2".into());
+        gui.state.script = OTHER.into();
+    });
+    gui.take_changes();
+    let result = json(server.open_window(defaults()).await);
+    assert_eq!(result["already_open"], false);
+    assert_eq!(result["bridge_synced"], true);
+    let opened = opened.lock().unwrap();
+    assert_eq!(result["port"], opened[0].port);
+    assert_eq!(opened[0].script(), PLATE);
+    assert!(gui.take_changes().is_empty());
+    assert_eq!(gui.script(), OTHER);
+}
+
+#[tokio::test]
+async fn design_changes_leave_windows_of_others_alone() {
+    for (token, script) in [(None, OTHER), (Some("theirs"), OTHER), (Some("theirs"), "")] {
+        let gui = MockGui::start_named("w1", token);
+        gui.edit(|gui| {
+            gui.state.script = script.into();
+            gui.state.annotations.push(pin());
+        });
+        let (server, opened) = server_with_windows(gui.port, gui.port);
+        let path = output_path("foreign_window.js");
+        std::fs::write(&path, PLATE).unwrap();
+        let load = LoadScriptFileRequest {
+            path: path.to_str().unwrap().into(),
+            params: None,
+        };
+        for result in [
+            set_script(&server, PLATE, &[]).await,
+            json(server.load_script_file(Parameters(load)).await),
+            update_params(&server, &[("width", 50.0)], false).await,
+            json(server.clear_annotations(defaults()).await),
+        ] {
+            assert_eq!(result["bridge_synced"], false);
+            let reason = result["bridge_error"].as_str().unwrap();
+            assert!(reason.contains("open_window"), "{reason}");
+        }
+        assert!(gui.take_changes().is_empty());
+
+        // Neither is an empty window adopted that another session has just opened.
+        let result = json(server.open_window(defaults()).await);
+        assert_eq!(result["already_open"], false);
+        assert_eq!(result["port"], opened.lock().unwrap()[0].port);
+        assert!(gui.take_changes().is_empty());
+        assert_eq!(gui.script(), script);
+    }
+}
+
+#[tokio::test]
+async fn pulled_design_may_be_changed_in_the_window_of_the_user() {
+    let gui = MockGui::start_named("w1", None);
+    let server = gui.server();
+    set_script(&server, PLATE, &[]).await;
+    gui.edit(|gui| {
+        gui.state.window_id = Some("w2".into());
+        gui.state.script = OTHER.into();
+    });
+    assert_eq!(
+        set_script(&server, PLATE, &[]).await["bridge_synced"],
+        false
+    );
+    assert_eq!(get_state(&server, true).await["script"], OTHER);
+    assert_eq!(set_script(&server, PLATE, &[]).await["bridge_synced"], true);
+    assert_eq!(gui.script(), PLATE);
+
+    // Reading the design of another session does not give access to its window.
+    let theirs = MockGui::start_named("w3", Some("theirs"));
+    theirs.edit(|gui| gui.state.script = OTHER.into());
+    let server = theirs.server();
+    assert_eq!(get_state(&server, true).await["script"], OTHER);
+    assert_eq!(
+        set_script(&server, PLATE, &[]).await["bridge_synced"],
+        false
+    );
+    assert_eq!(theirs.script(), OTHER);
+}
+
+#[tokio::test]
+async fn close_window_reports_a_window_that_stays_open() {
+    let gui = MockGui::start_named("w1", None);
+    let server = gui.server();
+    json(server.open_window(defaults()).await);
+    gui.edit(|gui| gui.ignores_close = true);
+    let start = Instant::now();
+    let requested = json!({ "closed": false, "was_connected": true, "close_requested": true });
+    assert_eq!(json(server.close_window(defaults()).await), requested);
+    assert!(start.elapsed() >= Duration::from_secs(1));
+
+    // The window still belongs to the session, so closing it can be tried again.
+    gui.edit(|gui| gui.ignores_close = false);
+    let closed = json!({ "closed": true, "was_connected": true });
+    assert_eq!(json(server.close_window(defaults()).await), closed);
+}
+
+#[tokio::test]
+async fn cleared_annotations_do_not_return_with_a_late_state() {
+    let gui = MockGui::start();
+    let server = gui.server();
+    set_script(&server, PLATE, &[]).await;
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    gui.edit(|gui| {
+        gui.state.annotations.push(pin());
+        gui.held_state = Some((ready_tx, release_rx));
+    });
+    let reader = server.clone();
+    let late = tokio::spawn(async move { get_state(&reader, false).await });
+    ready_rx.await.unwrap();
+    let cleared = json(server.clear_annotations(defaults()).await);
+    assert_eq!(cleared["bridge_synced"], true);
+    release_tx.send(()).unwrap();
+    let state = late.await.unwrap();
+    assert_eq!(state["gui_connected"], true);
+    assert_eq!(state["annotations"], json!([]));
+
+    // What the session remembers without a window is free of them, too.
+    drop(gui);
+    assert_eq!(get_state(&server, false).await["annotations"], json!([]));
 }

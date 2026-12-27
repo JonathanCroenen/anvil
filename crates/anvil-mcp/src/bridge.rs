@@ -2,6 +2,7 @@
 
 use anvil_core::ipc::BridgeStateSnapshot;
 use anvil_core::{Annotation, BridgeCommand, BridgeResponse};
+use serde_json::{Map, Value};
 use std::net::Ipv4Addr;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -20,6 +21,22 @@ pub enum BridgeError {
     Unreachable(String),
     #[error("the GUI rejected the command: {0}")]
     Rejected(String),
+    /// The user or another session works in the window, so its content stays untouched.
+    #[error(
+        "the connected window shows a design from outside this session and was left unchanged; \
+         call open_window for a window of this session, or get_state with pull_from_gui=true to \
+         adopt the design it shows"
+    )]
+    NotOwned,
+}
+
+/// What a window tells about itself on `/health`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HealthInfo {
+    /// Identifies the running window. Windows that do not report one have `None`.
+    pub window_id: Option<String>,
+    /// The `--token` that the window was started with. Windows opened by the user have none.
+    pub token: Option<String>,
 }
 
 impl BridgeError {
@@ -27,7 +44,7 @@ impl BridgeError {
     pub fn rejection(&self) -> Option<&str> {
         match self {
             Self::Rejected(message) => Some(message),
-            Self::Disabled | Self::Unreachable(_) => None,
+            Self::Disabled | Self::Unreachable(_) | Self::NotOwned => None,
         }
     }
 }
@@ -113,13 +130,24 @@ impl BridgeClient {
         self.disabled
     }
 
-    /// Whether a bridge answers on `port`.
-    pub async fn check_health(&self, port: u16) -> bool {
+    /// Identity of the window whose bridge answers on `port`, if there is one.
+    pub async fn check_health_info(&self, port: u16) -> Option<HealthInfo> {
         let agent = self.fast_agent.clone();
         let url = format!("http://{}:{port}/health", Ipv4Addr::LOCALHOST);
-        tokio::task::spawn_blocking(move || agent.get(&url).call())
-            .await
-            .is_ok_and(|response| response.is_ok_and(|response| response.status() == 200))
+        tokio::task::spawn_blocking(move || {
+            let mut response = agent.get(&url).call().ok()?;
+            if response.status() != 200 {
+                return None;
+            }
+            let body: Map<String, Value> = response.body_mut().read_json().ok()?;
+            let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_owned);
+            Some(HealthInfo {
+                window_id: text("window_id"),
+                token: text("token"),
+            })
+        })
+        .await
+        .ok()?
     }
 
     fn agent_for(&self, command: &BridgeCommand) -> &ureq::Agent {
@@ -197,7 +225,10 @@ mod tests {
     #[test]
     fn command_timeouts_give_eval_commands_more_time() {
         assert_eq!(CONNECT_TIMEOUT, Duration::from_millis(500));
-        assert_eq!(command_timeout(&BridgeCommand::Ping), Duration::from_secs(2));
+        assert_eq!(
+            command_timeout(&BridgeCommand::Ping),
+            Duration::from_secs(2)
+        );
         assert_eq!(
             command_timeout(&BridgeCommand::GetState),
             Duration::from_secs(2)
@@ -296,6 +327,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn health_info_tolerates_missing_fields() {
+        let named = HealthInfo {
+            window_id: Some("w1".into()),
+            token: Some("t1".into()),
+        };
+        for (status, body, expected) in [
+            (200, r#"{"status":"ok"}"#, Some(HealthInfo::default())),
+            (
+                200,
+                r#"{"status":"ok","window_id":"w1","token":null}"#,
+                Some(HealthInfo {
+                    token: None,
+                    ..named.clone()
+                }),
+            ),
+            (
+                200,
+                r#"{"status":"ok","window_id":"w1","token":"t1"}"#,
+                Some(named.clone()),
+            ),
+            (200, "<html></html>", None),
+            (503, r#"{"status":"ok"}"#, None),
+        ] {
+            let http = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let port = http.server_addr().to_ip().unwrap().port();
+            let answer = std::thread::spawn(move || {
+                let request = http.recv().unwrap();
+                assert_eq!(request.url(), "/health");
+                let response = tiny_http::Response::from_string(body).with_status_code(status);
+                request.respond(response).unwrap();
+            });
+            let health = BridgeClient::new(None).check_health_info(port).await;
+            assert_eq!(health, expected, "{status} {body}");
+            answer.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn disabled_bridge_never_connects() {
         assert!(matches!(ping(None).await, Err(BridgeError::Disabled)));
     }
@@ -320,7 +389,7 @@ mod tests {
         let start = Instant::now();
         let result = ping(Some(port)).await;
         assert!(matches!(result, Err(BridgeError::Unreachable(_))));
-        assert!(!BridgeClient::new(None).check_health(port).await);
+        assert_eq!(BridgeClient::new(None).check_health_info(port).await, None);
         assert!(start.elapsed() < Duration::from_secs(1));
     }
 
