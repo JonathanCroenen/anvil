@@ -184,7 +184,12 @@ is simulated but not printed, such as a phone. Options:
   `export_model`, Print mode) and structural stress layer-delamination checks so printing and
   stress analysis always agree on the part's print layers
 - `collider`: `"auto"` (default; exact where known, otherwise a convex decomposition), `"convex"`,
-  `"compound"` or `"trimesh"`
+  `"compound"`, `"trimesh"`, or a custom physics collider passed as a convex/compound `Solid` or an
+  array of convex `Solid`s (`[piece1, piece2, ...]`) in the same local coordinates as the part.
+  Custom collider solids keep the part's full visual/export mesh while simulating collisions with
+  the exact convex pieces (useful for dynamic concave or filleted parts like notched stands or
+  brackets). `union()` of convex solids also preserves an exact `compound_convex` collider
+  automatically (up to 512 pieces)
 
 `.joint({ name, kind, parent, child, anchor, axis, limits?, motor_velocity?, motor_max_force?, gear_ratio? })`
 

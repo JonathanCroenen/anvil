@@ -1,8 +1,8 @@
 //! The `param()` and `assembly()` script API, and the checks run on the finished assembly.
 
 use crate::args::{Args, Opts};
-use crate::bindings::{Entry, define, script_class};
-use crate::geom::{Solid, rotation_xyz_deg};
+use crate::bindings::{Entry, JsSolid, define, script_class};
+use crate::geom::{MAX_COMPOUND_UNION_HULLS, Solid, convex_hull_points, rotation_xyz_deg};
 use crate::runtime::HostRef;
 use anvil_core::{
     Assembly, AssemblyStep, BomItem, ColliderHint, JointDef, JointKind, LoadCase, Material,
@@ -218,22 +218,102 @@ fn color(o: &Opts<'_>) -> Result<Option<[f32; 4]>> {
     }
 }
 
-/// Collision shape for `mode`, using the exact shape of the solid where one is known.
+/// Extracts convex hull point sets from a custom collider solid (either an existing
+/// `CompoundConvex` solid or a single convex solid).
+fn append_collider_solid(
+    o: &Opts<'_>,
+    label: &str,
+    piece: &Solid,
+    out: &mut Vec<Vec<[f32; 3]>>,
+) -> Result<()> {
+    if piece.is_empty() {
+        return Err(o.error(format!("{label} is empty")));
+    }
+    match &piece.collider_hint {
+        Some(ColliderHint::CompoundConvex(hulls)) => {
+            if out.len().saturating_add(hulls.len()) > MAX_COMPOUND_UNION_HULLS {
+                return Err(o.error(format!(
+                    "`collider` exceeds the maximum of {MAX_COMPOUND_UNION_HULLS} convex pieces"
+                )));
+            }
+            out.extend(hulls.iter().cloned());
+            Ok(())
+        }
+        _ => {
+            let Some(pts) = convex_hull_points(piece) else {
+                return Err(o.error(format!(
+                    "{label} is concave; pass an array of convex solids `[piece1, piece2, ...]` \
+                     or a `union()` of convex solids"
+                )));
+            };
+            if out.len().saturating_add(1) > MAX_COMPOUND_UNION_HULLS {
+                return Err(o.error(format!(
+                    "`collider` exceeds the maximum of {MAX_COMPOUND_UNION_HULLS} convex pieces"
+                )));
+            }
+            out.push(pts);
+            Ok(())
+        }
+    }
+}
+
+/// Collision shape for `mode` or custom collider solid(s), using the exact shape of the solid
+/// where one is known.
 fn collider_hint(o: &Opts<'_>, solid: &Solid) -> Result<ColliderHint> {
     let exact = solid.collider_hint.clone();
-    match o.string("collider")?.as_deref() {
-        None | Some("auto") => Ok(match exact {
+    let Some(value) = o.get("collider")? else {
+        return Ok(match exact {
             Some(hint) => hint,
             None if solid.is_convex() => ColliderHint::ConvexHull,
             None => ColliderHint::AutoVhacd,
-        }),
-        Some("compound") => Ok(exact.unwrap_or(ColliderHint::AutoVhacd)),
-        Some("convex") => Ok(ColliderHint::ConvexHull),
-        Some("trimesh") => Ok(ColliderHint::TriMesh),
-        Some(other) => Err(o.error(format!(
-            "`collider` must be \"auto\", \"convex\", \"compound\" or \"trimesh\", got {other:?}"
-        ))),
+        });
+    };
+    if let Some(s) = value.as_string() {
+        let mode = s.to_string()?;
+        return match mode.as_str() {
+            "auto" => Ok(match exact {
+                Some(hint) => hint,
+                None if solid.is_convex() => ColliderHint::ConvexHull,
+                None => ColliderHint::AutoVhacd,
+            }),
+            "compound" => Ok(exact.unwrap_or(ColliderHint::AutoVhacd)),
+            "convex" => Ok(ColliderHint::ConvexHull),
+            "trimesh" => Ok(ColliderHint::TriMesh),
+            other => Err(o.error(format!(
+                "`collider` must be \"auto\", \"convex\", \"compound\", \"trimesh\", a \
+                 convex/compound Solid, or an array of convex Solids; got {other:?}"
+            ))),
+        };
     }
+    if let Some(piece) = value
+        .as_object()
+        .and_then(|obj| obj.as_class::<JsSolid>())
+        .map(|s| s.borrow().solid.clone())
+    {
+        let mut hulls = Vec::new();
+        append_collider_solid(o, "`collider` solid", &piece, &mut hulls)?;
+        return Ok(ColliderHint::CompoundConvex(hulls));
+    }
+    if let Some(array) = value.as_array() {
+        if array.is_empty() {
+            return Err(o.error("`collider` array must not be empty"));
+        }
+        let mut hulls = Vec::new();
+        for i in 0..array.len() {
+            let item: Value = array.get(i)?;
+            let piece = item
+                .as_object()
+                .and_then(|obj| obj.as_class::<JsSolid>())
+                .map(|s| s.borrow().solid.clone())
+                .ok_or_else(|| o.error(format!("`collider[{i}]` must be a Solid")))?;
+            append_collider_solid(o, &format!("`collider[{i}]`"), &piece, &mut hulls)?;
+        }
+        return Ok(ColliderHint::CompoundConvex(hulls));
+    }
+    Err(o.error(
+        "`collider` must be \"auto\", \"convex\", \"compound\", \"trimesh\", a convex/compound \
+         Solid, or an array of convex Solids",
+    ))
 }
 
 fn default_color(a: &Args<'_>, is_payload: bool) -> [f32; 4] {

@@ -1816,3 +1816,106 @@ fn physics_scenes_are_parsed_and_validated() {
             .contains("already exists")
     );
 }
+
+#[test]
+fn convex_unions_and_custom_collider_solids_produce_compound_colliders() {
+    let a = eval(
+        r#"
+        const base = box(40, 20, 4);
+        const leftWall = box(4, 20, 16).translate(0, 0, 4);
+        const rightWall = box(4, 20, 16).translate(36, 0, 4);
+
+        // Union of convex pieces automatically keeps an exact compound_convex collider.
+        const autoUnion = union(base, leftWall, rightWall);
+
+        // Filleted/concave visual mesh can carry separate exact convex collider pieces
+        // via an array or a compound Solid, keeping visual mesh intact.
+        const prettyVisual = polygon([[0, 0], [40, 0], [40, 20], [36, 20], [36, 4], [4, 4], [4, 20], [0, 20]])
+          .fillet(1.5)
+          .extrude(20, { fillet: 0.8 })
+          .rotate(90, 0, 0)
+          .translate(0, 20, 0);
+
+        const singlePiece = box(10, 10, 10).translate(5, 0, 0);
+
+        assembly("colliders")
+          .part("auto_union", autoUnion)
+          .part("custom_array", prettyVisual, { collider: [base, leftWall, rightWall] })
+          .part("custom_solid", prettyVisual, { collider: autoUnion })
+          .payload("custom_single", prettyVisual, { collider: singlePiece });
+        "#,
+    );
+
+    let auto_union = a.part_by_name("auto_union").unwrap();
+    assert!(
+        matches!(&auto_union.collider_hint, ColliderHint::CompoundConvex(h) if h.len() == 3),
+        "expected 3-hull CompoundConvex on auto_union, got {:?}",
+        auto_union.collider_hint
+    );
+
+    let custom_array = a.part_by_name("custom_array").unwrap();
+    assert!(
+        matches!(&custom_array.collider_hint, ColliderHint::CompoundConvex(h) if h.len() == 3),
+        "expected 3-hull CompoundConvex on custom_array, got {:?}",
+        custom_array.collider_hint
+    );
+    // Visual mesh stays the detailed filleted solid, not the coarse collider blocks.
+    assert!(
+        custom_array.mesh.indices.len() > auto_union.mesh.indices.len(),
+        "custom collider should preserve the detailed visual mesh"
+    );
+
+    let custom_solid = a.part_by_name("custom_solid").unwrap();
+    assert!(
+        matches!(&custom_solid.collider_hint, ColliderHint::CompoundConvex(h) if h.len() == 3),
+        "expected 3-hull CompoundConvex on custom_solid, got {:?}",
+        custom_solid.collider_hint
+    );
+
+    let custom_single = a.part_by_name("custom_single").unwrap();
+    assert!(
+        matches!(&custom_single.collider_hint, ColliderHint::CompoundConvex(h) if h.len() == 1),
+        "expected 1-hull CompoundConvex on custom_single, got {:?}",
+        custom_single.collider_hint
+    );
+
+    // Concave solid in a union still falls back cleanly to AutoVhacd.
+    let fallback = eval(
+        r#"
+        const concave = cube(20).subtract(cube(10).translate(5, 5, 5));
+        assembly("fb").part("p", union(concave, box(4, 4, 4).translate(20, 0, 0)));
+        "#,
+    );
+    assert!(matches!(
+        fallback.part_by_name("p").unwrap().collider_hint,
+        ColliderHint::AutoVhacd
+    ));
+
+    // Validation of invalid custom collider inputs.
+    assert_rejected(&[
+        (
+            "assembly().part('a', cube(5), { collider: [] });",
+            &["`collider` array must not be empty"],
+        ),
+        (
+            "assembly().part('a', cube(5), { collider: [cube(5), 'bad'] });",
+            &["`collider[1]` must be a Solid"],
+        ),
+        (
+            "const c = cube(10).subtract(cube(6).translate(2, 2, 2)); assembly().part('a', c, { collider: c });",
+            &["`collider` solid is concave"],
+        ),
+        (
+            "const c = cube(10).subtract(cube(6).translate(2, 2, 2)); assembly().part('a', c, { collider: [cube(2), c] });",
+            &["`collider[1]` is concave"],
+        ),
+        (
+            "const empty = cube(5).subtract(cube(5)); assembly().part('a', cube(5), { collider: empty });",
+            &["`collider` solid is empty"],
+        ),
+        (
+            "assembly().part('a', cube(5), { collider: 42 });",
+            &["`collider` must be"],
+        ),
+    ]);
+}

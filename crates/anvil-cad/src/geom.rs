@@ -217,7 +217,7 @@ impl GearZone {
     }
 }
 
-fn convex_hull_points(solid: &Solid) -> Option<Vec<[f32; 3]>> {
+pub fn convex_hull_points(solid: &Solid) -> Option<Vec<[f32; 3]>> {
     if solid.is_empty() {
         return None;
     }
@@ -238,17 +238,13 @@ fn convex_hull_points(solid: &Solid) -> Option<Vec<[f32; 3]>> {
 }
 
 fn union_compound_collider(solids: &[Solid]) -> Option<ColliderHint> {
-    let has_compound = solids
-        .iter()
-        .any(|s| matches!(s.collider_hint, Some(ColliderHint::CompoundConvex(_))));
-    if !has_compound {
-        return None;
-    }
+    let mut non_empty = solids.iter().filter(|s| !s.is_empty());
+    let first = non_empty.next()?;
+    let Some(second) = non_empty.next() else {
+        return first.collider_hint.clone();
+    };
     let mut combined: Vec<Vec<[f32; 3]>> = Vec::new();
-    for s in solids {
-        if s.is_empty() {
-            continue;
-        }
+    for s in [first, second].into_iter().chain(non_empty) {
         match &s.collider_hint {
             Some(ColliderHint::CompoundConvex(hulls)) => {
                 if combined.len().saturating_add(hulls.len()) > MAX_COMPOUND_UNION_HULLS {
@@ -500,7 +496,14 @@ impl Solid {
 
     pub fn hull_all(solids: &[Solid]) -> Self {
         let manifolds: Vec<Manifold> = solids.iter().map(|s| s.manifold.clone()).collect();
-        Manifold::batch_hull(&manifolds).into()
+        let manifold = Manifold::batch_hull(&manifolds);
+        let collider_hint = (!manifold.is_empty()).then_some(ColliderHint::ConvexHull);
+        Self {
+            manifold,
+            collider_hint,
+            gear: None,
+            gear_zone: None,
+        }
     }
 
     // ── Transforms ──────────────────────────────────────────────────
