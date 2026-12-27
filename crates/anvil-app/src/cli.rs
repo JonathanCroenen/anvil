@@ -66,6 +66,10 @@ pub struct OpenArgs {
     /// that it opens.
     #[arg(long)]
     pub waiting: bool,
+    /// Opaque token that the bridge reports in `GET /health`, so that the process that launched
+    /// this window can recognize it.
+    #[arg(long, hide = true)]
+    pub token: Option<String>,
 }
 
 impl Default for OpenArgs {
@@ -75,6 +79,7 @@ impl Default for OpenArgs {
             port: DEFAULT_BRIDGE_PORT,
             no_bridge: false,
             waiting: false,
+            token: None,
         }
     }
 }
@@ -1099,13 +1104,15 @@ mod tests {
                 assert_eq!(args.port, 30000);
                 assert!(args.no_bridge);
                 assert!(!args.waiting);
+                assert_eq!(args.token, None);
             }
             other => panic!("unexpected {other:?}"),
         }
-        let cli = Cli::try_parse_from(["anvil", "open", "--waiting"]).unwrap();
+        let cli = Cli::try_parse_from(["anvil", "open", "--waiting", "--token", "abc"]).unwrap();
         match cli.command {
             Some(Commands::Open(args)) => {
                 assert!(args.waiting);
+                assert_eq!(args.token.as_deref(), Some("abc"));
                 assert!(args.file.is_none());
             }
             other => panic!("unexpected {other:?}"),

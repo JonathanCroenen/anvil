@@ -8,9 +8,10 @@ use anvil_core::{
 };
 use anyhow::{Result, anyhow};
 use eframe::egui;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Evaluations of an `UpdateParams` command before it gives up on a design that keeps changing.
 const UPDATE_ATTEMPTS: usize = 3;
@@ -27,6 +28,10 @@ pub struct AgentStressEntry {
 
 /// State shared between the GUI and the background localhost HTTP bridge threads.
 pub struct BridgeSharedState {
+    /// Identifies this window among all windows, also those that used the same port before.
+    pub window_id: String,
+    /// Token that the launching process passed to recognize the window it started.
+    pub launch_token: Option<String>,
     pub script: String,
     pub params: ParamOverrides,
     pub assembly: Arc<Assembly>,
@@ -59,6 +64,8 @@ pub struct BridgeSharedState {
 impl BridgeSharedState {
     pub fn new(script: String, params: ParamOverrides, assembly: Arc<Assembly>) -> Self {
         Self {
+            window_id: new_window_id(),
+            launch_token: None,
             script,
             params,
             assembly,
@@ -141,6 +148,17 @@ impl BridgeSharedState {
     }
 }
 
+/// An ID that no other window has: the process and counter tell apart the windows that exist now,
+/// and the time those of an earlier process with the same ID.
+fn new_window_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let count = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!("{:x}-{count:x}-{nanos:x}", std::process::id())
+}
+
 /// Whether `new` is another design rather than an edited version of `old`: it has another name, or
 /// no part in common.
 pub fn is_different_design(old: &Assembly, new: &Assembly) -> bool {
@@ -166,10 +184,11 @@ impl BridgeServer {
         shared: Arc<Mutex<BridgeSharedState>>,
         limits: Limits,
     ) -> Result<Self> {
-        // Commands run one by one, in the order in which their requests were completed. The thread
-        // ends with the last sender, which the connection handler owns.
+        // Queued commands run one by one, in the order in which their requests were completed. The
+        // thread ends with the last sender, which the connection handler owns.
         let (jobs, queue) = mpsc::channel::<Job>();
-        let http = HttpServer::start(port, limits, move |request| route(request, &jobs))
+        let state = Arc::clone(&shared);
+        let http = HttpServer::start(port, limits, move |request| route(request, &state, &jobs))
             .map_err(|err| anyhow!("failed to start bridge on 127.0.0.1:{port}: {err}"))?;
         thread::Builder::new()
             .name(format!("anvil-bridge-{}", http.port()))
@@ -189,16 +208,50 @@ impl BridgeServer {
     }
 }
 
-fn route(request: &mut Request<'_>, jobs: &mpsc::Sender<Job>) -> Response {
+fn route(
+    request: &mut Request<'_>,
+    shared: &Arc<Mutex<BridgeSharedState>>,
+    jobs: &mpsc::Sender<Job>,
+) -> Response {
     match (request.method(), request.path()) {
-        ("GET", "/health") => Response::json(200, r#"{"status":"ok"}"#),
-        ("POST", "/command") => receive_command(request, jobs).unwrap_or_else(|refusal| refusal),
+        ("GET", "/health") => health(shared),
+        ("POST", "/command") => {
+            receive_command(request, shared, jobs).unwrap_or_else(|refusal| refusal)
+        }
         (method, path) => Response::error(404, format!("unknown route {method} {path}")),
     }
 }
 
+/// Tells which window serves this port.
+fn health(shared: &Mutex<BridgeSharedState>) -> Response {
+    let state = lock_state(shared);
+    let body = serde_json::json!({
+        "status": "ok",
+        "window_id": state.window_id,
+        "token": state.launch_token,
+    });
+    Response::json(200, body.to_string())
+}
+
+/// Whether a command only holds the state lock briefly and evaluates nothing, so that it can be
+/// answered while the queue is busy.
+fn is_immediate(cmd: &BridgeCommand) -> bool {
+    match cmd {
+        BridgeCommand::Ping | BridgeCommand::GetState | BridgeCommand::CloseWindow => true,
+        BridgeCommand::SetScript { .. }
+        | BridgeCommand::UpdateParams { .. }
+        | BridgeCommand::SetSimResult { .. }
+        | BridgeCommand::SetStressResult { .. }
+        | BridgeCommand::SetView(_)
+        | BridgeCommand::ClearAnnotations => false,
+    }
+}
+
+/// Runs a command and returns its outcome. Immediate commands run on this connection's thread, and
+/// all others in turn on the bridge thread.
 fn receive_command(
     request: &mut Request<'_>,
+    shared: &Arc<Mutex<BridgeSharedState>>,
     jobs: &mpsc::Sender<Job>,
 ) -> Result<Response, Response> {
     refuse_web_pages(request)?;
@@ -206,10 +259,14 @@ fn receive_command(
     let cmd: BridgeCommand = serde_json::from_slice(&body)
         .map_err(|err| Response::error(400, format!("invalid bridge command JSON: {err}")))?;
 
-    let unavailable = || Response::error(500, "the bridge could not run the command");
-    let (reply, outcome) = mpsc::channel();
-    jobs.send((cmd, reply)).map_err(|_| unavailable())?;
-    let outcome = outcome.recv().map_err(|_| unavailable())?;
+    let outcome = if is_immediate(&cmd) {
+        handle_command(shared, cmd)
+    } else {
+        let unavailable = || Response::error(500, "the bridge could not run the command");
+        let (reply, outcome) = mpsc::channel();
+        jobs.send((cmd, reply)).map_err(|_| unavailable())?;
+        outcome.recv().map_err(|_| unavailable())?
+    };
     let body = serde_json::to_string(&outcome)
         .map_err(|err| Response::error(500, format!("failed to serialize the response: {err}")))?;
     Ok(Response::json(200, body))
@@ -278,7 +335,7 @@ pub fn handle_command(
                     script: state.script.clone(),
                     params: state.params.clone(),
                     annotations: annotations.clone(),
-                    window_id: None,
+                    window_id: Some(state.window_id.clone()),
                 }),
                 annotations,
             };
@@ -570,10 +627,8 @@ mod tests {
         // GET /health
         let (status, body) = http_request(port, "GET", "/health", None);
         assert_eq!(status, 200);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
-            serde_json::json!({"status": "ok"})
-        );
+        let health: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(health["status"], "ok");
 
         // Ping
         let (status, resp) = post_command(port, &BridgeCommand::Ping);
@@ -802,6 +857,80 @@ mod tests {
             port,
             &format!("POST /command HTTP/1.1\r\n{headers}Content-Length: {length}\r\n\r\n{body}"),
         )
+    }
+
+    fn health_of(port: u16) -> serde_json::Value {
+        let (status, body) = http_request(port, "GET", "/health", None);
+        assert_eq!(status, 200);
+        serde_json::from_str(&body).unwrap()
+    }
+
+    #[test]
+    fn health_and_state_identify_the_window() {
+        let shared = shared_design(PLATE_JS);
+        let server = BridgeServer::start(0, Arc::clone(&shared)).unwrap();
+        let window_id = lock_state(&shared).window_id.clone();
+        assert!(!window_id.is_empty());
+        assert_eq!(
+            health_of(server.port()),
+            serde_json::json!({"status": "ok", "window_id": window_id, "token": null})
+        );
+
+        lock_state(&shared).launch_token = Some("a \"quoted\" token".into());
+        assert_eq!(
+            health_of(server.port()),
+            serde_json::json!({
+                "status": "ok",
+                "window_id": window_id,
+                "token": "a \"quoted\" token",
+            })
+        );
+
+        match post_command(server.port(), &BridgeCommand::GetState).1 {
+            BridgeResponse::Ok {
+                state: Some(snapshot),
+                ..
+            } => assert_eq!(snapshot.window_id, Some(window_id.clone())),
+            other => panic!("unexpected GetState response: {other:?}"),
+        }
+
+        let other = BridgeServer::start(0, shared_design(PLATE_JS)).unwrap();
+        assert_ne!(health_of(other.port())["window_id"], window_id);
+    }
+
+    #[test]
+    fn immediate_commands_are_answered_while_a_script_evaluates() {
+        const LIMIT: Duration = Duration::from_millis(200);
+        let shared = shared_design(PLATE_JS);
+        let server = BridgeServer::start(0, Arc::clone(&shared)).unwrap();
+        let port = server.port();
+        let slow = thread::spawn(move || {
+            let busy = "const end = Date.now() + 2000; while (Date.now() < end) {}";
+            let script = format!("{busy}{POST_JS}");
+            let params = ParamOverrides::new();
+            post_command(port, &BridgeCommand::SetScript { script, params }).1
+        });
+        // Long enough for the bridge thread to be in the middle of the evaluation.
+        thread::sleep(Duration::from_millis(300));
+
+        let started = Instant::now();
+        assert_eq!(health_of(port)["status"], "ok");
+        assert!(started.elapsed() < LIMIT, "/health: {:?}", started.elapsed());
+        for cmd in [
+            BridgeCommand::Ping,
+            BridgeCommand::GetState,
+            BridgeCommand::CloseWindow,
+        ] {
+            let started = Instant::now();
+            assert!(is_ok(&post_command(port, &cmd).1));
+            assert!(started.elapsed() < LIMIT, "{cmd:?}: {:?}", started.elapsed());
+        }
+        assert!(lock_state(&shared).close_requested);
+        assert!(!slow.is_finished());
+        assert_eq!(lock_state(&shared).assembly_rev, 0);
+
+        assert!(is_ok(&slow.join().unwrap()));
+        assert_eq!(lock_state(&shared).assembly.name, "post");
     }
 
     #[test]

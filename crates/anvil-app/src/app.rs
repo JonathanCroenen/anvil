@@ -350,6 +350,7 @@ impl InitialDesign {
 pub fn launch_gui(args: OpenArgs) -> Result<()> {
     let design = InitialDesign::load(args.file)?;
     let shared = design.shared_state();
+    lock_state(&shared).launch_token = args.token;
 
     let (bridge_server, bridge_status) = if args.no_bridge {
         (None, BridgeStatus::Disabled)
