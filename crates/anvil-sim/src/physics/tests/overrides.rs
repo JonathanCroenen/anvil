@@ -19,15 +19,17 @@ fn fixed_parts_are_pinned_for_one_test_only() {
     };
     let result = run_simulation(&scene, None, Some(pinned.clone())).unwrap();
     let block = motion(&result, "block");
-    assert!(result.passed, "{}", result.summary);
+    assert_eq!(result.status, SimStatus::Completed, "{}", result.summary);
     assert_eq!((block.max_displacement_mm, block.max_tilt_deg), (0.0, 0.0));
-    let [sweep] = &result.tip_sweep[..] else {
-        panic!("{:?}", result.tip_sweep);
+    let [sweep] = &result.force_sweep[..] else {
+        panic!("{:?}", result.force_sweep);
     };
-    assert!(!sweep.tipped && sweep.max_displacement_mm == 0.0, "{sweep:?}");
+    assert_eq!(sweep.status, SimStatus::Completed, "{sweep:?}");
+    assert_eq!((sweep.max_displacement_mm, sweep.max_tilt_deg), (0.0, 0.0));
 
     let result = run_simulation(&scene, None, Some(pushed_block())).unwrap();
-    assert!(motion(&result, "block").tipped, "{}", result.summary);
+    assert!(motion(&result, "block").max_tilt_deg > 80.0);
+    assert_eq!(result.status, SimStatus::Completed, "{}", result.summary);
 
     let mut sim = LiveSim::new(&scene, pinned).unwrap();
     assert!(!sim.apply_poke("block", [0.0, 0.0, 90.0], [5.0, 0.0, 0.0]));
@@ -137,7 +139,7 @@ fn part_on_a_thin_edge_stands_still() {
         };
         let result = run_simulation(&assembly(vec![standing], vec![]), None, Some(test)).unwrap();
         let part = &result.part_summaries[0];
-        assert!(result.passed, "{}", result.summary);
+        assert_eq!(result.status, SimStatus::Completed, "{}", result.summary);
         assert!(part.max_tilt_deg < 0.1, "{part:?}");
         assert!(part.max_displacement_mm < 0.1, "{part:?}");
         assert!(part.total_rotation_deg < 0.2, "{part:?}");

@@ -215,7 +215,7 @@ fn unusable_drags_are_refused() {
     assert!(!sim.apply_spring_drag("cube", [0.0; 3], up, f32::INFINITY, 1.0));
     assert!(!sim.apply_spring_drag("cube", [0.0; 3], up, 100.0, f32::NAN));
     assert!(!sim.apply_spring_drag("cube", [0.0; 3], up, -1.0, 1.0));
-    assert!(sim.drags.is_empty() && !sim.poked);
+    assert!(sim.drags.is_empty());
 
     // The largest finite inputs only ever pull with the limited force.
     assert!(sim.apply_spring_drag("cube", [0.0; 3], [0.0, 0.0, f32::MAX], f32::MAX, 1.0));

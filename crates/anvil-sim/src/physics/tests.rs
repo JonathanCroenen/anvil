@@ -1,13 +1,15 @@
 mod drag;
 mod overrides;
 mod report;
+mod telemetry;
+mod verdicts;
 mod working_loads;
 
 use super::*;
 use crate::test_meshes::{
     assembly, box_mesh, cylinder_mesh, gear, joint, part, part_at, u_channel_mesh,
 };
-use anvil_core::{ColliderHint, MeshData, Part};
+use anvil_core::{ColliderHint, MeshData, Part, SimStatus};
 
 fn push(target: &str, dir: [f32; 3], force_n: f32) -> PushDef {
     PushDef {
@@ -26,6 +28,29 @@ fn motion<'a>(result: &'a SimResult, name: &str) -> &'a PartMotionSummary {
         .iter()
         .find(|p| p.name == name)
         .unwrap()
+}
+
+fn expecting(part: &str) -> MotionExpectation {
+    MotionExpectation {
+        part: part.into(),
+        min_travel_mm: None,
+        max_travel_mm: None,
+        min_rotation_deg: None,
+        max_rotation_deg: None,
+        max_tilt_deg: None,
+    }
+}
+
+/// Expects a part to lean no more than 20°, beyond which the parts of these tests topple.
+fn upright(part: &str) -> MotionExpectation {
+    MotionExpectation {
+        max_tilt_deg: Some(20.0),
+        ..expecting(part)
+    }
+}
+
+fn sweep_statuses(result: &SimResult) -> Vec<SimStatus> {
+    result.force_sweep.iter().map(|e| e.status).collect()
 }
 
 /// 20 x 20 x 100 mm block, 50 g.
@@ -87,12 +112,13 @@ fn tall_block_tips_and_wide_base_does_not() {
         let name = part.name.clone();
         let test = SimTestDef {
             pushes: vec![push(&name, [1.0, 0.0, 0.0], 2.0)],
+            expect: vec![upright(&name)],
             ..SimTestDef::default()
         };
         let result = run_simulation(&assembly(vec![part], vec![]), None, Some(test)).unwrap();
         let block = motion(&result, &name);
-        assert_eq!(block.tipped, expect_tip, "{}", result.summary);
-        assert_eq!(result.passed, !expect_tip, "{}", result.summary);
+        assert_eq!(result.is_failed(), expect_tip, "{}", result.summary);
+        assert_eq!(result.is_passed(), !expect_tip, "{}", result.summary);
         if expect_tip {
             assert!(block.max_tilt_deg > 80.0, "{block:?}");
         } else {
@@ -105,7 +131,7 @@ fn tall_block_tips_and_wide_base_does_not() {
 fn resting_block_stays_put() {
     let result = run_simulation(&assembly(vec![tall_block()], vec![]), None, None).unwrap();
     let block = motion(&result, "block");
-    assert!(result.passed, "{}", result.summary);
+    assert_eq!(result.status, SimStatus::Completed, "{}", result.summary);
     assert!(block.max_displacement_mm < 0.1, "{block:?}");
     assert!(block.total_rotation_deg < 0.2, "{block:?}");
     assert!((30..=60).contains(&result.keyframes.len()));
@@ -114,19 +140,35 @@ fn resting_block_stays_put() {
 }
 
 #[test]
-fn tip_sweep_separates_safe_from_tipping_forces() {
+fn force_sweep_separates_safe_from_toppling_forces() {
     // Statically the block tips once F * 50 mm exceeds 0.49 N * 10 mm, i.e. just below 0.1 N.
     let test = SimTestDef {
         pushes: vec![push("block", [1.0, 0.0, 0.0], 0.05)],
         sweep_forces_n: Some(vec![0.05, 0.08, 0.5, 2.0]),
+        expect: vec![upright("block")],
         ..SimTestDef::default()
     };
     let result = run_simulation(&assembly(vec![tall_block()], vec![]), None, Some(test)).unwrap();
-    let tipped: Vec<bool> = result.tip_sweep.iter().map(|e| e.tipped).collect();
-    assert_eq!(tipped, [false, false, true, true], "{:?}", result.tip_sweep);
-    assert!(result.passed, "the gentle main push must not fail the test");
+    let (pass, fail) = (SimStatus::Passed, SimStatus::Failed);
+    let sweep = &result.force_sweep;
+    assert_eq!(
+        sweep_statuses(&result),
+        [pass, pass, fail, fail],
+        "{sweep:?}"
+    );
+    assert!(sweep[3].max_tilt_deg > 80.0 && sweep[3].max_displacement_mm > 10.0);
     assert!(
-        result.summary.contains("tips at 0.5 N"),
+        sweep[3].failures[0].starts_with("'block' tilted"),
+        "{sweep:?}"
+    );
+    assert!(
+        result.is_passed(),
+        "the gentle main push must not fail the test"
+    );
+    assert!(
+        result
+            .summary
+            .contains("force sweep: passed at 0.05, 0.08 N; failed at 0.5, 2 N"),
         "{}",
         result.summary
     );
@@ -149,13 +191,19 @@ fn round_post_tips_at_its_static_limit_in_every_direction() {
             let test = SimTestDef {
                 pushes: vec![high],
                 sweep_forces_n: Some(vec![0.0, 0.25, 0.31]),
+                expect: vec![upright("post")],
                 check_interference: false,
                 ..SimTestDef::default()
             };
             let scene = assembly(vec![post.clone()], vec![]);
-            let sweep = run_simulation(&scene, None, Some(test)).unwrap().tip_sweep;
-            let tipped: Vec<bool> = sweep.iter().map(|e| e.tipped).collect();
-            assert_eq!(tipped, [false, false, true], "{dir:?} {sweep:?}");
+            let result = run_simulation(&scene, None, Some(test)).unwrap();
+            let (pass, fail) = (SimStatus::Passed, SimStatus::Failed);
+            assert_eq!(
+                sweep_statuses(&result),
+                [pass, pass, fail],
+                "{dir:?} {:?}",
+                result.force_sweep
+            );
         }
     }
 }
@@ -175,23 +223,28 @@ fn sliding_block_stops_without_tripping() {
         ..SimTestDef::default()
     };
     let result = run_simulation(&assembly(vec![block], vec![]), None, Some(test)).unwrap();
-    let slid = |i: usize| result.tip_sweep[i].max_displacement_mm;
-    assert!(slid(0) > 10.0 && slid(4) > 500.0, "{:?}", result.tip_sweep);
-    assert!(
-        result.tip_sweep.iter().all(|e| !e.tipped),
-        "{:?}",
-        result.tip_sweep
-    );
+    let slid = |i: usize| result.force_sweep[i].max_displacement_mm;
+    let sweep = &result.force_sweep;
+    assert!(slid(0) > 10.0 && slid(4) > 500.0, "{sweep:?}");
+    assert!(sweep.iter().all(|e| e.max_tilt_deg < 20.0), "{sweep:?}");
+    assert_eq!(sweep_statuses(&result), [SimStatus::Completed; 5]);
 }
 
 #[test]
 fn sweep_without_pushes_targets_the_free_part() {
     let test = SimTestDef {
         sweep_forces_n: Some(vec![0.05, 2.0]),
+        expect: vec![upright("block")],
         ..SimTestDef::default()
     };
     let result = run_simulation(&assembly(vec![tall_block()], vec![]), None, Some(test)).unwrap();
-    assert!(!result.tip_sweep[0].tipped && result.tip_sweep[1].tipped);
+    // The push of the sweep is not part of the test itself.
+    assert!(result.is_passed(), "{}", result.summary);
+    assert!(motion(&result, "block").max_displacement_mm < 0.1);
+    assert_eq!(
+        sweep_statuses(&result),
+        [SimStatus::Passed, SimStatus::Failed]
+    );
 }
 
 #[test]
@@ -222,7 +275,7 @@ fn coupled_cylinders_turn_at_the_exact_ratio() {
             (driven - 360.0 * ratio.abs()).abs() < 3.0,
             "ratio {ratio}: {driven}"
         );
-        assert!(result.passed, "{}", result.summary);
+        assert_eq!(result.status, SimStatus::Completed, "{}", result.summary);
 
         let mut sim = LiveSim::new(&scene, mechanism_test()).unwrap();
         for _ in 0..60 {
@@ -283,7 +336,7 @@ fn hybrid_gears_keep_their_clearance() {
         ..mechanism_test()
     };
     let result = run_simulation(&scene, None, Some(test)).unwrap();
-    assert!(result.passed, "{}", result.summary);
+    assert_eq!(result.status, SimStatus::Completed, "{}", result.summary);
     assert!(result.interference_events.is_empty(), "{}", result.summary);
     let clearance = result.min_observed_clearance_mm.unwrap();
     assert!((0.05..0.25).contains(&clearance), "{clearance}");
@@ -294,7 +347,7 @@ fn wrong_gear_ratio_is_reported_as_jamming() {
     let mut scene = gear_pair(0.2);
     scene.joints[2].gear_ratio = Some(-0.5);
     let result = run_simulation(&scene, None, Some(mechanism_test())).unwrap();
-    assert!(!result.passed);
+    assert!(result.is_failed());
     assert!(result.min_observed_clearance_mm.unwrap() < -0.5);
     assert!(result.summary.contains("overlap"), "{}", result.summary);
 }
@@ -310,7 +363,7 @@ fn full_contact_teeth_drive_each_other() {
     let driven = motion(&result, "driven").total_rotation_deg;
     assert!((drive - 360.0).abs() < 3.0, "{drive}");
     assert!((driven - 240.0).abs() < 3.0, "{driven}");
-    assert!(result.passed, "{}", result.summary);
+    assert_eq!(result.status, SimStatus::Completed, "{}", result.summary);
     assert!(
         result.min_observed_clearance_mm.unwrap() > -0.05,
         "{}",
@@ -453,7 +506,7 @@ fn crane_tips_a_base_that_is_too_light() {
         };
         let result = run_simulation(&assembly(parts, joints), None, Some(test)).unwrap();
         let base = motion(&result, "base");
-        assert_eq!(base.tipped, expect_tip, "{base_g} g: {base:?}");
+        assert_eq!(base.max_tilt_deg > 20.0, expect_tip, "{base_g} g: {base:?}");
         if !expect_tip {
             assert!(base.max_tilt_deg < 0.5, "{base:?}");
         }
@@ -619,7 +672,7 @@ fn hinge_and_slider_respect_limits() {
         (arm.total_rotation_deg - 0.5_f32.to_degrees()).abs() < 1.0,
         "{arm:?}"
     );
-    assert!(!arm.tipped);
+    assert!(arm.max_tilt_deg < 0.1, "{arm:?}");
     let sled = motion(&result, "sled").final_pose.position;
     assert!((sled[0] - 15.0).abs() < 0.2, "{sled:?}");
 }
@@ -640,7 +693,9 @@ fn spherical_joint_swings_and_fixed_joint_holds() {
     };
     let result = run_simulation(&assembly(parts, vec![ball, glue]), None, Some(test)).unwrap();
     let bob = motion(&result, "bob");
-    assert!(bob.max_displacement_mm > 40.0 && !bob.tipped, "{bob:?}");
+    assert_eq!(result.status, SimStatus::Completed, "{}", result.summary);
+    assert!(bob.max_displacement_mm > 40.0, "{bob:?}");
+    assert!(bob.start_com_mm[2] - bob.min_com_z_mm > 40.0, "{bob:?}");
     for frame in &result.keyframes {
         let (bob, tag) = (frame.poses["bob"], frame.poses["tag"]);
         let drift = vector(bob.position) - vector(tag.position);
@@ -654,7 +709,7 @@ fn payload_rests_in_a_concave_stand() {
     let mut payload = part("payload", box_mesh([-12.0, -10.0, 6.0], [12.0, 10.0, 20.0]));
     payload.is_payload = true;
     let result = run_simulation(&assembly(vec![stand, payload], vec![]), None, None).unwrap();
-    assert!(result.passed, "{}", result.summary);
+    assert_eq!(result.status, SimStatus::Completed, "{}", result.summary);
     assert!(result.interference_events.is_empty());
     let rest = motion(&result, "payload").final_pose.position[2];
     assert!(
@@ -669,7 +724,7 @@ fn overlapping_payload_is_reported() {
     stand.fixed = true;
     let payload = part("payload", box_mesh([-12.0, -10.0, 3.0], [12.0, 10.0, 20.0]));
     let result = run_simulation(&assembly(vec![stand, payload], vec![]), None, None).unwrap();
-    assert!(!result.passed);
+    assert!(result.is_failed());
     let first = &result.interference_events[0];
     assert!(
         first.time_s == 0.0 && first.signed_distance_mm < -1.5,
@@ -763,13 +818,19 @@ fn detailed_round_post_stands_and_tips_like_a_simple_one() {
         let test = SimTestDef {
             pushes: vec![high],
             sweep_forces_n: Some(vec![0.0, 0.25, 0.31]),
+            expect: vec![upright("post")],
             check_interference: false,
             ..SimTestDef::default()
         };
         let scene = assembly(vec![post.clone()], vec![]);
         let result = run_simulation(&scene, None, Some(test)).unwrap();
-        let tipped: Vec<bool> = result.tip_sweep.iter().map(|e| e.tipped).collect();
-        assert_eq!(tipped, [false, false, true], "{:?}", result.tip_sweep);
+        let (pass, fail) = (SimStatus::Passed, SimStatus::Failed);
+        assert_eq!(
+            sweep_statuses(&result),
+            [pass, pass, fail],
+            "{:?}",
+            result.force_sweep
+        );
         assert!(motion(&result, "post").max_displacement_mm < 0.1);
     }
 }
@@ -905,13 +966,13 @@ fn coupled_part_without_inertia_does_not_blow_up() {
     let sim = LiveSim::new(&scene, mechanism_test()).unwrap();
     assert_eq!(sim.plan.parts[1].mass.inertia, glam::DMat3::ZERO);
     let result = run_simulation(&scene, None, Some(mechanism_test())).unwrap();
-    assert!(!result.summary.contains("unstable"), "{}", result.summary);
+    assert!(!result.diverged, "{}", result.summary);
     let drive = motion(&result, "drive").total_rotation_deg;
     assert!((drive - 6.0_f32.to_degrees()).abs() < 5.0, "{drive}");
 }
 
 #[test]
-fn unstable_sweep_run_is_not_reported_as_stable() {
+fn diverged_sweep_run_fails_without_failing_the_test() {
     // No float can hold the spin that the largest force gives to the part.
     let mut low = push("base", [1.0, 0.0, 0.0], 0.0);
     low.point = Some([0.0; 3]);
@@ -923,8 +984,15 @@ fn unstable_sweep_run_is_not_reported_as_stable() {
         ..SimTestDef::default()
     };
     let result = run_simulation(&assembly(vec![wide_base()], vec![]), None, Some(test)).unwrap();
-    let tipped: Vec<bool> = result.tip_sweep.iter().map(|e| e.tipped).collect();
-    assert_eq!(tipped, [false, true], "{:?}", result.tip_sweep);
+    let [gentle, extreme] = &result.force_sweep[..] else {
+        panic!("{:?}", result.force_sweep);
+    };
+    assert_eq!(gentle.status, SimStatus::Completed, "{gentle:?}");
+    assert!(!gentle.diverged && gentle.failures.is_empty());
+    assert_eq!(extreme.status, SimStatus::Failed, "{extreme:?}");
+    assert!(extreme.diverged && extreme.failures[0].contains("diverged"));
+    assert_eq!(result.status, SimStatus::Completed, "{}", result.summary);
+    assert!(!result.diverged && result.failures.is_empty());
 }
 
 #[test]
@@ -957,7 +1025,7 @@ fn diverged_live_sim_freezes_until_reset() {
 }
 
 #[test]
-fn poke_off_a_table_counts_as_a_fall() {
+fn poke_off_a_table_reports_the_drop() {
     let mut table = part("table", box_mesh([-30.0, -30.0, 0.0], [30.0, 30.0, 100.0]));
     table.fixed = true;
     let mut puck = part("puck", box_mesh([-10.0, -10.0, 100.0], [10.0, 10.0, 105.0]));
@@ -969,10 +1037,16 @@ fn poke_off_a_table_counts_as_a_fall() {
         }
         sim.step(1.0 / 60.0);
     }
-    assert!(sim.trackers[1].fell && sim.motion_summaries()[1].tipped);
+    let puck = &sim.motion_summaries()[1];
+    assert!((puck.start_com_mm[2] - 102.5).abs() < 1e-3, "{puck:?}");
+    assert!(puck.start_com_mm[2] - puck.min_com_z_mm > 85.0, "{puck:?}");
     sim.reset();
     sim.step(1.0 / 60.0);
-    assert!(!sim.trackers[1].fell && !sim.poked);
+    let puck = &sim.motion_summaries()[1];
+    assert!(
+        puck.max_com_z_mm - puck.min_com_z_mm < 0.1 && puck.max_displacement_mm < 0.1,
+        "{puck:?}"
+    );
 }
 
 #[test]
@@ -1160,7 +1234,7 @@ fn fast_full_contact_gears_stay_meshed_without_skipping() {
     };
     let result = run_simulation(&scene, None, Some(test)).unwrap();
     assert!(
-        result.passed,
+        !result.is_failed(),
         "25 rad/s full-contact gears failed: {} (min_clearance={:?})",
         result.summary, result.min_observed_clearance_mm
     );

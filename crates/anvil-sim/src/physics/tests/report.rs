@@ -2,18 +2,6 @@
 
 use super::working_loads::{full_contact_test, loaded_test, vise};
 use super::*;
-use anvil_core::MotionExpectation;
-
-fn expecting(part: &str) -> MotionExpectation {
-    MotionExpectation {
-        part: part.into(),
-        min_travel_mm: None,
-        max_travel_mm: None,
-        min_rotation_deg: None,
-        max_rotation_deg: None,
-        max_tilt_deg: None,
-    }
-}
 
 /// A slider at 10 mm/s and a hinge at 0.5 rad/s: 20 mm and 57.3° within the two seconds of a test.
 fn slider_and_hinge() -> Assembly {
@@ -58,8 +46,8 @@ fn met_expectations_pass() {
             ..expecting("rotor")
         },
     ]);
-    assert!(result.passed, "{}", result.summary);
-    assert!(result.expectation_failures.is_empty());
+    assert!(result.is_passed(), "{}", result.summary);
+    assert!(result.failures.is_empty());
     assert!(result.warnings.is_empty(), "{:?}", result.warnings);
 }
 
@@ -97,13 +85,13 @@ fn every_missed_limit_fails_the_test_and_is_explained() {
     ];
     for (expected, message) in &cases {
         let result = run_expecting(vec![expected.clone()]);
-        assert!(!result.passed, "{}", result.summary);
-        assert_eq!(result.expectation_failures, [*message]);
+        assert!(result.is_failed(), "{}", result.summary);
+        assert_eq!(result.failures, [*message]);
         assert!(result.summary.starts_with("FAIL"), "{}", result.summary);
         assert!(result.summary.contains(message), "{}", result.summary);
     }
     let all = run_expecting(cases.iter().map(|(expected, _)| expected.clone()).collect());
-    assert_eq!(all.expectation_failures.len(), cases.len());
+    assert_eq!(all.failures.len(), cases.len());
 }
 
 #[test]
@@ -135,7 +123,7 @@ fn motors_without_strength_are_called_out() {
         assert!(result.summary.contains(warning), "{}", result.summary);
     }
     // Only an expectation makes standing still a failure.
-    assert!(result.passed, "{}", result.summary);
+    assert_eq!(result.status, SimStatus::Completed, "{}", result.summary);
 
     // Something else may move a joint whose motor has no strength.
     let load = push("slider", [1.0, 0.0, 0.0], 0.01);
@@ -226,7 +214,7 @@ fn only_overlapping_teeth_are_events() {
     };
     let mut scene = vise(100.0);
     let loaded = run_simulation(&scene, None, Some(test(10.0))).unwrap();
-    assert!(loaded.passed, "{}", loaded.summary);
+    assert_eq!(loaded.status, SimStatus::Completed, "{}", loaded.summary);
     assert!(!loaded.interference_events.is_empty());
     for event in &loaded.interference_events {
         assert!(event.signed_distance_mm < -0.001, "{event:?}");
@@ -304,7 +292,7 @@ fn parts_that_stop_each_other_may_touch_but_not_come_close() {
 #[test]
 fn vise_passes_after_clamping_its_block() {
     let result = run_simulation(&vise(5.0), None, Some(full_contact_test())).unwrap();
-    assert!(result.passed, "{}", result.summary);
+    assert_eq!(result.status, SimStatus::Completed, "{}", result.summary);
     assert_consistent(&result);
 }
 
@@ -314,7 +302,7 @@ fn jammed_payload_counts_towards_the_smallest_clearance() {
     stand.fixed = true;
     let payload = part("payload", box_mesh([-5.0, -5.0, 8.0], [5.0, 5.0, 18.0]));
     let result = run_simulation(&assembly(vec![stand, payload], vec![]), None, None).unwrap();
-    assert!(!result.passed);
+    assert!(result.is_failed());
     assert!(result.min_observed_clearance_mm.unwrap() < -1.9);
     assert_consistent(&result);
 }
@@ -330,7 +318,11 @@ fn summary_describes_what_the_scene_contains() {
     };
     let mechanism = run_simulation(&slider_and_hinge(), None, Some(test)).unwrap();
     let summary = &mechanism.summary;
-    assert!(!summary.contains("free-standing"), "{summary}");
+    assert!(summary.starts_with("FAIL 'default'"), "{summary}");
+    assert!(
+        summary.contains("largest displacement 20.0 mm (slider)"),
+        "{summary}"
+    );
     assert!(
         summary.contains("slider moved 20.0 mm, rotor turned 57.3°"),
         "{summary}"
@@ -339,8 +331,9 @@ fn summary_describes_what_the_scene_contains() {
 
     let standing = run_simulation(&assembly(vec![tall_block()], vec![]), None, None).unwrap();
     let summary = &standing.summary;
+    assert!(summary.starts_with("DONE"), "{summary}");
     assert!(
-        summary.contains("free-standing parts stayed up"),
+        summary.contains("largest tilt 0.0° (block), largest displacement 0.0 mm (block)"),
         "{summary}"
     );
     assert!(!summary.contains("moved"), "{summary}");
@@ -348,7 +341,7 @@ fn summary_describes_what_the_scene_contains() {
     let mut fixed = tall_block();
     fixed.fixed = true;
     let still = run_simulation(&assembly(vec![fixed], vec![]), None, None).unwrap();
-    assert!(!still.summary.contains("free-standing"));
+    assert!(!still.summary.contains("largest"), "{}", still.summary);
 }
 
 #[test]
@@ -369,12 +362,12 @@ fn tilt_beyond_its_limit_fails_the_test() {
     };
     // One radian in two seconds.
     let within = run(58.0);
-    assert!(within.passed, "{}", within.summary);
+    assert!(within.is_passed(), "{}", within.summary);
 
     let beyond = run(15.0);
-    assert!(!beyond.passed);
-    let [failure] = &beyond.expectation_failures[..] else {
-        panic!("{:?}", beyond.expectation_failures);
+    assert!(beyond.is_failed());
+    let [failure] = &beyond.failures[..] else {
+        panic!("{:?}", beyond.failures);
     };
     assert!(
         failure.contains("'lid' tilted 57.") && failure.contains("at most 15.00°"),

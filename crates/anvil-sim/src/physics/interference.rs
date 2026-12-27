@@ -8,6 +8,7 @@ use crate::measure::{TOUCHING_MM, is_tight};
 use anvil_core::{Assembly, ContactMode, InterferenceEvent, Pose};
 use rapier3d::math::Pose as RPose;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Overlap at which parts that move past each other are considered to be jamming.
 pub(super) const PENETRATION_MM: f32 = 0.05;
@@ -41,6 +42,7 @@ impl Relation {
     }
 }
 
+#[derive(Clone)]
 struct WatchedPair {
     a: usize,
     b: usize,
@@ -59,16 +61,24 @@ pub(super) struct Closest {
     pub b: usize,
 }
 
-/// Tracks signed distances between parts over the course of a test.
-#[derive(Default)]
+/// The deepest overlap of two jammed parts.
+#[derive(Clone, Copy)]
+pub(super) struct Jam {
+    pub time_s: f32,
+    pub depth_mm: f32,
+}
+
+/// Tracks signed distances between parts over the course of a test. Clones share the geometry, so
+/// that a monitor that has not sampled yet is a cheap template for several runs.
+#[derive(Clone, Default)]
 pub(super) struct ClearanceMonitor {
     pub names: Vec<String>,
-    solids: Vec<Option<Solid>>,
+    solids: Arc<Vec<Option<Solid>>>,
     pairs: Vec<WatchedPair>,
     min_clearance_mm: f32,
     pub events: Vec<InterferenceEvent>,
-    /// Deepest overlap of every jammed pair.
-    pub jams: BTreeMap<(usize, usize), f32>,
+    /// Every jammed pair, lower index first.
+    pub jams: BTreeMap<(usize, usize), Jam>,
     /// Closest approach of meshing teeth.
     pub closest_teeth: Option<Closest>,
     /// Closest approach of all other parts. Parts that rest on each other only count when jammed.
@@ -113,7 +123,7 @@ impl ClearanceMonitor {
         }
         Self {
             names: plan.parts.iter().map(|p| p.name.clone()).collect(),
-            solids: assembly.parts.iter().map(|p| Solid::new(&p.mesh)).collect(),
+            solids: Arc::new(assembly.parts.iter().map(|p| Solid::new(&p.mesh)).collect()),
             pairs,
             min_clearance_mm: plan.test.min_clearance_mm,
             ..Self::default()
@@ -158,8 +168,14 @@ impl ClearanceMonitor {
 
             let jammed = distance < -pair.penetration_limit;
             if jammed {
-                let deepest = self.jams.entry((pair.a, pair.b)).or_insert(distance);
-                *deepest = deepest.min(distance);
+                let jam = Jam {
+                    time_s,
+                    depth_mm: -distance,
+                };
+                let deepest = self.jams.entry((pair.a, pair.b)).or_insert(jam);
+                if jam.depth_mm > deepest.depth_mm {
+                    *deepest = jam;
+                }
             }
             let is_event = jammed || pair.relation.is_event(distance, self.min_clearance_mm);
             if is_event {

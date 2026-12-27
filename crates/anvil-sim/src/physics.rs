@@ -1,4 +1,4 @@
-//! Rigid-body simulation of an assembly: joints, gear trains, pushes, tipping sweeps and swept
+//! Rigid-body simulation of an assembly: joints, gear trains, pushes, force sweeps and swept
 //! interference checks.
 
 mod contacts;
@@ -9,22 +9,25 @@ mod motion;
 mod report;
 #[cfg(test)]
 mod tests;
+mod verdict;
 
 use self::contacts::{BodyReach, MillimeterContacts};
 use self::drag::SpringDrag;
 use self::interference::{ClearanceMonitor, PENETRATION_MM};
 use self::loads::contact_loads;
 use self::motion::{MotionTracker, MotorTracker};
-use self::report::{expectation_failures, motor_warnings, summarize};
+use self::report::{movable, summarize};
+use self::verdict::{Judge, Run};
+pub use self::verdict::SimCheckHook;
 use crate::colliders::{BodyMass, PartShape};
 use crate::convert::{SCALE, dvec, from_dvec, pose_from_meters, pose_mm, pose_to_meters, vector};
 use crate::drivetrain::{Drivetrain, Load, MOTOR_DAMPING, Motor, limits_si};
 use crate::topology::{Link, Topology};
 use anvil_core::{
-    Assembly, ContactMode, JointDef, JointKind, PartMotionSummary, Pose, PushDef, SimKeyframe,
-    SimResult, SimTestDef, TipSweepEntry,
+    Assembly, ContactMode, ForceSweepEntry, JointDef, JointKind, MotionExpectation,
+    PartMotionSummary, Pose, PushDef, SimKeyframe, SimResult, SimTestDef,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use rapier3d::math::{Pose as RPose, Rotation, Vector};
 use rapier3d::parry::query;
 use rapier3d::prelude::{
@@ -50,11 +53,20 @@ const KEYFRAME_INTERVALS: usize = 45;
 /// Instants at which clearances are evaluated over a test.
 const CLEARANCE_SAMPLES: usize = 40;
 
-/// Tilt beyond which a free-standing part counts as tipped.
-const TIP_TILT_DEG: f32 = 20.0;
+/// Wall-clock limit of a run and the instant at which it is reached.
+type Deadline = Option<(Duration, Instant)>;
 
-/// Runs a physics test and reports motion, stability, clearances, missed expectations and motors that
-/// did not get anywhere.
+/// Settings of [`run_simulation_with_options`].
+#[derive(Default)]
+pub struct SimRunOptions<'a> {
+    /// Longest wall-clock time that the run may take, its force sweep and `check()` included.
+    pub timeout: Option<Duration>,
+    /// Evaluates the `check()` of the test. A test that has one cannot run without it.
+    pub check_hook: Option<SimCheckHook<'a>>,
+}
+
+/// Runs a physics test and reports motion, clearances, failed assertions and motors that did not get
+/// anywhere.
 ///
 /// The test is `override_test` when given, otherwise the assembly's test called `test_name`,
 /// otherwise its first test, otherwise the default test.
@@ -73,26 +85,113 @@ pub fn run_simulation_with_timeout(
     override_test: Option<SimTestDef>,
     timeout: Option<Duration>,
 ) -> Result<SimResult> {
-    let deadline = timeout.map(|limit| (limit, Instant::now() + limit));
+    let options = SimRunOptions {
+        timeout,
+        check_hook: None,
+    };
+    run_simulation_with_options(assembly, test_name, override_test, options)
+}
+
+/// Like [`run_simulation`], with a wall-clock limit and support for tests that have a `check()`.
+///
+/// The status of the result is that of the test itself; every force of a sweep has its own.
+pub fn run_simulation_with_options(
+    assembly: &Assembly,
+    test_name: Option<&str>,
+    override_test: Option<SimTestDef>,
+    options: SimRunOptions<'_>,
+) -> Result<SimResult> {
+    let deadline = options.timeout.map(|limit| (limit, Instant::now() + limit));
     let test = select_test(assembly, test_name, override_test)?;
+    if test.check.is_some() && options.check_hook.is_none() {
+        bail!(
+            "test '{}' has a check() function, which needs a JavaScript check hook to run \
+             (SimRunOptions::check_hook)",
+            test.name
+        );
+    }
     let plan = Arc::new(Plan::new_with_deadline(assembly, test, deadline)?);
     let test = &plan.test;
-    let (steps, dt) = plan.schedule();
+    let params = assembly
+        .params
+        .iter()
+        .map(|p| (p.name.clone(), p.value))
+        .collect();
+    let judge = Judge {
+        params: &params,
+        check_hook: options.check_hook,
+        deadline,
+    };
 
     let mut sim = LiveSim::with_pushes(plan.clone(), &test.pushes)?;
     let profile = tracing::enabled!(tracing::Level::DEBUG);
     if profile {
         sim.world.physics_pipeline.counters.enable();
     }
-    let mut monitor = test
-        .check_interference
-        .then(|| ClearanceMonitor::new(assembly, &plan));
+    // An unused monitor, which every run copies.
+    let watch = if test.check_interference {
+        ClearanceMonitor::new(assembly, &plan)
+    } else {
+        ClearanceMonitor::default()
+    };
+    let mut monitor = watch.clone();
+    let (steps, _) = plan.schedule();
     let keyframe_steps: BTreeSet<usize> = (0..=KEYFRAME_INTERVALS)
         .map(|k| k * steps / KEYFRAME_INTERVALS)
         .collect();
-    let clearance_steps = clearance_steps(steps);
-
     let mut keyframes = Vec::with_capacity(keyframe_steps.len());
+    run_schedule(&mut sim, &mut monitor, deadline, |step, sim| {
+        if keyframe_steps.contains(&step) {
+            keyframes.push(SimKeyframe {
+                time_s: sim.time_s(),
+                poses: sim.current_poses(),
+            });
+        }
+    })?;
+    if profile {
+        log_solver_counters(&sim, steps);
+    }
+
+    let run = Run::finished(&sim, &monitor, None);
+    let (status, failures) = judge.evaluate_run_status(&run)?;
+    let Run {
+        parts: part_summaries,
+        mut warnings,
+        ..
+    } = run;
+    let force_sweep = run_force_sweep(&plan, &watch, &judge, &mut warnings)?;
+    let mut result = SimResult {
+        test_name: test.name.clone(),
+        duration_s: test.duration_s,
+        contact_mode: test.contact_mode,
+        status,
+        diverged: sim.has_diverged(),
+        summary: String::new(),
+        part_summaries,
+        force_sweep,
+        interference_events: Vec::new(),
+        min_observed_clearance_mm: monitor.min_clearance_mm(),
+        warnings,
+        failures,
+        keyframes,
+    };
+    result.summary = summarize(&plan, &result, &monitor);
+    result.interference_events = monitor.events;
+    Ok(result)
+}
+
+/// Takes a simulation from the start of its test to the end, or to where it diverges. Calls
+/// `record` at the start and after every step, and samples clearances now and then.
+fn run_schedule(
+    sim: &mut LiveSim,
+    monitor: &mut ClearanceMonitor,
+    deadline: Deadline,
+    mut record: impl FnMut(usize, &LiveSim),
+) -> Result<()> {
+    let plan = sim.plan.clone();
+    let test = &plan.test;
+    let (steps, dt) = plan.schedule();
+    let clearance_steps = clearance_steps(steps);
     for step in 0..=steps {
         if step > 0 {
             sim.advance_with_deadline(dt, deadline, step, steps)?;
@@ -100,15 +199,8 @@ pub fn run_simulation_with_timeout(
         if sim.has_diverged() {
             break;
         }
-        if keyframe_steps.contains(&step) {
-            keyframes.push(SimKeyframe {
-                time_s: sim.time_s(),
-                poses: sim.current_poses(),
-            });
-        }
-        if let Some(monitor) = &mut monitor
-            && clearance_steps.contains(&step)
-        {
+        record(step, sim);
+        if test.check_interference && clearance_steps.contains(&step) {
             monitor.sample(sim.time_s(), &sim.part_poses());
             if let Some((limit, end)) = deadline
                 && Instant::now() >= end
@@ -124,67 +216,20 @@ pub fn run_simulation_with_timeout(
             }
         }
     }
-    if profile {
-        let active_manifolds: usize = sim
-            .world
-            .narrow_phase
-            .contact_pairs()
-            .flat_map(|pair| pair.manifolds())
-            .filter(|m| !m.points.is_empty())
-            .count();
-        let total_manifolds: usize = sim
-            .world
-            .narrow_phase
-            .contact_pairs()
-            .map(|pair| pair.manifolds().len())
-            .sum();
-        let active_points: usize = sim
-            .world
-            .narrow_phase
-            .contact_pairs()
-            .flat_map(|pair| pair.manifolds())
-            .map(|m| m.points.len())
-            .sum();
-        tracing::debug!(
-            steps,
-            total_manifolds,
-            active_manifolds,
-            active_points,
-            "rapier last-step counters:\n{}",
-            sim.world.physics_pipeline.counters
-        );
-    }
+    Ok(())
+}
 
-    let diverged = sim.has_diverged();
-    let part_summaries = sim.motion_summaries();
-    let tip_sweep = run_tip_sweep(&plan, deadline)?;
-    let monitor = monitor.unwrap_or_default();
-    let tipped = part_summaries.iter().any(|p| p.tipped);
-    let expectation_failures = expectation_failures(&test.expect, &part_summaries);
-    // How far a motor got says nothing about its strength once the motion blew up.
-    let warnings = if diverged {
-        Vec::new()
-    } else {
-        motor_warnings(&sim)
-    };
-    let min_observed_clearance_mm = monitor.min_clearance_mm();
-    let mut result = SimResult {
-        test_name: test.name.clone(),
-        duration_s: test.duration_s,
-        contact_mode: test.contact_mode,
-        passed: !diverged && !tipped && monitor.jams.is_empty() && expectation_failures.is_empty(),
-        summary: String::new(),
-        part_summaries,
-        tip_sweep,
-        interference_events: Vec::new(),
-        min_observed_clearance_mm,
-        warnings,
-        expectation_failures,
-        keyframes,
-    };
-    result.summary = summarize(&plan, &result, &monitor, diverged);
-    result.interference_events = monitor.events;
-    Ok(result)
+fn log_solver_counters(sim: &LiveSim, steps: usize) {
+    let pairs = || sim.world.narrow_phase.contact_pairs();
+    let manifolds = || pairs().flat_map(|pair| pair.manifolds());
+    tracing::debug!(
+        steps,
+        total_manifolds = manifolds().count(),
+        active_manifolds = manifolds().filter(|m| !m.points.is_empty()).count(),
+        active_points = manifolds().map(|m| m.points.len()).sum::<usize>(),
+        "rapier last-step counters:\n{}",
+        sim.world.physics_pipeline.counters
+    );
 }
 
 /// Prepares an interactive simulation of the same test [`run_simulation`] would run.
@@ -287,7 +332,7 @@ struct PartPlan {
     mass: BodyMass,
     friction: f32,
     restitution: f32,
-    can_tip: bool,
+    is_free_standing: bool,
     is_payload: bool,
 }
 
@@ -317,7 +362,7 @@ impl Plan {
     fn new_with_deadline(
         assembly: &Assembly,
         test: SimTestDef,
-        deadline: Option<(Duration, Instant)>,
+        deadline: Deadline,
     ) -> Result<Self> {
         if assembly.parts.is_empty() {
             bail!("the assembly has no parts to simulate");
@@ -336,6 +381,9 @@ impl Plan {
         }
         if let Some(expected) = test.expect.iter().find(|e| !names.contains(&e.part)) {
             bail!("expectation refers to unknown part '{}'", expected.part);
+        }
+        for expected in &test.expect {
+            validate_expectation(expected)?;
         }
         let assembly = &*with_test_overrides(assembly, &test)?;
 
@@ -370,7 +418,7 @@ impl Plan {
                 shape,
                 friction: part.material.friction,
                 restitution: part.material.restitution,
-                can_tip: !part.fixed && topology.can_tip(i),
+                is_free_standing: !part.fixed && topology.is_free_standing(i),
                 is_payload: part.is_payload,
             });
         }
@@ -437,7 +485,7 @@ impl Plan {
         if let Some(push) = self.test.pushes.first() {
             return Some(push.clone());
         }
-        let standing = |i: &usize| self.parts[*i].can_tip;
+        let standing = |i: &usize| self.parts[*i].is_free_standing;
         let target = (0..self.parts.len())
             .filter(standing)
             .find(|&i| self.parts[i].is_payload)
@@ -456,6 +504,36 @@ impl Plan {
             duration_s: 0.5,
         })
     }
+}
+
+/// Rejects an expectation that no motion, or every motion, would meet.
+fn validate_expectation(expected: &MotionExpectation) -> Result<()> {
+    let part = &expected.part;
+    let limits = [
+        ("min_travel_mm", expected.min_travel_mm),
+        ("max_travel_mm", expected.max_travel_mm),
+        ("min_rotation_deg", expected.min_rotation_deg),
+        ("max_rotation_deg", expected.max_rotation_deg),
+        ("max_tilt_deg", expected.max_tilt_deg),
+    ];
+    if limits.iter().all(|(_, limit)| limit.is_none()) {
+        let names = limits.map(|(name, _)| name).join(", ");
+        bail!("expectation for part '{part}' needs at least one limit ({names})");
+    }
+    for (name, limit) in limits {
+        if let Some(limit) = limit.filter(|v| !(v.is_finite() && *v >= 0.0)) {
+            bail!("expectation for part '{part}' needs a {name} of at least 0, got {limit}");
+        }
+    }
+    let [min_travel, max_travel, min_rotation, max_rotation, _] = limits;
+    for pair in [(min_travel, max_travel), (min_rotation, max_rotation)] {
+        if let ((min_name, Some(min)), (max_name, Some(max))) = pair
+            && min > max
+        {
+            bail!("expectation for part '{part}' has {min_name} {min} above {max_name} {max}");
+        }
+    }
+    Ok(())
 }
 
 fn lowest_point_mm(assembly: &Assembly) -> f32 {
@@ -588,10 +666,11 @@ pub struct LiveSim {
     motors: Vec<MotorTracker>,
     /// Pose of every part in meters after the last step that kept all of them finite.
     poses: Vec<RPose>,
+    /// World-space velocities (m/s of the center of mass, and rad/s) that belong to `poses`.
+    linvels: Vec<Vector>,
+    angvels: Vec<Vector>,
     /// Parts temporarily pinned in place by the user during live interaction (cleared on reset).
     pinned_bodies: BTreeSet<usize>,
-    /// Whether any part was poked or dragged since the start or the last reset.
-    poked: bool,
     diverged: bool,
     time_s: f64,
 }
@@ -618,7 +697,8 @@ impl LiveSim {
             trackers: Vec::new(),
             motors: Vec::new(),
             poses: Vec::new(),
-            poked: false,
+            linvels: Vec::new(),
+            angvels: Vec::new(),
             diverged: false,
             pokes: Vec::new(),
             drags: Vec::new(),
@@ -644,7 +724,6 @@ impl LiveSim {
         self.pokes.clear();
         self.drags.clear();
         self.pinned_bodies.clear();
-        self.poked = false;
         self.diverged = false;
         self.time_s = 0.0;
         self.start_tracking();
@@ -685,7 +764,6 @@ impl LiveSim {
             start_s: f64::NEG_INFINITY,
             end_s: f64::INFINITY,
         });
-        self.poked = true;
         true
     }
 
@@ -727,7 +805,6 @@ impl LiveSim {
             stiffness: f64::from(stiffness_n_per_m),
             damping_ratio: f64::from(damping_ratio),
         });
-        self.poked = true;
         true
     }
 
@@ -827,18 +904,11 @@ impl LiveSim {
 
     /// Motion of every part so far, in assembly order.
     pub fn motion_summaries(&self) -> Vec<PartMotionSummary> {
-        self.plan
-            .parts
-            .iter()
-            .zip(&self.trackers)
-            .zip(self.part_poses())
-            .map(|((part, tracker), final_pose)| PartMotionSummary {
-                name: part.name.clone(),
-                max_tilt_deg: tracker.max_tilt_deg,
-                max_displacement_mm: tracker.max_displacement_m / SCALE,
-                total_rotation_deg: tracker.total_rotation_deg(),
-                final_pose,
-                tipped: part.can_tip && (tracker.fell || tracker.max_tilt_deg > TIP_TILT_DEG),
+        let parts = self.plan.parts.iter().zip(&self.trackers).enumerate();
+        parts
+            .map(|(i, (part, tracker))| {
+                let (linvel, angvel) = (self.linvels[i], self.angvels[i]);
+                tracker.summarize(&part.name, &self.poses[i], linvel, angvel)
             })
             .collect()
     }
@@ -866,7 +936,7 @@ impl LiveSim {
     fn advance_with_deadline(
         &mut self,
         dt: f64,
-        deadline: Option<(Duration, Instant)>,
+        deadline: Deadline,
         step: usize,
         total_steps: usize,
     ) -> Result<()> {
@@ -1024,6 +1094,8 @@ impl LiveSim {
             .filter(|link| Motor::of(&self.plan.joints[link.joint]).is_some())
             .map(|link| MotorTracker::new(link, |part| self.plan.parts[part].start))
             .collect();
+        self.linvels = vec![Vector::ZERO; self.bodies.len()];
+        self.angvels = vec![Vector::ZERO; self.bodies.len()];
         self.track();
     }
 
@@ -1038,13 +1110,17 @@ impl LiveSim {
         finite && self.world.quarantine().is_empty()
     }
 
+    /// Records the state of a sound simulation.
     fn track(&mut self) {
         let bodies = self.bodies.iter().map(|&b| &self.world.bodies[b]);
         self.poses = bodies.map(|body| *body.position()).collect();
-        let floor = self.plan.ground_z;
-        let pushed = self.poked || self.pushes.iter().any(|p| p.start_s <= self.time_s);
+        for (i, &handle) in self.bodies.iter().enumerate() {
+            let body = &self.world.bodies[handle];
+            self.linvels[i] = body.linvel();
+            self.angvels[i] = body.angvel();
+        }
         for (tracker, pose) in self.trackers.iter_mut().zip(&self.poses) {
-            tracker.update(pose, floor, pushed);
+            tracker.update(pose);
         }
         for motor in &mut self.motors {
             motor.update(&self.poses);
@@ -1104,7 +1180,7 @@ fn build_world(plan: &Plan) -> World {
             } else if part.fixed {
                 RigidBodyBuilder::fixed()
             } else {
-                // Sleeping would freeze slow creep and pre-tipping motion.
+                // Sleeping would freeze slow creep and the onset of tipping.
                 RigidBodyBuilder::dynamic()
                     .additional_mass_properties(part.mass.to_rapier())
                     .allow_fast_rotation(plan.topology.jointed[i])
@@ -1249,68 +1325,63 @@ fn rapier_joint(plan: &Plan, link: &Link, driven_by_train: bool) -> Option<Gener
 }
 
 // ---------------------------------------------------------------------------------------------
-// Tipping sweep
+// Force sweep
 // ---------------------------------------------------------------------------------------------
 
-fn run_tip_sweep(
+/// Repeats the test with the push of the sweep at every one of its forces and judges each run on its
+/// own. Adds to `warnings` when there is nothing to push.
+fn run_force_sweep(
     plan: &Arc<Plan>,
-    deadline: Option<(Duration, Instant)>,
-) -> Result<Vec<TipSweepEntry>> {
+    watch: &ClearanceMonitor,
+    judge: &Judge<'_>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<ForceSweepEntry>> {
     let forces = plan.test.sweep_forces_n.as_deref().unwrap_or_default();
     if forces.is_empty() {
         return Ok(Vec::new());
     }
     let Some(push) = plan.sweep_push() else {
-        tracing::warn!("tipping sweep skipped: no free-standing part to push");
+        warnings.push(
+            "force sweep skipped: the test has no pushes and no free-standing part to push".into(),
+        );
         return Ok(Vec::new());
     };
-    let (steps, dt) = plan.schedule();
-    forces
-        .iter()
-        .map(|&force_n| {
-            let mut pushes = plan.test.pushes.clone();
-            let scaled = PushDef {
-                force_n,
-                ..push.clone()
-            };
-            match pushes.first_mut() {
-                Some(first) => *first = scaled,
-                None => pushes.push(scaled),
-            }
-            let mut sim = LiveSim::with_pushes(plan.clone(), &pushes)?;
-            for _ in 0..steps {
-                if let Some((limit, end)) = deadline
-                    && Instant::now() >= end
-                {
-                    bail!(
-                        "simulation '{}' timed out after {:.1} s during tipping sweep ({force_n:.1} N); \
-                         raise timeout_s or test fewer sweep forces",
-                        plan.test.name,
-                        limit.as_secs_f32()
-                    );
-                }
-                sim.advance(dt);
-                if sim.has_diverged() {
-                    break;
-                }
-            }
-            let standing: Vec<PartMotionSummary> = sim
-                .motion_summaries()
-                .into_iter()
-                .zip(&plan.parts)
-                .filter(|(_, part)| part.can_tip)
-                .map(|(summary, _)| summary)
-                .collect();
-            Ok(TipSweepEntry {
-                force_n,
-                // A run that blew up never showed that the parts can take the push.
-                tipped: sim.has_diverged() || standing.iter().any(|p| p.tipped),
-                max_tilt_deg: standing.iter().map(|p| p.max_tilt_deg).fold(0.0, f32::max),
-                max_displacement_mm: standing
-                    .iter()
-                    .map(|p| p.max_displacement_mm)
-                    .fold(0.0, f32::max),
-            })
-        })
-        .collect()
+    let sweep = forces.iter().map(|&force_n| {
+        let mut pushes = plan.test.pushes.clone();
+        let scaled = PushDef {
+            force_n,
+            ..push.clone()
+        };
+        match pushes.first_mut() {
+            Some(first) => *first = scaled,
+            None => pushes.push(scaled),
+        }
+        run_sweep_force(plan, watch.clone(), judge, &pushes, force_n)
+            .map_err(|error| anyhow!("force sweep at {force_n} N: {error:#}"))
+    });
+    sweep.collect()
+}
+
+fn run_sweep_force(
+    plan: &Arc<Plan>,
+    mut monitor: ClearanceMonitor,
+    judge: &Judge<'_>,
+    pushes: &[PushDef],
+    force_n: f32,
+) -> Result<ForceSweepEntry> {
+    let mut sim = LiveSim::with_pushes(plan.clone(), pushes)?;
+    run_schedule(&mut sim, &mut monitor, judge.deadline, |_, _| {})?;
+    let run = Run::finished(&sim, &monitor, Some(force_n));
+    let (status, failures) = judge.evaluate_run_status(&run)?;
+    let largest = |value: fn(&PartMotionSummary) -> f32| {
+        movable(plan, &run.parts).map(value).fold(0.0, f32::max)
+    };
+    Ok(ForceSweepEntry {
+        force_n,
+        status,
+        diverged: sim.has_diverged(),
+        max_tilt_deg: largest(|p| p.max_tilt_deg),
+        max_displacement_mm: largest(|p| p.max_displacement_mm),
+        failures,
+    })
 }

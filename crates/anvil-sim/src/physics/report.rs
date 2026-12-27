@@ -6,13 +6,27 @@ use super::{LiveSim, Plan};
 use crate::convert::SCALE;
 use crate::measure::{TOUCHING_MM, is_tight};
 use anvil_core::{
-    ContactMode, JointDef, JointKind, MotionExpectation, PartMotionSummary, SimResult,
+    ContactMode, ForceSweepEntry, JointDef, JointKind, MotionExpectation, PartMotionSummary,
+    SimResult, SimStatus,
 };
 use std::collections::HashSet;
 
 /// Turn and travel below which a part is considered to have stayed where it was.
 const STILL_DEG: f32 = 0.5;
 const STILL_MM: f32 = 0.1;
+
+/// Describes every pair of parts that jammed.
+pub(super) fn jam_failures(monitor: &ClearanceMonitor) -> Vec<String> {
+    let names = &monitor.names;
+    let jams = monitor.jams.iter();
+    jams.map(|(&(a, b), jam)| {
+        format!(
+            "interference jam between '{}' and '{}' ({:.2} mm overlap at {:.2} s)",
+            names[a], names[b], jam.depth_mm, jam.time_s
+        )
+    })
+    .collect()
+}
 
 /// Describes every limit that a part's motion missed.
 pub(super) fn expectation_failures(
@@ -97,12 +111,7 @@ fn motor_warning(joint: &JointDef, motor: &MotorTracker, time_s: f32) -> Option<
 }
 
 /// One line that tells how the test went. The events of `result` are not needed for it.
-pub(super) fn summarize(
-    plan: &Plan,
-    result: &SimResult,
-    monitor: &ClearanceMonitor,
-    diverged: bool,
-) -> String {
+pub(super) fn summarize(plan: &Plan, result: &SimResult, monitor: &ClearanceMonitor) -> String {
     let test = &plan.test;
     let mode = match test.contact_mode {
         ContactMode::Hybrid => "hybrid",
@@ -111,47 +120,82 @@ pub(super) fn summarize(
     };
     let mut lines = vec![format!(
         "{} '{}' ({:.2} s, {mode})",
-        if result.passed { "PASS" } else { "FAIL" },
+        result.status.label(),
         test.name,
         test.duration_s
     )];
-    if diverged {
-        lines.push("the simulation became unstable and was stopped early".into());
-    }
-    lines.extend(result.expectation_failures.iter().cloned());
-    lines.extend(describe_stability(plan, &result.part_summaries));
+    lines.extend(result.failures.iter().cloned());
+    lines.extend(describe_motion(plan, &result.part_summaries));
     lines.extend(describe_mechanism(plan, &result.part_summaries));
-    lines.extend(describe_clearances(test.min_clearance_mm, monitor));
-
-    let sweep = result.tip_sweep.iter();
-    if let Some(first) = sweep
-        .clone()
-        .filter(|e| e.tipped)
-        .min_by(|a, b| a.force_n.total_cmp(&b.force_n))
-    {
-        lines.push(format!("push sweep: tips at {} N", first.force_n));
-    } else if let Some(last) = sweep.max_by(|a, b| a.force_n.total_cmp(&b.force_n)) {
-        lines.push(format!("push sweep: stable up to {} N", last.force_n));
+    if result.diverged {
+        // The failures of a diverged run name the divergence alone.
+        lines.extend(jam_failures(monitor));
     }
+    lines.extend(describe_clearances(test.min_clearance_mm, monitor));
+    lines.extend(describe_sweep(&result.force_sweep));
     lines.extend(result.warnings.iter().map(|w| format!("warning: {w}")));
     lines.join("; ")
 }
 
-/// Whether the free-standing parts, if there are any, stayed up.
-fn describe_stability(plan: &Plan, parts: &[PartMotionSummary]) -> Option<String> {
-    let tipped: Vec<String> = parts
-        .iter()
-        .filter(|p| p.tipped)
-        .map(|p| format!("{} (tilt {:.0}°)", p.name, p.max_tilt_deg))
-        .collect();
-    if !tipped.is_empty() {
-        return Some(format!("tipped or fell: {}", tipped.join(", ")));
-    }
-    let standing = std::iter::zip(&plan.parts, parts).filter(|(plan, _)| plan.can_tip);
-    let (_, p) = standing.max_by(|a, b| a.1.max_tilt_deg.total_cmp(&b.1.max_tilt_deg))?;
+/// The largest tilt and displacement among the parts that can move, if there are any.
+fn describe_motion(plan: &Plan, parts: &[PartMotionSummary]) -> Option<String> {
+    let largest = |value: fn(&PartMotionSummary) -> f32| {
+        movable(plan, parts).max_by(|a, b| value(a).total_cmp(&value(b)))
+    };
+    let tilted = largest(|p| p.max_tilt_deg)?;
+    let moved = largest(|p| p.max_displacement_mm)?;
     Some(format!(
-        "free-standing parts stayed up (largest tilt {:.1}° on {})",
-        p.max_tilt_deg, p.name
+        "largest tilt {:.1}° ({}), largest displacement {:.1} mm ({})",
+        tilted.max_tilt_deg, tilted.name, moved.max_displacement_mm, moved.name
+    ))
+}
+
+/// The parts that are not fixed in place.
+pub(super) fn movable<'a>(
+    plan: &'a Plan,
+    parts: &'a [PartMotionSummary],
+) -> impl Iterator<Item = &'a PartMotionSummary> {
+    std::iter::zip(&plan.parts, parts)
+        .filter(|(part, _)| !part.fixed)
+        .map(|(_, summary)| summary)
+}
+
+/// Forces grouped by outcome, or the range of motion when nothing was asserted about it.
+fn describe_sweep(sweep: &[ForceSweepEntry]) -> Option<String> {
+    if sweep.is_empty() {
+        return None;
+    }
+    if sweep.iter().all(|e| e.status == SimStatus::Completed) {
+        let range = |value: fn(&ForceSweepEntry) -> f32| {
+            let values = sweep.iter().map(value);
+            values.fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), v| {
+                (low.min(v), high.max(v))
+            })
+        };
+        let (weakest, strongest) = range(|e| e.force_n);
+        let (least_tilt, most_tilt) = range(|e| e.max_tilt_deg);
+        let (least_travel, most_travel) = range(|e| e.max_displacement_mm);
+        return Some(format!(
+            "force sweep: {weakest} to {strongest} N gave tilts of {least_tilt:.1} to \
+             {most_tilt:.1}° and displacements of {least_travel:.1} to {most_travel:.1} mm"
+        ));
+    }
+    let outcomes = [
+        (SimStatus::Passed, "passed"),
+        (SimStatus::Completed, "completed"),
+        (SimStatus::Failed, "failed"),
+    ];
+    let groups = outcomes.iter().filter_map(|&(status, verb)| {
+        let forces: Vec<String> = sweep
+            .iter()
+            .filter(|e| e.status == status)
+            .map(|e| e.force_n.to_string())
+            .collect();
+        (!forces.is_empty()).then(|| format!("{verb} at {} N", forces.join(", ")))
+    });
+    Some(format!(
+        "force sweep: {}",
+        groups.collect::<Vec<_>>().join("; ")
     ))
 }
 
@@ -164,7 +208,9 @@ fn describe_mechanism(plan: &Plan, parts: &[PartMotionSummary]) -> Option<String
         .iter()
         .enumerate()
         .filter(|&(i, _)| {
-            topology.jointed[i] && !plan.parts[i].can_tip && groups.insert(topology.group_of[i])
+            topology.jointed[i]
+                && !plan.parts[i].is_free_standing
+                && groups.insert(topology.group_of[i])
         })
         .map(|(_, p)| {
             if p.total_rotation_deg >= STILL_DEG {
@@ -186,14 +232,7 @@ fn describe_mechanism(plan: &Plan, parts: &[PartMotionSummary]) -> Option<String
 
 fn describe_clearances(min_clearance_mm: f32, monitor: &ClearanceMonitor) -> Vec<String> {
     let between = |c: &Closest| format!("{} and {}", monitor.names[c.a], monitor.names[c.b]);
-    let mut lines: Vec<String> = monitor
-        .jams
-        .iter()
-        .map(|(&(a, b), &distance)| {
-            let names = between(&Closest { distance, a, b });
-            format!("{names} overlap by up to {:.2} mm", -distance)
-        })
-        .collect();
+    let mut lines = Vec::new();
     if let Some(teeth) = &monitor.closest_teeth {
         lines.push(if teeth.distance < -TOUCHING_MM {
             let depth = -teeth.distance;

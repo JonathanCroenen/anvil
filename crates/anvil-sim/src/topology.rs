@@ -124,9 +124,9 @@ impl Topology {
         })
     }
 
-    /// Whether the part stands on its own, so that tilting means falling over: its tree is not
-    /// anchored to the world and no hinge above it is meant to rotate.
-    pub fn can_tip(&self, part: usize) -> bool {
+    /// Whether the part stands on its own rather than being guided: its tree is not anchored to the
+    /// world and no hinge above it is meant to rotate.
+    pub fn is_free_standing(&self, part: usize) -> bool {
         let group = self.group_of[part];
         self.root(group) != self.world_group
             && self.path(group).iter().all(|up| {

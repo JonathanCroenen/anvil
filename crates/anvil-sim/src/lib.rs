@@ -19,8 +19,8 @@ mod test_meshes;
 
 pub use measure::{check_clearances, measure_between_parts};
 pub use physics::{
-    LiveSim, run_live_stepper, run_live_stepper_with_motors, run_simulation,
-    run_simulation_with_timeout,
+    LiveSim, SimCheckHook, SimRunOptions, run_live_stepper, run_live_stepper_with_motors,
+    run_simulation, run_simulation_with_options, run_simulation_with_timeout,
 };
 pub use printability::{
     analyze_printability, analyze_printability_with_poses, compute_optimal_print_layout,
