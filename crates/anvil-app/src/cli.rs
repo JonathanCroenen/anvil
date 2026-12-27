@@ -349,21 +349,38 @@ pub struct ExportArgs {
 pub struct StressArgs {
     /// Path to the `.js` CAD script.
     pub file: PathBuf,
-    /// Name of the part to analyze.
+    /// Name of a declared `.stress()` load case in the script.
     #[arg(long)]
-    pub part: String,
-    /// Force on the part `X,Y,Z` in N, in world directions.
-    #[arg(long, value_name = "X,Y,Z", allow_hyphen_values = true, value_parser = parse_vec3)]
-    pub force: [f32; 3],
+    pub case: Option<String>,
+    /// Name of the part to analyze (required unless `--case` is provided).
+    #[arg(long, required_unless_present = "case")]
+    pub part: Option<String>,
+    /// Force on the part `X,Y,Z` in N, in world directions (required unless `--case` is provided).
+    #[arg(
+        long,
+        value_name = "X,Y,Z",
+        allow_hyphen_values = true,
+        value_parser = parse_vec3,
+        required_unless_present = "case"
+    )]
+    pub force: Option<[f32; 3]>,
     /// Where the force acts `X,Y,Z` in world mm (defaults to the end opposite the support).
     #[arg(long, value_name = "X,Y,Z", allow_hyphen_values = true, value_parser = parse_vec3)]
     pub point: Option<[f32; 3]>,
-    /// Where the part is held.
-    #[arg(long, value_enum, default_value_t = CliSupport::Auto)]
-    pub support: CliSupport,
+    /// Where the part is held (defaults to the case's support, or `auto`).
+    #[arg(long, value_enum)]
+    pub support: Option<CliSupport>,
+    /// FDM print-bed up vector `X,Y,Z` in world coordinates (overrides the part's `print_up`).
+    #[arg(
+        long,
+        value_name = "X,Y,Z",
+        allow_hyphen_values = true,
+        value_parser = parse_nonzero_vec3
+    )]
+    pub layer_normal: Option<[f32; 3]>,
     /// Solver & heatmap display mesh resolution (`fast`, `standard`, or `fine`).
-    #[arg(long, value_enum, default_value_t = CliStressResolution::Standard)]
-    pub resolution: CliStressResolution,
+    #[arg(long, value_enum)]
+    pub resolution: Option<CliStressResolution>,
     /// Render the assembly to this PNG file, with the part colored by stress.
     #[arg(long, value_name = "HEATMAP.png")]
     pub out: Option<PathBuf>,
@@ -444,6 +461,15 @@ fn parse_vec3(raw: &str) -> Result<[f32; 3], String> {
     numbers.try_into().map_err(|_| invalid())
 }
 
+fn parse_nonzero_vec3(raw: &str) -> Result<[f32; 3], String> {
+    let v = parse_vec3(raw)?;
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if !(len.is_finite() && len > 1e-6) {
+        return Err(format!("expected a non-zero vector `X,Y,Z`, got `{raw}`"));
+    }
+    Ok([v[0] / len, v[1] / len, v[2] / len])
+}
+
 fn parse_finite(raw: &str) -> Result<f32, String> {
     raw.trim()
         .parse()
@@ -475,10 +501,14 @@ pub fn build_param_overrides(pairs: &[(String, f64)]) -> ParamOverrides {
 }
 
 pub fn load_and_evaluate(file: &Path, params: &[(String, f64)]) -> Result<Assembly> {
+    let overrides = build_param_overrides(params);
+    load_and_evaluate_overrides(file, &overrides)
+}
+
+fn load_and_evaluate_overrides(file: &Path, overrides: &ParamOverrides) -> Result<Assembly> {
     let script = std::fs::read_to_string(file)
         .with_context(|| format!("failed reading script {}", file.display()))?;
-    let overrides = build_param_overrides(params);
-    let assembly = anvil_cad::evaluate_script(&script, &overrides)
+    let assembly = anvil_cad::evaluate_script(&script, overrides)
         .with_context(|| format!("failed evaluating script {}", file.display()))?;
     let known: Vec<&str> = assembly.params.iter().map(|p| p.name.as_str()).collect();
     if let Some(name) = overrides.keys().find(|name| !known.contains(&name.as_str())) {
@@ -582,18 +612,29 @@ pub fn write_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
 }
 
 pub fn run_sim(args: &SimArgs) -> Result<SimResult> {
-    let assembly = load_and_evaluate(&args.file, &args.params)?;
+    let mut assembly = load_and_evaluate(&args.file, &args.params)?;
+    let selected_test = match args.test.as_deref() {
+        Some(name) => Some(assembly.test_by_name(name).cloned().with_context(|| {
+            let known: Vec<&str> = assembly.tests.iter().map(|t| t.name.as_str()).collect();
+            format!("no test named '{name}' (available: {known:?})")
+        })?),
+        None => assembly.tests.first().cloned(),
+    };
+    if let Some(test) = &selected_test
+        && !test.params.is_empty()
+    {
+        let mut merged = test.params.clone();
+        merged.extend(args.params.iter().cloned());
+        if !assembly.params_match(&merged) {
+            assembly = load_and_evaluate_overrides(&args.file, &merged)?;
+        }
+    }
     let override_test = if let Some(mode) = args.mode {
         let mut test = match args.test.as_deref() {
-            Some(name) => assembly
-                .tests
-                .iter()
-                .find(|t| t.name == name)
-                .cloned()
-                .with_context(|| {
-                    let known: Vec<&str> = assembly.tests.iter().map(|t| t.name.as_str()).collect();
-                    format!("no test named '{name}' (available: {known:?})")
-                })?,
+            Some(name) => assembly.test_by_name(name).cloned().with_context(|| {
+                let known: Vec<&str> = assembly.tests.iter().map(|t| t.name.as_str()).collect();
+                format!("no test named '{name}' (available: {known:?})")
+            })?,
             None => assembly.tests.first().cloned().unwrap_or_default(),
         };
         test.contact_mode = mode.into();
@@ -664,14 +705,76 @@ pub struct StressOutput {
 }
 
 pub fn run_stress(args: &StressArgs) -> Result<StressOutput> {
-    let assembly = load_and_evaluate(&args.file, &args.params)?;
-    let load = LoadCase {
-        part: args.part.clone(),
-        force_n: args.force,
-        point_mm: args.point,
-        support: args.support.into(),
-        layer_normal: None,
-        resolution: args.resolution.into(),
+    let mut assembly = load_and_evaluate(&args.file, &args.params)?;
+    let load = if let Some(case_name) = args.case.as_deref() {
+        let initial_case = assembly
+            .stress_case_by_name(case_name)
+            .cloned()
+            .with_context(|| {
+                let known: Vec<&str> = assembly
+                    .stress_cases
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect();
+                format!("no stress case named '{case_name}' (available: {known:?})")
+            })?;
+        let case = if !initial_case.params.is_empty() {
+            let mut merged = initial_case.params.clone();
+            merged.extend(args.params.iter().cloned());
+            if !assembly.params_match(&merged) {
+                assembly = load_and_evaluate_overrides(&args.file, &merged)?;
+                assembly
+                    .stress_case_by_name(case_name)
+                    .cloned()
+                    .with_context(|| {
+                        format!(
+                            "stress case '{case_name}' was not present after applying case params"
+                        )
+                    })?
+            } else {
+                initial_case
+            }
+        } else {
+            initial_case
+        };
+        let mut load = case.load;
+        if let Some(part) = &args.part {
+            load.part = part.clone();
+        }
+        if let Some(force) = args.force {
+            load.force_n = force;
+        }
+        if let Some(point) = args.point {
+            load.point_mm = Some(point);
+        }
+        if let Some(support) = args.support {
+            load.support = support.into();
+        }
+        if let Some(layer_normal) = args.layer_normal {
+            load.layer_normal = Some(layer_normal);
+        }
+        if let Some(resolution) = args.resolution {
+            load.resolution = resolution.into();
+        }
+        load
+    } else {
+        let part = args
+            .part
+            .clone()
+            .context("missing required `--part` (or pass `--case <NAME>`)")?;
+        let force_n = args
+            .force
+            .context("missing required `--force` (or pass `--case <NAME>`)")?;
+        LoadCase {
+            part,
+            force_n,
+            point_mm: args.point,
+            support: args.support.map_or(SupportMode::Auto, Into::into),
+            layer_normal: args.layer_normal,
+            resolution: args
+                .resolution
+                .map_or(StressResolution::Standard, Into::into),
+        }
     };
     let analysis = anvil_sim::analyze_stress(&assembly, &load)?;
     let heatmap_bytes = match &args.out {
@@ -1103,6 +1206,8 @@ mod tests {
             "-4, 0, 30",
             "--support",
             "min_x",
+            "--layer-normal",
+            "0,3,4",
             "--out",
             "heat.png",
             "--view",
@@ -1115,14 +1220,38 @@ mod tests {
         .unwrap();
         match cli.command {
             Some(Commands::Stress(args)) => {
-                assert_eq!(args.part, "stand");
-                assert_eq!(args.force, [-1.5, -10.0, 0.0]);
+                assert!(args.case.is_none());
+                assert_eq!(args.part.as_deref(), Some("stand"));
+                assert_eq!(args.force, Some([-1.5, -10.0, 0.0]));
                 assert_eq!(args.point, Some([-4.0, 0.0, 30.0]));
-                assert_eq!(args.support, CliSupport::MinX);
+                assert_eq!(args.support, Some(CliSupport::MinX));
+                let ln = args.layer_normal.expect("layer_normal");
+                assert!((ln[0]).abs() < 1e-5 && (ln[1] - 0.6).abs() < 1e-5 && (ln[2] - 0.8).abs() < 1e-5);
                 assert_eq!(args.out.as_deref(), Some(Path::new("heat.png")));
                 assert_eq!(args.view, CliView::Right);
                 assert!(args.orthographic && args.json);
                 assert_eq!(args.params, vec![("width".into(), 80.0)]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // stress with --case omits --part and --force
+        let cli = Cli::try_parse_from([
+            "anvil",
+            "stress",
+            "stand.js",
+            "--case",
+            "loaded",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Stress(args)) => {
+                assert_eq!(args.case.as_deref(), Some("loaded"));
+                assert!(args.part.is_none());
+                assert!(args.force.is_none());
+                assert!(args.support.is_none());
+                assert!(args.resolution.is_none());
+                assert!(args.layer_normal.is_none());
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -1671,12 +1800,13 @@ mod tests {
             ("max_z", SupportMode::MaxZ),
         ] {
             let args = ["a.js", "--part", "p", "--force", "0,0,-1", "--support", name];
-            let support = stress_args(&args).unwrap().support;
+            let support = stress_args(&args).unwrap().support.unwrap();
             assert_eq!(SupportMode::from(support), mode, "{name}");
         }
         let defaults = stress_args(&["a.js", "--part", "p", "--force", "0,0,-1"]).unwrap();
-        assert_eq!(defaults.support, CliSupport::Auto);
-        assert_eq!(defaults.resolution, CliStressResolution::Standard);
+        assert_eq!(defaults.support, None);
+        assert_eq!(defaults.resolution, None);
+        assert_eq!(defaults.layer_normal, None);
         assert_eq!(defaults.view, CliView::Iso);
         assert!(defaults.point.is_none() && defaults.out.is_none());
 
@@ -1694,7 +1824,7 @@ mod tests {
                 "--resolution",
                 name,
             ];
-            let parsed = stress_args(&args).unwrap().resolution;
+            let parsed = stress_args(&args).unwrap().resolution.unwrap();
             assert_eq!(StressResolution::from(parsed), res, "{name}");
         }
         assert!(
@@ -1704,6 +1834,11 @@ mod tests {
 
         assert!(stress_args(&["a.js", "--part", "p"]).is_err());
         assert!(stress_args(&["a.js", "--force", "0,0,-1"]).is_err());
+        assert!(stress_args(&["a.js", "--case", "c"]).is_ok());
+        assert!(
+            stress_args(&["a.js", "--part", "p", "--force", "0,0,-1", "--layer-normal", "0,0,0"])
+                .is_err()
+        );
         for vector in ["", "1", "1,2", "1,2,3,4", "1,x,3", "1,,3", "NaN,0,0", "0,inf,0"] {
             let error = stress_args(&["a.js", "--part", "p", "--force", vector]).unwrap_err();
             assert!(error.contains("--force"), "{vector}: {error}");
@@ -1712,6 +1847,74 @@ mod tests {
             let error = stress_args(&args).unwrap_err();
             assert!(error.contains("--point"), "{vector}: {error}");
         }
+    }
+
+    #[test]
+    fn stress_case_stages_params_and_supports_overrides() {
+        let dir = temp_dir("stress_case");
+        let file = dir.join("staged_beam.js");
+        let script = r#"
+            const len = param("len", 40, { min: 20, max: 200 });
+            assembly("staged")
+              .part("beam", box(len, 10, 10), { material: "PLA", infill: 1.0 })
+              .stress("short_load", {
+                part: "beam",
+                force_n: [0, 0, -5],
+                support: "min_x",
+                point_mm: [len, 5, 5],
+                layer_normal: [0, 1, 0],
+              })
+              .stress("extended_load", {
+                part: "beam",
+                force_n: [0, 0, -5],
+                support: "min_x",
+                point_mm: [len, 5, 5],
+                layer_normal: [0, 1, 0],
+                params: { len: 120 },
+              });
+        "#;
+        std::fs::write(&file, script).unwrap();
+        let path = file.to_str().unwrap();
+
+        let short = run_stress(&stress_args(&[path, "--case", "short_load"]).unwrap()).unwrap();
+        assert_eq!(short.report.part, "beam");
+        assert!((short.report.load_point_mm[0] - 40.0).abs() < 1e-2);
+
+        // Running `--case extended_load` re-evaluates with `len=120`, tripling the cantilever
+        // lever arm and bending stress relative to the 40 mm default.
+        let extended =
+            run_stress(&stress_args(&[path, "--case", "extended_load"]).unwrap()).unwrap();
+        assert!((extended.report.load_point_mm[0] - 120.0).abs() < 1e-2);
+        let ratio = extended.report.max_stress_mpa / short.report.max_stress_mpa;
+        assert!((ratio - 3.0).abs() < 0.2, "ratio={ratio}");
+
+        // Explicit CLI flags override the case's force/layer_normal/param cleanly.
+        let doubled_force = run_stress(
+            &stress_args(&[
+                path,
+                "--case",
+                "short_load",
+                "--force",
+                "0,0,-10",
+                "--layer-normal",
+                "1,0,0",
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(doubled_force.report.force_n, [0.0, 0.0, -10.0]);
+        assert!(
+            (doubled_force.report.max_stress_mpa / short.report.max_stress_mpa - 2.0).abs() < 0.1
+        );
+
+        // Unknown case name reports available cases.
+        let err = format!(
+            "{:#}",
+            run_stress(&stress_args(&[path, "--case", "missing"]).unwrap()).unwrap_err()
+        );
+        assert!(err.contains("missing") && err.contains("extended_load"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use super::{AnvilApp, WorkspaceMode};
 use crate::overlay::StressOverlay;
-use anvil_core::{LoadCase, StressAnalysis, StressResolution, SupportMode};
+use anvil_core::{LoadCase, ParamOverrides, StressAnalysis, StressResolution, SupportMode};
 use glam::Vec3;
 use std::collections::BTreeMap;
 
@@ -38,6 +38,7 @@ pub struct StressInputs {
     pub force_n: [f32; 3],
     pub point_mm: Option<[f32; 3]>,
     pub support: SupportMode,
+    pub layer_normal: Option<[f32; 3]>,
     pub resolution: StressResolution,
     pub design_gen: u64,
 }
@@ -63,6 +64,7 @@ pub struct CuratedStressItem {
     pub ghost_parts: Vec<String>,
     pub hide_parts: Vec<String>,
     pub load: LoadCase,
+    pub params: ParamOverrides,
     pub precomputed: Option<StressAnalysis>,
 }
 
@@ -83,6 +85,7 @@ impl AnvilApp {
             force_n: self.stress_force_n,
             point_mm: self.stress_point_mm,
             support: self.stress_support,
+            layer_normal: self.stress_layer_normal,
             resolution: self.stress_resolution,
             design_gen: self.design_gen,
         })
@@ -99,6 +102,7 @@ impl AnvilApp {
                 ghost_parts: entry.ghost_parts.clone(),
                 hide_parts: entry.hide_parts.clone(),
                 load: entry.load.clone(),
+                params: ParamOverrides::new(),
                 precomputed: Some(entry.analysis.clone()),
             });
         }
@@ -112,6 +116,7 @@ impl AnvilApp {
                 ghost_parts: case.ghost_parts.clone(),
                 hide_parts: case.hide_parts.clone(),
                 load,
+                params: case.params.clone(),
                 precomputed: None,
             });
         }
@@ -134,6 +139,7 @@ impl AnvilApp {
                     layer_normal: None,
                     resolution: self.stress_resolution,
                 },
+                params: ParamOverrides::new(),
                 precomputed: None,
             });
         }
@@ -142,6 +148,10 @@ impl AnvilApp {
 
     /// Ensures Stress mode always displays a ready, up-to-date curated FEA heatmap immediately.
     pub(crate) fn ensure_curated_stress_ready(&mut self) {
+        self.ensure_curated_stress_ready_with_staging(true);
+    }
+
+    pub(crate) fn ensure_curated_stress_ready_with_staging(&mut self, stage_params: bool) {
         let items = self.curated_stress_items();
         if items.is_empty() {
             self.stress_run = None;
@@ -157,7 +167,7 @@ impl AnvilApp {
             return;
         }
         let idx = self.selected_stress_idx.min(items.len() - 1);
-        self.select_curated_stress(idx);
+        self.select_curated_stress_inner(idx, stage_params);
     }
 
     /// Updates the stress analysis resolution and immediately refreshes the active stress view.
@@ -182,17 +192,50 @@ impl AnvilApp {
         }
     }
 
-    /// Activates curated stress item `idx`, computing its FEA analysis if not precomputed.
+    /// Activates curated stress item `idx`, staging any declared case `params` and computing FEA
+    /// if not precomputed.
     pub(crate) fn select_curated_stress(&mut self, idx: usize) {
+        self.select_curated_stress_inner(idx, true);
+    }
+
+    fn select_curated_stress_inner(&mut self, idx: usize, stage_params: bool) {
         let items = self.curated_stress_items();
         let Some(mut item) = items.get(idx).cloned() else {
             return;
         };
-        self.selected_stress_idx = idx;
+
+        let mut target_idx = idx;
+        if stage_params
+            && !self.staging_case_params
+            && !item.from_agent
+            && !item.params.is_empty()
+            && !self.assembly.params_match(&item.params)
+        {
+            let script_case_idx = idx.saturating_sub(self.agent_stress_results.len());
+            let case_params = item.params.clone();
+            self.selected_stress_idx = script_case_idx;
+            if let Err(err) = self.stage_case_params(&case_params) {
+                self.stress_run = None;
+                self.stress_error = Some(err);
+                self.sync_stress_heatmap();
+                return;
+            }
+            let refreshed = self.curated_stress_items();
+            let Some(updated_item) = refreshed.get(script_case_idx).cloned() else {
+                self.stress_run = None;
+                self.sync_stress_heatmap();
+                return;
+            };
+            target_idx = script_case_idx;
+            item = updated_item;
+        }
+
+        self.selected_stress_idx = target_idx;
         self.stress_part_choice = Some(item.load.part.clone());
         self.stress_force_n = item.load.force_n;
         self.stress_point_mm = item.load.point_mm;
         self.stress_support = item.load.support;
+        self.stress_layer_normal = item.load.layer_normal;
         self.show_stress_heatmap = true;
         self.stress_part_opacity.clear();
 
@@ -206,6 +249,7 @@ impl AnvilApp {
             force_n: item.load.force_n,
             point_mm: item.load.point_mm,
             support: item.load.support,
+            layer_normal: item.load.layer_normal,
             resolution: self.stress_resolution,
             design_gen: self.design_gen,
         };
@@ -253,7 +297,7 @@ impl AnvilApp {
             force_n: inputs.force_n,
             point_mm: inputs.point_mm,
             support: inputs.support,
-            layer_normal: None,
+            layer_normal: inputs.layer_normal,
             resolution: inputs.resolution,
         };
         match anvil_sim::analyze_stress(&self.assembly, &load) {
@@ -382,11 +426,12 @@ impl AnvilApp {
         if switched {
             self.stress_part_choice = None;
             self.stress_point_mm = None;
+            self.stress_layer_normal = None;
             self.selected_stress_idx = 0;
             self.stress_part_opacity.clear();
         }
-        if self.mode == WorkspaceMode::Stress {
-            self.ensure_curated_stress_ready();
+        if self.mode == WorkspaceMode::Stress && !self.staging_case_params {
+            self.ensure_curated_stress_ready_with_staging(switched);
         } else {
             self.sync_stress_heatmap();
         }

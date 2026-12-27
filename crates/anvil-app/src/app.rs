@@ -249,12 +249,14 @@ pub struct AnvilApp {
     pub(crate) stress_force_n: [f32; 3],
     pub(crate) stress_point_mm: Option<[f32; 3]>,
     pub(crate) stress_support: SupportMode,
+    pub(crate) stress_layer_normal: Option<[f32; 3]>,
     pub(crate) stress_resolution: StressResolution,
     pub(crate) show_stress_heatmap: bool,
     pub(crate) stress_context_style: StressContextStyle,
     pub(crate) stress_part_opacity: BTreeMap<String, f32>,
     pub(crate) stress_run: Option<StressRun>,
     pub(crate) stress_error: Option<String>,
+    staging_case_params: bool,
 
     // Assembly mode state
     pub(crate) build_step: usize,
@@ -390,6 +392,7 @@ impl AnvilApp {
         camera.fit_bounds(&bundle.assembly.bounds());
 
         let initial_offset = Self::default_section_offset(&bundle.assembly, SectionAxis::Z);
+        let initial_test_idx = preferred_interactive_test_idx(&bundle.assembly);
         let render_options = RenderOptions {
             show_gizmo: false,
             ..RenderOptions::default()
@@ -439,7 +442,7 @@ impl AnvilApp {
             last_mcp_event: None,
             last_mcp_update: None,
 
-            selected_test_idx: 0,
+            selected_test_idx: initial_test_idx,
             user_selected_test: false,
             contact_mode_override: None,
             sim_dt_override: None,
@@ -473,12 +476,14 @@ impl AnvilApp {
             stress_force_n: [0.0, -10.0, 0.0],
             stress_point_mm: None,
             stress_support: SupportMode::Auto,
+            stress_layer_normal: None,
             stress_resolution: StressResolution::Standard,
             show_stress_heatmap: true,
             stress_context_style: StressContextStyle::Ghost,
             stress_part_opacity: BTreeMap::new(),
             stress_run: None,
             stress_error: None,
+            staging_case_params: false,
 
             build_step: 0,
             assembly_anim_t: 1.0,
@@ -537,21 +542,16 @@ impl AnvilApp {
             self.assembly_autoplay = false;
         }
 
-        if next_mode == WorkspaceMode::Physics
-            && !self.user_selected_test
-            && self
-                .assembly
-                .tests
-                .get(self.selected_test_idx)
-                .is_some_and(|t| !t.gravity)
-            && let Some(gravity_idx) = self.assembly.tests.iter().position(|t| t.gravity)
-        {
-            self.selected_test_idx = gravity_idx;
-            self.contact_mode_override = None;
-            self.sim_dt_override = None;
-            self.sim_gravity_override = None;
-            self.sim_ground_override = None;
-            self.live_sim = None;
+        if next_mode == WorkspaceMode::Physics && !self.user_selected_test {
+            let preferred = preferred_interactive_test_idx(&self.assembly);
+            if self.selected_test_idx != preferred {
+                self.selected_test_idx = preferred;
+                self.contact_mode_override = None;
+                self.sim_dt_override = None;
+                self.sim_gravity_override = None;
+                self.sim_ground_override = None;
+                self.live_sim = None;
+            }
         }
 
         self.mode = next_mode;
@@ -643,7 +643,9 @@ impl AnvilApp {
                 self.render_options.pose_overrides = None;
                 self.pose_source = PoseSource::Design;
                 self.active_tool = ViewportTool::Inspect;
-                self.ensure_curated_stress_ready();
+                if !self.staging_case_params {
+                    self.ensure_curated_stress_ready_with_staging(entering_mode);
+                }
             }
             WorkspaceMode::Assembly => {
                 if entering_mode {
@@ -1106,6 +1108,34 @@ impl AnvilApp {
         self.set_status(SUPERSEDED, true);
     }
 
+    pub(super) fn stage_case_params(&mut self, overrides: &ParamOverrides) -> Result<(), String> {
+        self.staging_case_params = true;
+        let result = (|| {
+            let script = self.active_script.clone();
+            for _ in 0..EDIT_ATTEMPTS {
+                let mut params = self.params.clone();
+                params.extend(overrides.iter().map(|(k, v)| (k.clone(), *v)));
+                let before = self.snapshot();
+                match self.commit_design(script.clone(), params, Intent::Edit) {
+                    Commit::Applied => {
+                        self.record_change(before);
+                        return Ok(());
+                    }
+                    Commit::Invalid(err) => {
+                        self.eval_error = Some(err.clone());
+                        return Err(err);
+                    }
+                    Commit::Superseded if self.active_script != script => break,
+                    Commit::Superseded => {}
+                }
+            }
+            self.set_status(SUPERSEDED, true);
+            Err(SUPERSEDED.into())
+        })();
+        self.staging_case_params = false;
+        result
+    }
+
     fn commit_design(&mut self, script: String, params: ParamOverrides, intent: Intent) -> Commit {
         let assembly = match anvil_cad::evaluate_script(&script, &params) {
             Ok(assembly) => Arc::new(assembly),
@@ -1177,7 +1207,7 @@ impl AnvilApp {
         }
 
         if switched || self.selected_test_idx >= self.assembly.tests.len() {
-            self.selected_test_idx = 0;
+            self.selected_test_idx = preferred_interactive_test_idx(&self.assembly);
             self.user_selected_test = false;
             self.contact_mode_override = None;
             self.sim_dt_override = None;
@@ -1439,6 +1469,17 @@ impl AnvilApp {
         self.sim_dt_override = None;
         self.sim_gravity_override = None;
         self.sim_ground_override = None;
+        if let Some(test) = self.assembly.tests.get(idx)
+            && !test.params.is_empty()
+            && !self.assembly.params_match(&test.params)
+        {
+            let params = test.params.clone();
+            if let Err(err) = self.stage_case_params(&params) {
+                self.set_status(format!("Failed staging test params: {err}"), true);
+            }
+            self.selected_test_idx = idx.min(self.assembly.tests.len().saturating_sub(1));
+            self.user_selected_test = true;
+        }
         self.rebuild_live_sim();
     }
 
@@ -1656,6 +1697,14 @@ impl AnvilApp {
     pub(crate) fn start_background_sim_test(&mut self, ctx: &egui::Context) {
         if self.sim_run.is_some() {
             return;
+        }
+        let test = self.current_sim_test();
+        if !test.params.is_empty() && !self.assembly.params_match(&test.params) {
+            let params = test.params.clone();
+            if let Err(err) = self.stage_case_params(&params) {
+                self.set_status(format!("Simulation failed: {err}"), true);
+                return;
+            }
         }
         let assembly = Arc::clone(&self.assembly);
         let test = self.current_sim_test();
@@ -2151,6 +2200,26 @@ impl AnvilApp {
         self.draw_dialogs(&ctx);
         self.schedule_timed_repaints(&ctx);
     }
+}
+
+/// Picks the best default test for interactive tabletop physics:
+/// 1. First grounded gravity test without fixed-part overrides or staging parameter overrides.
+/// 2. First grounded gravity test.
+/// 3. First gravity-enabled test.
+/// 4. Index `0`.
+pub(crate) fn preferred_interactive_test_idx(assembly: &Assembly) -> usize {
+    assembly
+        .tests
+        .iter()
+        .position(|t| t.gravity && t.ground_plane && t.fixed_parts.is_empty() && t.params.is_empty())
+        .or_else(|| {
+            assembly
+                .tests
+                .iter()
+                .position(|t| t.gravity && t.ground_plane)
+        })
+        .or_else(|| assembly.tests.iter().position(|t| t.gravity))
+        .unwrap_or(0)
 }
 
 impl eframe::App for AnvilApp {

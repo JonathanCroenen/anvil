@@ -429,3 +429,76 @@ fn stress_resolution_selector_updates_state_and_reruns_analysis() {
     assert_eq!(run.inputs.resolution, StressResolution::Standard);
     assert_heatmap_of(&gui, "pole");
 }
+
+#[test]
+fn curated_stress_preserves_layer_normal_across_resolutions_and_stages_params_cleanly() {
+    let script = r#"
+        const len = param("len", 40, { min: 20, max: 200 });
+        assembly("staged_beam")
+          .part("beam", box(len, 10, 10), { material: "PLA", infill: 1.0 })
+          .stress("folded_check", {
+            part: "beam",
+            force_n: [0, 0, -5],
+            support: "min_x",
+            point_mm: [len, 5, 5],
+            layer_normal: [0, 3, 4],
+            params: { len: 40 },
+          })
+          .stress("extended_check", {
+            part: "beam",
+            force_n: [0, 0, -5],
+            support: "min_x",
+            point_mm: [len, 5, 5],
+            layer_normal: [0, -3, 4],
+            params: { len: 120 },
+          });
+    "#;
+    let mut gui = in_stress(script);
+    let gen_after_first = gui.app.design_gen;
+    let run0 = gui.app.stress_run.as_ref().unwrap();
+    assert_eq!(run0.label, "Folded Check");
+    let ln0 = run0.inputs.layer_normal.expect("layer_normal preserved");
+    assert!((ln0[1] - 0.6).abs() < 1e-5 && (ln0[2] - 0.8).abs() < 1e-5);
+    assert!((run0.analysis.report.load_point_mm[0] - 40.0).abs() < 1e-2);
+    let stress_short = run0.analysis.report.max_stress_mpa;
+
+    // Changing resolution must preserve `layer_normal` without dropping it.
+    gui.app.set_stress_resolution(StressResolution::Fast);
+    let run_fast = gui.app.stress_run.as_ref().unwrap();
+    assert_eq!(run_fast.inputs.resolution, StressResolution::Fast);
+    assert_eq!(run_fast.inputs.layer_normal, Some(ln0));
+
+    // Selecting the second curated stress case merges `params: { len: 120 }`, re-evaluates once
+    // without recursion, syncs the bridge, and analyzes the newly staged 120 mm beam.
+    gui.app.select_curated_stress(1);
+    assert_eq!(gui.app.design_gen, gen_after_first + 1);
+    assert_eq!(gui.app.params.get("len"), Some(&120.0));
+    assert!((gui.app.assembly.parts[0].stats.size_mm[0] - 120.0).abs() < 1e-3);
+    gui.assert_consistent();
+
+    let run1 = gui.app.stress_run.as_ref().unwrap();
+    assert_eq!(run1.label, "Extended Check");
+    assert_eq!(run1.inputs.design_gen, gui.app.design_gen);
+    let ln1 = run1.inputs.layer_normal.expect("extended layer_normal");
+    assert!((ln1[1] + 0.6).abs() < 1e-5 && (ln1[2] - 0.8).abs() < 1e-5);
+    assert!((run1.analysis.report.load_point_mm[0] - 120.0).abs() < 1e-2);
+    assert!(
+        (run1.analysis.report.max_stress_mpa / stress_short - 3.0).abs() < 0.25,
+        "staged 3x longer beam should have ~3x bending stress"
+    );
+
+    // Changing resolution on the staged case keeps both the staged pose and its `layer_normal`.
+    gui.app.set_stress_resolution(StressResolution::Fine);
+    let run1_fine = gui.app.stress_run.as_ref().unwrap();
+    assert_eq!(run1_fine.inputs.resolution, StressResolution::Fine);
+    assert_eq!(run1_fine.inputs.layer_normal, Some(ln1));
+    assert_eq!(gui.app.design_gen, gen_after_first + 1);
+    assert_heatmap_of(&gui, "beam");
+
+    // Switching back to case 0 re-stages `len = 40` cleanly in a single evaluation.
+    gui.app.select_curated_stress(0);
+    assert_eq!(gui.app.design_gen, gen_after_first + 2);
+    assert_eq!(gui.app.params.get("len"), Some(&40.0));
+    assert_eq!(gui.app.stress_run.as_ref().unwrap().inputs.layer_normal, Some(ln0));
+    gui.assert_consistent();
+}

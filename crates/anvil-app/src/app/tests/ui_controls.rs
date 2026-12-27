@@ -109,11 +109,11 @@ fn physics_drawer_solver_overrides_propagate_to_test_and_stage() {
 #[test]
 fn entering_physics_mode_prefers_gravity_test_and_shows_zero_g_pill() {
     let mut gui = Gui::new(MULTI_TEST_JS);
-    assert_eq!(gui.app.selected_test_idx, 0);
     assert!(!gui.app.assembly.tests[0].gravity);
     assert!(gui.app.assembly.tests[1].gravity);
+    assert_eq!(gui.app.selected_test_idx, 1);
 
-    // Entering Physics mode auto-selects the first gravity-enabled test.
+    // Entering Physics mode keeps the grounded gravity test active.
     gui.click_text("Physics");
     assert_eq!(gui.app.selected_test_idx, 1);
     assert_eq!(gui.app.current_sim_test().name, "stand_stability");
@@ -140,6 +140,69 @@ fn entering_physics_mode_prefers_gravity_test_and_shows_zero_g_pill() {
     assert_eq!(gui.app.selected_test_idx, 0);
     assert!(!gui.app.current_sim_test().gravity);
     assert!(gui.shows_text("Zero-G"));
+}
+
+#[test]
+fn preferred_interactive_test_idx_prefers_grounded_unfixed_gravity_test() {
+    let script = r#"
+        const open = param("open", 0, { min: 0, max: 1, step: 1 });
+        assembly("multi_stage")
+          .part("base", box(40, 20, 10))
+          .part("arm", box(10, 10, 20).translate(0, 0, 10))
+          .test("zero_g_swing", { duration_s: 0.3, gravity: false, ground_plane: false })
+          .test("bench_swing", { duration_s: 0.3, gravity: true, ground_plane: true, fixed_parts: ["base"] })
+          .test("staged_pose", { duration_s: 0.3, gravity: true, ground_plane: true, params: { open: 1 } })
+          .test("desk_drop", { duration_s: 0.3, gravity: true, ground_plane: true });
+    "#;
+    let mut gui = Gui::new(script);
+    assert_eq!(preferred_interactive_test_idx(&gui.app.assembly), 3);
+    assert_eq!(gui.app.selected_test_idx, 3);
+    assert_eq!(gui.app.current_sim_test().name, "desk_drop");
+
+    // If selected_test_idx is stale without an explicit user choice, entering Physics mode
+    // switches to the preferred interactive test.
+    gui.app.selected_test_idx = 0;
+    gui.app.user_selected_test = false;
+    gui.click_text("Physics");
+    assert_eq!(gui.app.selected_test_idx, 3);
+    assert_eq!(gui.app.current_sim_test().name, "desk_drop");
+
+    // Switching to another design resets selected_test_idx using preferred_interactive_test_idx.
+    let fallback_script = r#"
+        assembly("fallback_case")
+          .part("body", box(20, 20, 20))
+          .test("zero_g", { duration_s: 0.2, gravity: false, ground_plane: false })
+          .test("fixed_grounded", { duration_s: 0.2, gravity: true, ground_plane: true, fixed_parts: ["body"] });
+    "#;
+    gui.mcp_script(fallback_script);
+    gui.frame();
+    assert_eq!(preferred_interactive_test_idx(&gui.app.assembly), 1);
+    assert_eq!(gui.app.selected_test_idx, 1);
+    assert_eq!(gui.app.current_sim_test().name, "fixed_grounded");
+
+    // Pure fallback hierarchy: gravity without ground_plane beats zero-G, otherwise 0.
+    let air_drop = anvil_cad::evaluate_script(
+        r#"
+        assembly("air")
+          .part("b", box(10, 10, 10))
+          .test("zero_g", { gravity: false, ground_plane: false })
+          .test("freefall", { gravity: true, ground_plane: false });
+        "#,
+        &ParamOverrides::new(),
+    )
+    .unwrap();
+    assert_eq!(preferred_interactive_test_idx(&air_drop), 1);
+
+    let zero_only = anvil_cad::evaluate_script(
+        r#"
+        assembly("z")
+          .part("b", box(10, 10, 10))
+          .test("z0", { gravity: false, ground_plane: false });
+        "#,
+        &ParamOverrides::new(),
+    )
+    .unwrap();
+    assert_eq!(preferred_interactive_test_idx(&zero_only), 0);
 }
 
 #[test]

@@ -195,6 +195,7 @@ impl AnvilApp {
                             if ui.selectable_label(is_selected, &part.name).clicked() {
                                 if !is_selected {
                                     self.stress_point_mm = None;
+                                    self.stress_layer_normal = None;
                                 }
                                 self.stress_part_choice = Some(part.name.clone());
                             }

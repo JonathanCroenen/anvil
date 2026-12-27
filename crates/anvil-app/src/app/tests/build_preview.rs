@@ -154,3 +154,77 @@ fn assembly_choreography_rotates_camera_and_parts_relative_to_each_other() {
     let ops = gui.app.render_options.part_opacity_overrides.as_ref().unwrap();
     assert!((ops["base"] - 0.5).abs() < 1e-3);
 }
+
+#[test]
+fn sync_build_preview_matches_shared_build_step_frame_mid_animation() {
+    let script = r#"
+        assembly("shared_frame")
+          .part("base", box(60, 40, 4))
+          .part("flap", box(30, 20, 4).translate(15, 10, 4))
+          .step("Place base", { parts: ["base"], instruction: "Lay base flat." })
+          .step("Angle flap", {
+            parts: ["flap"],
+            instruction: "Rotate and seat flap.",
+            slide_dir: [0, 0, 1],
+            slide_mm: 30,
+            rot_start_deg: [-40, 0, 0],
+            part_motion: {
+              base: { from_offset_mm: [0, 0, 0], to_rot_deg: [20, 0, 0], opacity: 0.5 }
+            }
+          });
+    "#;
+    let mut gui = in_assembly(script);
+    gui.app.select_build_step(1);
+    gui.app.assembly_anim_t = 0.4;
+    gui.app.sync_build_preview();
+
+    let steps = gui.app.assembly.effective_build_steps();
+    let eased = 1.0 - (1.0 - 0.4_f32).powi(3);
+    let expected = gui.app.assembly.build_step_frame(&steps, 1, eased);
+
+    let assert_poses_equal = |actual: &BTreeMap<String, Pose>, want: &BTreeMap<String, Pose>| {
+        assert_eq!(actual.len(), want.len());
+        for (name, want_pose) in want {
+            let got = actual[name];
+            assert_eq!(got.position, want_pose.position, "{name} position");
+            assert_eq!(got.rotation, want_pose.rotation, "{name} rotation");
+        }
+    };
+
+    assert_poses_equal(
+        gui.app.render_options.pose_overrides.as_ref().unwrap(),
+        &expected.poses,
+    );
+    assert_eq!(
+        gui.app
+            .render_options
+            .part_opacity_overrides
+            .as_ref()
+            .unwrap(),
+        &expected.opacities
+    );
+    let expected_guides: Vec<[Vec3; 2]> = expected
+        .guides
+        .iter()
+        .map(|[a, b]| [Vec3::from(*a), Vec3::from(*b)])
+        .collect();
+    assert_eq!(gui.app.assembly_guides, expected_guides);
+    assert!(!gui.app.assembly_guides.is_empty());
+    assert_eq!(gui.app.render_options.show_payloads, expected.show_payloads);
+    assert_eq!(gui.app.render_options.highlight_part, expected.highlight_part);
+
+    // User opacity override layers cleanly on top of visible parts without disturbing poses.
+    gui.app.user_part_opacity.insert("base".into(), 0.75);
+    gui.app.sync_build_preview();
+    let ops = gui
+        .app
+        .render_options
+        .part_opacity_overrides
+        .as_ref()
+        .unwrap();
+    assert!((ops["base"] - 0.75).abs() < 1e-6);
+    assert_poses_equal(
+        gui.app.render_options.pose_overrides.as_ref().unwrap(),
+        &expected.poses,
+    );
+}
