@@ -39,7 +39,31 @@ Profile2D methods:
 - `.translate(x, y)`, `.rotate(deg)`, `.scale(sx, sy?)`
 - `.extrude(height, nDivisions?, twistDeg?, scaleTop?)` makes a Solid on `z = 0..height`.
   `scaleTop` is a number or `[sx, sy]`; 0 makes a point
+- `.extrude(height, { chamfer?, chamferTop?, chamferBottom?, fillet?, filletTop?, filletBottom?, segs?, divisions?, twistDeg?, scaleTop? })`
+  also bevels the edges around the top and bottom faces; see below
+- `.fillet(r, segs?)` rounds and `.chamfer(d)` cuts every corner of the outline, `d` being the
+  distance from the corner along both edges. Corners with too short edges get a smaller one
 - `.revolve(segs?, degrees?)` turns the `x > 0` half around the Z axis; profile Y becomes Z
+
+### Chamfers and fillets
+
+Chamfers and fillets are made on 2D profiles and extrusions; a Solid has no `.fillet()`. Both forms
+treat outer corners, inner concave corners and holes alike:
+
+- `.fillet(r)` and `.chamfer(d)` on a profile shape the **vertical** edges of its extrusion. Every
+  corner that turns by more than 1° counts, also those of coarse circles, so treat the outline
+  first and subtract round holes after
+- The options of `.extrude()` shape the **horizontal** edges around its end faces. `chamfer` (45°
+  setback) and `fillet` (radius) set both ends, and the `Top` and `Bottom` variants set or override
+  one end. An end takes either a chamfer or a fillet, and both ends together must stay below
+  `height`. They cannot be combined with `twistDeg` or `scaleTop`
+- Walls thinner than twice the bevel end in a ridge, which can be lower than `height`
+
+```text
+const outline = polygon([[0, 0], [40, 0], [40, 10], [10, 10], [10, 30], [0, 30]]).fillet(3);
+const bracket = outline.subtract(circle(2).translate(33, 5))
+  .extrude(6, { filletTop: 1.5, chamferBottom: 0.5 });
+```
 
 ## 3D primitives
 
@@ -234,7 +258,7 @@ chaining. Options:
   or `false` (default) for freehand grabbing and cranking
 - `params: { name: value, ... }`: optional parameter overrides staged cleanly for this scene
 - `view`: optional camera framing (`"iso"`, `"front"`, `"bottom"`, `{ yaw_deg, pitch_deg }`, or
-  `{ eye, target }`)
+  `{ eye, target }`); see [Camera views](#camera-views)
 
 Author complementary `.scene()` presets whenever a design has multiple ways a user wants to play
 with it — for example, `"Motorized Kinematics"` (`contact_mode: "kinematic_coupled"`, `motors: true`)
@@ -269,6 +293,17 @@ internal stress hotspots stay visible, and optional `params: { name: value }` st
 in the loaded pose automatically when this stress case is evaluated. `resolution` trades speed for
 detail: `"fast"` (quick coarse check), `"standard"` (default) or `"fine"` (dense cross-sections and
 a fine heatmap mesh).
+
+### Camera views
+
+`view: { yaw_deg, pitch_deg }` says where the camera **eye** is, looking at the model:
+
+- `yaw_deg` is the azimuth of the eye around +Z, counter-clockwise from +X: `0` = right (+X),
+  `90` = back (+Y), `180` = left (-X), `-90` = front (-Y), `-45` = iso (front right)
+- `pitch_deg` is the elevation of the eye above the XY plane: `90` = top looking down, `0` =
+  horizon, `-90` = bottom looking up, `35.3` = iso
+
+For example, `{ yaw_deg: 135, pitch_deg: 25 }` looks from the back left, slightly above.
 
 ## Example
 

@@ -241,6 +241,9 @@ fn every_primitive_and_method_works_from_scripts() {
           tapered: circle(3).scale(1, 2).extrude(4, 0, 0, [0.5, 0.25]),
           ring: circle(5).subtract(circle(3)).translate(10, 0).revolve(48, 270),
           joined: rect(4, 4).union(rect(2, 8), circle(3)).intersect(circle(6)).offset(0.5, "miter").extrude(1),
+          corners: rect(6, 4).fillet(1).subtract(rect(2, 1).chamfer(0.2).translate(2, 1)).extrude(2),
+          beveled: rect(6, 4).extrude(3, { chamferTop: 0.5, filletBottom: 1, segs: 24 }),
+          options: rect(6, 4).extrude(3, { divisions: 4, twistDeg: 20, scaleTop: [0.5, 0.25] }),
           hull2d: rect(2, 2).union(rect(2, 2).translate(8, 0)).hull().offset(1).extrude(1),
           add: cube(4).add(cube(4).translate(2, 0, 0)).sub(cube(1)),
           intersect: cube(4).intersect(sphere(4)),
@@ -254,7 +257,7 @@ fn every_primitive_and_method_works_from_scripts() {
         "##,
     );
     assert_sound(&a);
-    assert_eq!(a.parts.len(), 31);
+    assert_eq!(a.parts.len(), 34);
     assert_eq!(a.name, "assembly");
 
     let size = |name: &str| part(&a, name).stats.size_mm;
@@ -269,6 +272,65 @@ fn every_primitive_and_method_works_from_scripts() {
     );
     assert_eq!(part(&a, "transformed").stats.bounds_mm.min[2], 5.0);
     assert_eq!(size("hull2d"), [12.0, 4.0, 1.0]);
+}
+
+#[test]
+fn extrusion_bevels_follow_outer_edges_concave_corners_and_holes() {
+    let a = eval(
+        r#"
+        const near = (a, b, tolerance, what) => {
+          if (!(Math.abs(a - b) <= tolerance)) throw new Error(`${what}: ${a} != ${b}`);
+        };
+        const W = 24, D = 16, H = 6;
+        const block = rect(W, D);
+        const chamfered = block.extrude(H, { chamfer: 1.5 });
+        near(chamfered.volume(), chamferedBox(W, D, H, 1.5).volume(), 1e-3, "chamfered box");
+        const rounded = block.extrude(H, { fillet: 1.5 });
+        if (!(rounded.volume() < W * D * H && rounded.volume() > chamfered.volume()))
+          throw new Error("a fillet removes less than a chamfer");
+
+        // `chamfer` sets both ends, and the variant for one end overrides it.
+        near(block.extrude(H, { chamfer: 1, chamferTop: 2 }).volume(),
+          block.extrude(H, { chamferBottom: 1, chamferTop: 2 }).volume(), 1e-9, "override");
+        near(block.extrude(H, { twistDeg: 30, divisions: 5, scaleTop: 0.5 }).volume(),
+          block.extrude(H, 5, 30, 0.5).volume(), 1e-9, "option form");
+        near(block.extrude(H, null).volume(), W * D * H, 1e-6, "null");
+        near(block.extrude(H, {}).volume(), W * D * H, 1e-6, "empty options");
+
+        // Volume removed by a 45° chamfer from the perimeter P, with the sum K of the corner terms:
+        // -1 per convex and +PI/4 per concave right angle, and +PI for a round hole.
+        const removed = (c, P, K) => P * c * c / 2 + K * c * c * c / 3;
+        const mixed = { chamferTop: 1.0, chamferBottom: 0.5, segs: 128 };
+        const angle = polygon([[0, 0], [30, 0], [30, 8], [8, 8], [8, 25], [0, 25]]);
+        const plate = rect(30, 20, { centered: true }).subtract(circle(5, 128));
+        const shapes = [
+          ["angle", angle, 110, -5 + Math.PI / 4],
+          ["plate", plate, 100 + 10 * Math.PI, -4 + Math.PI],
+        ];
+        const asm = assembly("bevels").part("chamfered", chamfered).part("rounded", rounded);
+        for (const [name, profile, P, K] of shapes) {
+          const plain = profile.extrude(H);
+          const cut = profile.extrude(H, mixed);
+          near(plain.volume() - cut.volume(), removed(1, P, K) + removed(0.5, P, K), 0.02, name);
+          const round = profile.extrude(H, { filletTop: 1.5, chamferBottom: 0.5, segs: 128 });
+          const top = plain.volume() - round.volume() - removed(0.5, P, K);
+          const r = 1.5;
+          near(top, P * r * r * (1 - Math.PI / 4) + K * r * r * r * (5 / 3 - Math.PI / 2), 0.12, name + " fillet");
+          asm.part(name + "_cut", cut).part(name + "_round", round);
+        }
+        "#,
+    );
+    assert_sound(&a);
+    for (name, size) in [
+        ("chamfered", [24.0, 16.0, 6.0]),
+        ("rounded", [24.0, 16.0, 6.0]),
+        ("angle_cut", [30.0, 25.0, 6.0]),
+        ("angle_round", [30.0, 25.0, 6.0]),
+        ("plate_cut", [30.0, 20.0, 6.0]),
+        ("plate_round", [30.0, 20.0, 6.0]),
+    ] {
+        assert_eq!(part(&a, name).stats.size_mm, size, "{name}");
+    }
 }
 
 #[test]
@@ -411,6 +473,16 @@ fn reference_documents_every_function_and_its_example_runs() {
         .next()
         .unwrap();
     assert_sound(&eval(example));
+
+    let bevels = reference
+        .split("### Chamfers and fillets")
+        .nth(1)
+        .and_then(|section| section.split("```").nth(1))
+        .and_then(|block| block.strip_prefix("text"))
+        .unwrap();
+    assert_sound(&eval(&format!(
+        "{bevels}\nassembly().part('bracket', bracket);"
+    )));
 }
 
 // ── Errors and limits ───────────────────────────────────────────────
@@ -440,6 +512,50 @@ fn errors_point_at_the_script_line_and_explain_the_fix() {
             &["Solid.union()", "Profile2D", ".extrude()"],
         ),
         ("cube(1).fillet(2);", &["TypeError", "not a function"]),
+        (
+            "rect(5, 5).fillet(-1);",
+            &["Profile2D.fillet()", "`r` must be greater than 0"],
+        ),
+        (
+            "rect(5, 5).chamfer(0);",
+            &["Profile2D.chamfer()", "`d` must be greater than 0"],
+        ),
+        (
+            "rect(5, 5).extrude(4, { fillet: -1 });",
+            &["`fillet` must be greater than 0, got -1"],
+        ),
+        (
+            "rect(5, 5).extrude(4, { chamferTop: 1, filletTop: 1 });",
+            &["`chamferTop` and `filletTop`", "same end"],
+        ),
+        (
+            "rect(5, 5).extrude(4, { chamfer: 1, filletBottom: 1 });",
+            &["`chamferBottom` and `filletBottom`", "same end"],
+        ),
+        (
+            "rect(5, 5).extrude(4, { chamferTop: 2, filletBottom: 2 });",
+            &["bottom (2) and top (2)", "smaller than `height` (4)"],
+        ),
+        (
+            "rect(5, 5).extrude(4, { chamfer: 1, twistDeg: 10 });",
+            &["cannot be combined with `twistDeg`"],
+        ),
+        (
+            "rect(5, 5).extrude(4, { fillet: 1, scaleTop: [1, 0.5] });",
+            &["cannot be combined", "`scaleTop`"],
+        ),
+        (
+            "rect(5, 5).extrude(4, { bevel: 1 });",
+            &["unknown option `bevel`", "chamferTop"],
+        ),
+        (
+            "rect(5, 5).extrude(4, { chamfer: 1 }, 10);",
+            &["inside the options object"],
+        ),
+        (
+            "rect(5, 5).extrude(4, circle(1));",
+            &["expected an options object", "Profile2D"],
+        ),
         (
             "polygon([[0, 0], [1, 0], [1]]);",
             &["`points[2]`", "array of 2"],

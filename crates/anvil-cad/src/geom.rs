@@ -30,6 +30,15 @@ const CHORD_TOLERANCE_MM: f64 = 0.02;
 /// Twist per slice used when an extrusion does not specify its divisions.
 const AUTO_TWIST_STEP_DEG: f64 = 2.0;
 
+/// Distance below which consecutive profile points count as one.
+const COINCIDENT_MM: f64 = 1e-9;
+/// Cosine of the turn (about 1°) below which 2D corner operations treat an outline as smooth.
+const SMOOTH_TURN_COS: f64 = 0.99985;
+/// Largest share of an edge that a 2D corner may use up, so the corners at both ends fit.
+const MAX_EDGE_SHARE: f64 = 0.49;
+/// How far bevel cutters stick out of the solid, so that no thin skin is left.
+const BEVEL_CLEARANCE_MM: f64 = 0.05;
+
 /// Segment count for a full circle of `radius` that keeps the chord error printable.
 pub fn default_segments(radius: f64) -> u32 {
     let ratio = (1.0 - CHORD_TOLERANCE_MM / radius).clamp(-1.0, 1.0);
@@ -667,6 +676,284 @@ impl Solid {
     }
 }
 
+/// Treatment of the edges around one end face of an extrusion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Bevel {
+    /// 45° chamfer with this setback on both the end face and the wall.
+    Chamfer(f64),
+    /// Quarter-circle rounding with this radius.
+    Fillet(f64),
+}
+
+impl Bevel {
+    fn size(self) -> f64 {
+        match self {
+            Self::Chamfer(size) | Self::Fillet(size) => size,
+        }
+    }
+}
+
+/// Options of [`Profile2D::extrude_with`]. The default is a plain straight extrusion.
+#[derive(Debug, Clone, Copy)]
+pub struct ExtrudeOptions {
+    pub divisions: Option<u32>,
+    pub twist_deg: f64,
+    pub scale_top: DVec2,
+    pub top: Option<Bevel>,
+    pub bottom: Option<Bevel>,
+    /// Segments of a full circle for fillet arcs and for bevels around concave corners.
+    pub segs: Option<u32>,
+}
+
+impl Default for ExtrudeOptions {
+    fn default() -> Self {
+        Self {
+            divisions: None,
+            twist_deg: 0.0,
+            scale_top: DVec2::ONE,
+            top: None,
+            bottom: None,
+            segs: None,
+        }
+    }
+}
+
+/// Direction change at a contour vertex, from -π to π and positive for left turns.
+fn turn_angle(dir_in: DVec2, dir_out: DVec2) -> f64 {
+    dir_in.perp_dot(dir_out).atan2(dir_in.dot(dir_out))
+}
+
+/// Segments that an arc of `angle` radians takes from a full circle of `full_segs`.
+fn arc_segments(angle: f64, full_segs: u32) -> u32 {
+    // The margin keeps rounding errors from adding a segment to exact divisions.
+    (angle / TAU * f64::from(full_segs) - 1e-9).ceil().max(1.0) as u32
+}
+
+/// One corner of a profile contour.
+struct Corner {
+    point: DVec2,
+    dir_in: DVec2,
+    dir_out: DVec2,
+    /// See [`turn_angle`].
+    turn: f64,
+    /// Longest setback along both edges that leaves room for the neighboring corners.
+    max_setback: f64,
+}
+
+impl Corner {
+    fn push_chamfer(&self, setback: f64, out: &mut Vec<[f64; 2]>) {
+        let cut = setback.min(self.max_setback);
+        out.push((self.point - self.dir_in * cut).to_array());
+        out.push((self.point + self.dir_out * cut).to_array());
+    }
+
+    fn push_fillet(&self, radius: f64, full_segs: u32, out: &mut Vec<[f64; 2]>) {
+        let half_tan = (0.5 * self.turn.abs()).tan();
+        let setback = (radius * half_tan).min(self.max_setback);
+        let start = self.point - self.dir_in * setback;
+        let to_center = self.dir_in.perp() * (self.turn.signum() * setback / half_tan);
+        let steps = arc_segments(self.turn.abs(), full_segs).max(2);
+        out.push(start.to_array());
+        for i in 1..steps {
+            let angle = self.turn * f64::from(i) / f64::from(steps);
+            let spoke = DVec2::from_angle(angle).rotate(-to_center);
+            out.push((start + to_center + spoke).to_array());
+        }
+        out.push((self.point + self.dir_out * setback).to_array());
+    }
+}
+
+/// Triangle mesh of one bevel cutter.
+#[derive(Default)]
+struct CutterMesh {
+    vertices: Vec<f64>,
+    triangles: Vec<[usize; 3]>,
+}
+
+impl CutterMesh {
+    fn quad(&mut self, [a, b, c, d]: [usize; 4]) {
+        self.triangles.extend([[a, b, c], [a, c, d]]);
+    }
+
+    /// Builds the solid. `flip` reverses the winding of a mesh that was mirrored.
+    fn build(self, flip: bool) -> Result<Manifold> {
+        let indices: Vec<u64> = self
+            .triangles
+            .into_iter()
+            .flat_map(|[a, b, c]| if flip { [a, c, b] } else { [a, b, c] })
+            .map(|i| i as u64)
+            .collect();
+        Ok(Manifold::from_mesh_f64(&self.vertices, 3, &indices)?)
+    }
+}
+
+/// End of an edge cutter at one vertex of the contour.
+#[derive(Clone, Copy)]
+struct CutterEnd {
+    /// Distance the cutter continues past the vertex along the edge.
+    overrun: f64,
+    /// Tangent of half the turn at a concave vertex, else 0. The part of the cutter outside the
+    /// wall is mitered by it, so that it stays clear of the adjacent wall.
+    miter: f64,
+}
+
+/// Cutters for the bevel around one end face of an extrusion.
+///
+/// The removed material depends only on the distance to the nearest wall. A prism along every
+/// edge covers the points whose nearest wall point lies on that edge, and a revolved cutter at
+/// every concave vertex covers those whose nearest wall point is that vertex. Convex vertices
+/// need no cutter of their own: the prisms of both edges overlap in a sharp miter.
+struct BevelCutter {
+    /// Boundary of the removed cross-section as `(inward distance, depth below the end face)`,
+    /// from the wall to just above the end face.
+    chain: Vec<DVec2>,
+    /// Depth gained per mm that the cutter sticks out of the wall.
+    outer_slope: f64,
+    clearance: f64,
+    full_segs: u32,
+    face_z: f64,
+    top: bool,
+}
+
+impl BevelCutter {
+    fn new(bevel: Bevel, segs: Option<u32>, face_z: f64, top: bool) -> Result<Self> {
+        let size = bevel.size();
+        let full_segs = segments_or_default(segs, size)?;
+        let clearance = BEVEL_CLEARANCE_MM.min(size);
+        let (chain, outer_slope) = match bevel {
+            // The cutting plane passes through (0, size) and (size, 0).
+            Bevel::Chamfer(c) => (
+                vec![DVec2::new(0.0, c), DVec2::new(c + clearance, -clearance)],
+                1.0,
+            ),
+            Bevel::Fillet(r) => {
+                let steps = (full_segs / 4).clamp(4, 32);
+                let mut chain: Vec<DVec2> = (0..=steps)
+                    .map(|i| {
+                        let (s, c) = sin_cos_deg(90.0 * f64::from(i) / f64::from(steps));
+                        DVec2::new(r * (1.0 - c), r * (1.0 - s))
+                    })
+                    .collect();
+                chain.push(DVec2::new(r, -clearance));
+                (chain, 0.0)
+            }
+        };
+        Ok(Self {
+            chain,
+            outer_slope,
+            clearance,
+            full_segs,
+            face_z,
+            top,
+        })
+    }
+
+    fn position(&self, xy: DVec2, depth: f64) -> [f64; 3] {
+        let z = if self.top {
+            self.face_z - depth
+        } else {
+            self.face_z + depth
+        };
+        [xy.x, xy.y, z]
+    }
+
+    fn edge_triangles(&self) -> usize {
+        4 * (self.chain.len() + 3) - 4
+    }
+
+    fn vertex_triangles(&self, turn: f64) -> usize {
+        let spokes = arc_segments(turn, self.full_segs) as usize + 4;
+        2 * spokes * (self.chain.len() - 1)
+    }
+
+    /// Prism along the edge `a -> b`, whose solid side is on the left.
+    fn edge(&self, a: DVec2, b: DVec2, at_a: CutterEnd, at_b: CutterEnd) -> Result<Manifold> {
+        let length = a.distance(b);
+        let dir = (b - a) / length;
+        let inward = dir.perp();
+        // Miters at both ends must not meet on short edges.
+        let miter = at_a.miter + at_b.miter;
+        let outer = if miter > 0.0 {
+            self.clearance.min(0.5 * length / miter)
+        } else {
+            self.clearance
+        };
+
+        // The cross-section, counter-clockwise when seen against `dir` at the top end.
+        let mut section = vec![DVec2::new(
+            -outer,
+            self.chain[0].y + outer * self.outer_slope,
+        )];
+        section.extend(&self.chain);
+        section.push(DVec2::new(0.0, -self.clearance));
+        section.push(DVec2::new(-outer, -self.clearance));
+
+        let mut mesh = CutterMesh::default();
+        for (vertex, side, end) in [(a, -1.0, at_a), (b, 1.0, at_b)] {
+            for p in &section {
+                let along = end.overrun + p.x.min(0.0) * end.miter;
+                let xy = vertex + inward * p.x + dir * (side * along);
+                mesh.vertices.extend(self.position(xy, p.y));
+            }
+        }
+        let n = section.len();
+        let above_wall = n - 2;
+        let mut cap = vec![[0, 1, above_wall], [0, above_wall, n - 1]];
+        cap.extend((1..self.chain.len()).map(|i| [above_wall, i, i + 1]));
+        for [i, j, k] in cap {
+            mesh.triangles.push([i, k, j]);
+            mesh.triangles.push([n + i, n + j, n + k]);
+        }
+        for i in 0..n {
+            let j = (i + 1) % n;
+            mesh.quad([i, j, n + j, n + i]);
+        }
+        mesh.build(!self.top)
+    }
+
+    /// The cross-section revolved around the concave vertex `v`, between edges with the inward
+    /// normals `normal_in` and `normal_out`.
+    fn vertex(&self, v: DVec2, normal_in: DVec2, normal_out: DVec2, turn: f64) -> Result<Manifold> {
+        // Spokes on both normals make the surface continue the edge cutters exactly. The other
+        // side lies within the edge cutters, where a coarse shape is enough.
+        let hidden = TAU - turn;
+        let mut spokes = Vec::new();
+        for (from, angle, steps) in [
+            (normal_out, turn, arc_segments(turn, self.full_segs)),
+            (normal_in, hidden, arc_segments(hidden, 4)),
+        ] {
+            spokes.push(from);
+            spokes.extend(
+                (1..steps).map(|i| {
+                    DVec2::from_angle(angle * f64::from(i) / f64::from(steps)).rotate(from)
+                }),
+            );
+        }
+
+        let n = spokes.len();
+        let rings = self.chain.len() - 1;
+        let mut mesh = CutterMesh::default();
+        for p in &self.chain[1..] {
+            for spoke in &spokes {
+                mesh.vertices.extend(self.position(v + *spoke * p.x, p.y));
+            }
+        }
+        let tip = mesh.vertices.len() / 3;
+        mesh.vertices.extend(self.position(v, self.chain[0].y));
+        mesh.vertices.extend(self.position(v, -self.clearance));
+        for i in 0..n {
+            let j = (i + 1) % n;
+            mesh.triangles.push([tip, j, i]);
+            for ring in (0..rings - 1).map(|r| r * n) {
+                mesh.quad([ring + i, ring + j, ring + n + j, ring + n + i]);
+            }
+            let last = (rings - 1) * n;
+            mesh.triangles.push([tip + 1, last + i, last + j]);
+        }
+        mesh.build(!self.top)
+    }
+}
+
 /// A 2D region in the XY plane, used as the input of extrusions and revolutions.
 #[derive(Debug, Clone)]
 pub struct Profile2D {
@@ -788,6 +1075,74 @@ impl Profile2D {
         self.section.offset(delta, join, 2.0, segs).into()
     }
 
+    /// Contours with the solid side on the left of every edge: outer ones run counter-clockwise
+    /// and holes clockwise. Consecutive points are distinct.
+    fn contours(&self) -> Vec<Vec<DVec2>> {
+        let mut contours: Vec<Vec<DVec2>> = Vec::new();
+        for polygon in self.section.to_polygons() {
+            let mut points: Vec<DVec2> = polygon.into_iter().map(DVec2::from).collect();
+            points.dedup_by(|a, b| a.distance(*b) <= COINCIDENT_MM);
+            while points.len() > 1 && points[0].distance(points[points.len() - 1]) <= COINCIDENT_MM
+            {
+                points.pop();
+            }
+            if points.len() >= 3 {
+                contours.push(points);
+            }
+        }
+        contours
+    }
+
+    /// Replaces every corner by the points that `replace` appends for it.
+    fn map_corners(&self, replace: impl Fn(&Corner, &mut Vec<[f64; 2]>)) -> Result<Self> {
+        let mut total = 0;
+        let mut contours = Vec::new();
+        for points in self.contours() {
+            let n = points.len();
+            let mut out = Vec::with_capacity(2 * n);
+            for (i, &point) in points.iter().enumerate() {
+                let edge_in = point - points[(i + n - 1) % n];
+                let edge_out = points[(i + 1) % n] - point;
+                let (len_in, len_out) = (edge_in.length(), edge_out.length());
+                let (dir_in, dir_out) = (edge_in / len_in, edge_out / len_out);
+                if dir_in.dot(dir_out) > SMOOTH_TURN_COS {
+                    out.push(point.to_array());
+                } else {
+                    let corner = Corner {
+                        point,
+                        dir_in,
+                        dir_out,
+                        turn: turn_angle(dir_in, dir_out),
+                        max_setback: MAX_EDGE_SHARE * len_in.min(len_out),
+                    };
+                    replace(&corner, &mut out);
+                }
+                ensure!(
+                    total + out.len() <= MAX_PROFILE_VERTICES,
+                    "the 2D profile would exceed {MAX_PROFILE_VERTICES} vertices; lower the segment or point count"
+                );
+            }
+            total += out.len();
+            contours.push(out);
+        }
+        Self::from(CrossSection::from_polygons(&contours)).validate()
+    }
+
+    /// Rounds every corner, convex or concave, with radius `r`. The radius shrinks at corners
+    /// whose edges are too short for it.
+    pub fn fillet(&self, r: f64, segs: Option<u32>) -> Result<Self> {
+        ensure_positive(&[("r", r)])?;
+        let full_segs = segments_or_default(segs, r)?;
+        self.map_corners(|corner, out| corner.push_fillet(r, full_segs, out))
+    }
+
+    /// Cuts every corner, convex or concave, `d` away from it along both edges. The distance
+    /// shrinks at corners whose edges are too short for it.
+    pub fn chamfer(&self, d: f64) -> Result<Self> {
+        ensure_positive(&[("d", d)])?;
+        self.map_corners(|corner, out| corner.push_chamfer(d, out))
+    }
+
     pub fn translate(&self, x: f64, y: f64) -> Self {
         self.section.translate(x, y).into()
     }
@@ -845,6 +1200,105 @@ impl Profile2D {
             scale_top.y,
         )
         .into())
+    }
+
+    /// Extrudes along +Z from `z = 0`, optionally with beveled edges around the end faces.
+    ///
+    /// Bevels follow outer edges, concave corners and holes alike.
+    pub fn extrude_with(&self, height: f64, options: &ExtrudeOptions) -> Result<Solid> {
+        let ExtrudeOptions {
+            divisions,
+            twist_deg,
+            scale_top,
+            top,
+            bottom,
+            segs,
+        } = *options;
+        let size = |bevel: Option<Bevel>| bevel.map_or(0.0, Bevel::size);
+        for (bevel, chamfer, fillet) in [
+            (top, "chamferTop", "filletTop"),
+            (bottom, "chamferBottom", "filletBottom"),
+        ] {
+            match bevel {
+                Some(Bevel::Chamfer(c)) => ensure_positive(&[(chamfer, c)])?,
+                Some(Bevel::Fillet(r)) => ensure_positive(&[(fillet, r)])?,
+                None => {}
+            }
+        }
+        let beveled = top.is_some() || bottom.is_some();
+        ensure!(
+            !beveled || (twist_deg == 0.0 && scale_top == DVec2::ONE),
+            "a chamfer or fillet cannot be combined with `twistDeg` or `scaleTop`; remove one of them"
+        );
+        let base = self.extrude(height, divisions, twist_deg, scale_top)?;
+        if !beveled {
+            return Ok(base);
+        }
+        ensure!(
+            size(top) + size(bottom) < height,
+            "the bottom ({}) and top ({}) chamfer or fillet together must be smaller than `height` ({height})",
+            size(bottom),
+            size(top)
+        );
+
+        let mut ends = Vec::new();
+        for (bevel, face_z, is_top) in [(top, height, true), (bottom, 0.0, false)] {
+            if let Some(bevel) = bevel {
+                ends.push(BevelCutter::new(bevel, segs, face_z, is_top)?);
+            }
+        }
+
+        let mut operands = vec![base.manifold];
+        let mut triangles = 0;
+        for points in self.contours() {
+            let n = points.len();
+            let next = |i: usize| (i + 1) % n;
+            let dirs: Vec<DVec2> = (0..n)
+                .map(|i| (points[next(i)] - points[i]).normalize())
+                .collect();
+            // Turn at the start of every edge.
+            let turns: Vec<f64> = (0..n)
+                .map(|i| turn_angle(dirs[(i + n - 1) % n], dirs[i]))
+                .collect();
+            let is_concave = |turn: f64| turn < -1e-9;
+            for cutter in &ends {
+                triangles += n * cutter.edge_triangles();
+                for &turn in turns.iter().filter(|&&turn| is_concave(turn)) {
+                    triangles += cutter.vertex_triangles(-turn);
+                }
+                ensure!(
+                    triangles <= MAX_TRIANGLES,
+                    "the chamfers or fillets need about {triangles} triangles (limit {MAX_TRIANGLES}); lower the profile vertex count or `segs`"
+                );
+                let end = |i: usize| {
+                    if is_concave(turns[i]) {
+                        CutterEnd {
+                            overrun: 0.0,
+                            miter: (-0.5 * turns[i]).tan(),
+                        }
+                    } else {
+                        CutterEnd {
+                            overrun: cutter.clearance,
+                            miter: 0.0,
+                        }
+                    }
+                };
+                for i in 0..n {
+                    let j = next(i);
+                    operands.push(cutter.edge(points[i], points[j], end(i), end(j))?);
+                    if is_concave(turns[i]) {
+                        let normal_in = dirs[(i + n - 1) % n].perp();
+                        operands.push(cutter.vertex(
+                            points[i],
+                            normal_in,
+                            dirs[i].perp(),
+                            -turns[i],
+                        )?);
+                    }
+                }
+            }
+        }
+        Ok(Manifold::batch_difference(&operands).into())
     }
 
     /// Revolves the `x > 0` part of the profile around Z, with profile Y becoming Z.
@@ -1119,6 +1573,295 @@ mod tests {
         assert_bounds(&half, [-5.0, 0.0, 0.0], [5.0, 5.0, 2.0]);
         assert_printable("half disc", &half);
         assert!(sq.translate(-20.0, 0.0).revolve(None, 360.0).is_err());
+    }
+
+    fn l_bracket() -> Profile2D {
+        Profile2D::polygon(&[
+            [0.0, 0.0],
+            [30.0, 0.0],
+            [30.0, 8.0],
+            [8.0, 8.0],
+            [8.0, 25.0],
+            [0.0, 25.0],
+        ])
+        .unwrap()
+    }
+
+    fn plate_with_hole() -> Profile2D {
+        let hole = Profile2D::circle(5.0, Some(48)).unwrap();
+        Profile2D::rect(30.0, 20.0, true)
+            .unwrap()
+            .subtract_all(&[hole])
+    }
+
+    /// Area between a corner with the given turn and an inscribed arc of `steps` segments.
+    fn corner_area(r: f64, turn: f64, steps: f64) -> f64 {
+        r * r * ((0.5 * turn).tan() - 0.5 * steps * (turn / steps).sin())
+    }
+
+    #[test]
+    fn profile_corners_are_cut_and_rounded_exactly() {
+        let quarter = corner_area(2.0, 0.5 * PI, 8.0);
+        let rect = Profile2D::rect(20.0, 10.0, false).unwrap();
+        // The L has five convex corners, and one concave corner where area is added.
+        for (name, profile, corners) in [("rect", rect, 4.0), ("L", l_bracket(), 4.0)] {
+            let area = profile.section.area();
+            let round = profile.fillet(2.0, Some(32)).unwrap();
+            assert_close(round.section.area(), area - corners * quarter, 1e-9);
+            let cut = profile.chamfer(2.0).unwrap();
+            assert_close(cut.section.area(), area - corners * 2.0, 1e-9);
+            for p in [round, cut] {
+                assert_eq!(p.section.bounds().max(), profile.section.bounds().max());
+                let solid = p.extrude(3.0, None, 0.0, DVec2::ONE).unwrap();
+                assert_printable(name, &solid);
+            }
+        }
+    }
+
+    #[test]
+    fn profile_corners_inside_holes_are_treated() {
+        let pocket = Profile2D::rect(10.0, 6.0, true).unwrap();
+        let plate = Profile2D::rect(30.0, 20.0, true)
+            .unwrap()
+            .subtract_all(&[pocket]);
+        let cut = plate.chamfer(1.0).unwrap();
+        assert_eq!(cut.section.num_contour(), 2);
+        // Outer corners lose what the pocket corners gain.
+        assert_close(cut.section.area(), 540.0, 1e-9);
+        assert_eq!(cut.section.num_vert(), 16);
+        let round = plate.fillet(1.0, Some(16)).unwrap();
+        assert_close(round.section.area(), 540.0, 1e-9);
+        assert_printable(
+            "pocket",
+            &round.extrude(3.0, None, 0.0, DVec2::ONE).unwrap(),
+        );
+    }
+
+    #[test]
+    fn oversized_profile_corners_shrink_instead_of_erasing_thin_walls() {
+        let strip = Profile2D::rect(20.0, 1.0, false).unwrap();
+        let cut = strip.chamfer(5.0).unwrap();
+        assert_close(cut.section.area(), 20.0 - 4.0 * 0.5 * 0.49 * 0.49, 1e-9);
+        let round = strip.fillet(5.0, Some(32)).unwrap();
+        let removed = 4.0 * corner_area(0.49, 0.5 * PI, 8.0);
+        assert_close(round.section.area(), 20.0 - removed, 1e-9);
+        for p in [cut, round] {
+            assert_eq!(p.section.bounds().max(), [20.0, 1.0]);
+        }
+    }
+
+    #[test]
+    fn profile_corners_leave_smooth_outlines_alone_and_check_their_input() {
+        let smooth = Profile2D::circle(10.0, Some(400)).unwrap();
+        for p in [
+            smooth.fillet(2.0, None).unwrap(),
+            smooth.chamfer(2.0).unwrap(),
+        ] {
+            assert_eq!(p.section.num_vert(), 400);
+            assert_close(p.section.area(), smooth.section.area(), 1e-9);
+        }
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let err = smooth.fillet(bad, None).unwrap_err().to_string();
+            assert!(err.contains("`r` must be greater than 0"), "{err}");
+            let err = smooth.chamfer(bad).unwrap_err().to_string();
+            assert!(err.contains("`d` must be greater than 0"), "{err}");
+        }
+        let err = smooth.fillet(1.0, Some(2)).unwrap_err().to_string();
+        assert!(err.contains("`segs`"), "{err}");
+    }
+
+    /// Volume that a bevel removes from one end, for bevels that do not run into each other.
+    ///
+    /// The section loses `P * x + K * x²` of its area at inset `x`, where every convex corner
+    /// lowers `K` by the overlap of its miter and every concave one raises it by its fan.
+    fn bevel_volume(profile: &Profile2D, bevel: Bevel, segs: u32) -> f64 {
+        let (mut perimeter, mut k) = (0.0, 0.0);
+        for points in profile.contours() {
+            let n = points.len();
+            for i in 0..n {
+                let (a, b, c) = (points[i], points[(i + 1) % n], points[(i + 2) % n]);
+                perimeter += a.distance(b);
+                let turn = turn_angle((b - a).normalize(), (c - b).normalize());
+                if turn > 0.0 {
+                    k -= (0.5 * turn).tan();
+                } else {
+                    let steps = f64::from(arc_segments(-turn, segs));
+                    k += 0.5 * steps * (-turn / steps).sin();
+                }
+            }
+        }
+        let loss = |x: f64| perimeter * x + k * x * x;
+        let cutter = BevelCutter::new(bevel, Some(segs), 0.0, true).unwrap();
+        let chain = match bevel {
+            Bevel::Chamfer(c) => vec![DVec2::new(0.0, c), DVec2::new(c, 0.0)],
+            Bevel::Fillet(_) => cutter.chain[..cutter.chain.len() - 1].to_vec(),
+        };
+        // Simpson's rule is exact here, because the loss is quadratic along every segment.
+        chain
+            .windows(2)
+            .map(|w| {
+                let mid = 0.5 * (w[0].x + w[1].x);
+                (w[0].y - w[1].y) / 6.0 * (loss(w[0].x) + 4.0 * loss(mid) + loss(w[1].x))
+            })
+            .sum()
+    }
+
+    fn beveled(
+        profile: &Profile2D,
+        height: f64,
+        top: Option<Bevel>,
+        bottom: Option<Bevel>,
+        segs: u32,
+    ) -> Result<Solid> {
+        let options = ExtrudeOptions {
+            top,
+            bottom,
+            segs: Some(segs),
+            ..ExtrudeOptions::default()
+        };
+        profile.extrude_with(height, &options)
+    }
+
+    #[test]
+    fn beveled_extrusions_remove_the_exact_volume() {
+        use Bevel::{Chamfer, Fillet};
+        let shapes = [
+            ("rect", Profile2D::rect(20.0, 10.0, false).unwrap(), 0),
+            ("L", l_bracket(), 0),
+            ("L rotated", l_bracket().rotate(37.0), 0),
+            ("L rounded", l_bracket().fillet(3.0, None).unwrap(), 0),
+            ("plate", plate_with_hole(), 1),
+            ("plate rotated", plate_with_hole().rotate(11.3), 1),
+            ("disc", Profile2D::circle(10.0, None).unwrap(), 0),
+            ("triangle", Profile2D::regular_polygon(3, 12.0).unwrap(), 0),
+            (
+                "acute notch",
+                Profile2D::polygon(&[
+                    [0.0, 0.0],
+                    [30.0, 0.0],
+                    [30.0, 20.0],
+                    [18.0, 20.0],
+                    [15.0, 8.0],
+                    [12.0, 20.0],
+                    [0.0, 20.0],
+                ])
+                .unwrap(),
+                0,
+            ),
+        ];
+        let bevels = [
+            (Some(Chamfer(1.0)), Some(Chamfer(0.5))),
+            (Some(Fillet(1.5)), Some(Chamfer(0.5))),
+            (Some(Fillet(1.0)), Some(Fillet(1.0))),
+            (Some(Chamfer(1.0)), None),
+            (None, Some(Fillet(1.5))),
+        ];
+        for (name, profile, genus) in &shapes {
+            for (top, bottom) in bevels {
+                let label = format!("{name} {top:?} {bottom:?}");
+                let solid = beveled(profile, 6.0, top, bottom, 32).unwrap();
+                let removed: f64 = [top, bottom]
+                    .into_iter()
+                    .flatten()
+                    .map(|b| bevel_volume(profile, b, 32))
+                    .sum();
+                let expected = 6.0 * profile.section.area() - removed;
+                assert!(
+                    (solid.volume() - expected).abs() < 1e-6,
+                    "{label}: volume {}, expected {expected}",
+                    solid.volume()
+                );
+                assert_printable(&label, &solid);
+                assert_eq!(solid.manifold.decompose().len(), 1, "{label}");
+                assert_eq!(solid.manifold.genus(), *genus, "{label}");
+                let (b, r) = (solid.bounds().unwrap(), profile.section.bounds());
+                assert!(
+                    b.min.abs_diff_eq(DVec2::from(r.min()).extend(0.0), 1e-9)
+                        && b.max.abs_diff_eq(DVec2::from(r.max()).extend(6.0), 1e-9),
+                    "{label}: {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn beveled_rect_matches_chamfered_box_and_the_analytic_fillet() {
+        let rect = Profile2D::rect(20.0, 12.0, false).unwrap();
+        let c = Some(Bevel::Chamfer(1.5));
+        let chamfered = beveled(&rect, 8.0, c, c, 32).unwrap();
+        let reference = Solid::chamfered_box(20.0, 12.0, 8.0, 1.5).unwrap();
+        assert_close(chamfered.volume(), reference.volume(), 1e-6);
+
+        let r = 1.5f64;
+        let f = Some(Bevel::Fillet(r));
+        let rounded = beveled(&rect, 8.0, f, f, 128).unwrap();
+        let corners = 4.0 * r.powi(3) * (5.0 / 3.0 - 0.5 * PI);
+        let removed = 2.0 * (64.0 * r * r * (1.0 - PI / 4.0) - corners);
+        assert_close(rounded.volume(), 20.0 * 12.0 * 8.0 - removed, 0.1);
+        assert!(rounded.volume() > chamfered.volume());
+    }
+
+    #[test]
+    fn bevels_wider_than_half_a_wall_leave_a_watertight_ridge() {
+        let wall = Profile2D::rect(20.0, 2.0, false).unwrap();
+        for size in [1.0, 1.5] {
+            for bevel in [Bevel::Chamfer(size), Bevel::Fillet(size)] {
+                let solid = beveled(&wall, 5.0, Some(bevel), None, 32).unwrap();
+                assert_printable("ridge", &solid);
+                assert!(solid.bounds().unwrap().max.z <= 5.0);
+            }
+        }
+        // Two walls next to a narrow slot, each beveled from both of its sides only.
+        let slot = Profile2D::rect(16.0, 1.0, false)
+            .unwrap()
+            .translate(2.0, 1.0);
+        let slotted = Profile2D::rect(20.0, 3.0, false)
+            .unwrap()
+            .subtract_all(&[slot]);
+        let solid = beveled(&slotted, 5.0, Some(Bevel::Chamfer(1.8)), None, 32).unwrap();
+        assert_printable("slotted", &solid);
+        let mid = Solid::cuboid(4.0, 3.0, 9.0, false)
+            .unwrap()
+            .translate(DVec3::new(8.0, 0.0, 0.0));
+        let walls = solid.intersect(&mid);
+        // Every wall ends in a 45° roof whose eaves are 1.8 mm below the end face.
+        assert_close(walls.volume(), 2.0 * 4.0 * (3.2 + 0.25), 1e-6);
+    }
+
+    #[test]
+    fn invalid_bevels_are_rejected() {
+        let rect = Profile2D::rect(20.0, 10.0, false).unwrap();
+        let c = |v| Some(Bevel::Chamfer(v));
+        let message = |r: Result<Solid>| r.unwrap_err().to_string();
+        assert!(message(beveled(&rect, 5.0, c(-1.0), None, 32)).contains("`chamferTop`"));
+        assert!(message(beveled(&rect, 5.0, None, c(f64::NAN), 32)).contains("`chamferBottom`"));
+        assert!(message(beveled(&rect, 5.0, c(3.0), c(2.0), 32)).contains("smaller than `height`"));
+        assert!(message(beveled(&rect, 5.0, c(1.0), None, 2)).contains("`segs`"));
+        for options in [
+            ExtrudeOptions {
+                twist_deg: 10.0,
+                top: c(1.0),
+                ..ExtrudeOptions::default()
+            },
+            ExtrudeOptions {
+                scale_top: DVec2::splat(0.5),
+                bottom: c(1.0),
+                ..ExtrudeOptions::default()
+            },
+        ] {
+            assert!(message(rect.extrude_with(5.0, &options)).contains("`twistDeg` or `scaleTop`"));
+        }
+    }
+
+    #[test]
+    fn bevels_enforce_the_triangle_limit() {
+        let ring = Profile2D::circle(1.0, Some(512)).unwrap();
+        let copies: Vec<Profile2D> = (0..100)
+            .map(|i| ring.translate(3.0 * f64::from(i), 0.0))
+            .collect();
+        let bevel = Some(Bevel::Fillet(0.2));
+        let err = beveled(&Profile2D::union_all(&copies), 5.0, bevel, bevel, 512).unwrap_err();
+        assert!(err.to_string().contains("(limit 2000000)"), "{err}");
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! Geometry functions and classes exposed to scripts.
 
-use crate::args::Args;
+use crate::args::{Args, Opts};
 use crate::gears::{self, RackSpec, SpurGearSpec};
-use crate::geom::{Profile2D, Solid};
+use crate::geom::{Bevel, ExtrudeOptions, Profile2D, Solid};
 use crate::import;
 use crate::runtime::{Host, HostRef, LiveProfileVertices, LiveTriangles};
 use anyhow::ensure;
@@ -12,6 +12,7 @@ use rquickjs::class::{JsClass, Readable, Trace, Tracer};
 use rquickjs::function::{Constructor, Rest, This};
 use rquickjs::object::Property;
 use rquickjs::{Class, Ctx, Function, IntoJs, JsLifetime, Object, Result, Value};
+use std::ops::Bound;
 use std::rc::Rc;
 
 /// Default `clearance` of gears and racks, a typical FDM fit.
@@ -147,6 +148,56 @@ fn centered(a: &Args<'_>, index: usize) -> Result<bool> {
 /// Applies `centered` to a solid that was built from the origin corner.
 fn place(solid: anyhow::Result<Solid>, centered: bool) -> anyhow::Result<Solid> {
     if centered { solid?.center() } else { solid }
+}
+
+/// Reads the option form of `extrude()` at argument 1.
+fn extrude_options(a: &Args<'_>) -> Result<ExtrudeOptions> {
+    let keys = &[
+        "chamfer",
+        "chamferTop",
+        "chamferBottom",
+        "fillet",
+        "filletTop",
+        "filletBottom",
+        "segs",
+        "divisions",
+        "twistDeg",
+        "scaleTop",
+    ];
+    let o = a.opts(1, "Profile2D.extrude()", keys)?;
+    if a.get(2).is_some() || a.get(3).is_some() {
+        return Err(a.error("put `twistDeg` and `scaleTop` inside the options object"));
+    }
+    let scale_top = match o.get("scaleTop")? {
+        Some(v) if v.is_array() => o.vector::<2>("scaleTop")?.map(DVec2::from),
+        _ => o.number("scaleTop")?.map(DVec2::splat),
+    };
+    Ok(ExtrudeOptions {
+        divisions: o.count("divisions")?,
+        twist_deg: o.number("twistDeg")?.unwrap_or(0.0),
+        scale_top: scale_top.unwrap_or(DVec2::ONE),
+        top: bevel(&o, "Top")?,
+        bottom: bevel(&o, "Bottom")?,
+        segs: o.count("segs")?,
+    })
+}
+
+/// Reads the bevel of one end. `end` is the suffix of the options that apply to that end only.
+fn bevel(o: &Opts<'_>, end: &str) -> Result<Option<Bevel>> {
+    let size = |kind: &str| -> Result<Option<f64>> {
+        let positive = (Bound::Excluded(0.0), Bound::Unbounded);
+        let both = o.number_in(kind, positive, "greater than 0")?;
+        let one = o.number_in(&format!("{kind}{end}"), positive, "greater than 0")?;
+        Ok(one.or(both))
+    };
+    match (size("chamfer")?, size("fillet")?) {
+        (Some(_), Some(_)) => Err(o.error(format!(
+            "`chamfer{end}` and `fillet{end}` cannot be combined on the same end (`chamfer` and `fillet` set both ends); give each end one of them, such as {{ filletTop: 1, chamferBottom: 0.5 }}"
+        ))),
+        (Some(c), None) => Ok(Some(Bevel::Chamfer(c))),
+        (None, Some(r)) => Ok(Some(Bevel::Fillet(r))),
+        (None, None) => Ok(None),
+    }
 }
 
 pub const GLOBALS: &[Entry] = &[
@@ -534,20 +585,34 @@ pub const PROFILE_METHODS: &[Entry] = &[
         profile(a, a.this_profile()?.scale(sx, sy))
     }),
     ("hull()", |a| profile(a, Ok(a.this_profile()?.hull()))),
-    ("extrude(height, nDivisions?, twistDeg?, scaleTop?)", |a| {
-        let height = a.number(0, "height")?;
-        let divisions = a.opt_count(1, "nDivisions")?;
-        let twist = a.opt_number(2, "twistDeg")?.unwrap_or(0.0);
-        let scale_top = match a.get(3) {
-            Some(v) if v.is_array() => DVec2::from(a.vector::<2>(3, "scaleTop")?),
-            _ => DVec2::splat(a.opt_number(3, "scaleTop")?.unwrap_or(1.0)),
-        };
-        solid(
-            a,
-            a.this_profile()?
-                .extrude(height, divisions, twist, scale_top),
-        )
+    ("fillet(r, segs?)", |a| {
+        let (r, segs) = (a.number(0, "r")?, a.opt_count(1, "segs")?);
+        profile(a, a.this_profile()?.fillet(r, segs))
     }),
+    ("chamfer(d)", |a| {
+        profile(a, a.this_profile()?.chamfer(a.number(0, "d")?))
+    }),
+    (
+        "extrude(height, nDivisions?, twistDeg?, scaleTop?) or extrude(height, { chamfer?, chamferTop?, chamferBottom?, fillet?, filletTop?, filletBottom?, segs?, divisions?, twistDeg?, scaleTop? })",
+        |a| {
+            let height = a.number(0, "height")?;
+            if a.get(1).is_some_and(|v| v.is_object()) {
+                let options = extrude_options(a)?;
+                return solid(a, a.this_profile()?.extrude_with(height, &options));
+            }
+            let divisions = a.opt_count(1, "nDivisions")?;
+            let twist = a.opt_number(2, "twistDeg")?.unwrap_or(0.0);
+            let scale_top = match a.get(3) {
+                Some(v) if v.is_array() => DVec2::from(a.vector::<2>(3, "scaleTop")?),
+                _ => DVec2::splat(a.opt_number(3, "scaleTop")?.unwrap_or(1.0)),
+            };
+            solid(
+                a,
+                a.this_profile()?
+                    .extrude(height, divisions, twist, scale_top),
+            )
+        },
+    ),
     ("revolve(segs?, degrees?)", |a| {
         let segs = a.opt_count(0, "segs")?;
         let degrees = a.opt_number(1, "degrees")?.unwrap_or(360.0);
