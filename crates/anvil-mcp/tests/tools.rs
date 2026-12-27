@@ -1505,6 +1505,15 @@ async fn analyze_stress_runs_declared_cases_with_overrides() {
     let moved = stress(&server, moved).await;
     assert_eq!(moved["stress_name"], "press");
     assert_eq!(moved["load_point_mm"], json!([30.0, 5.0, 10.0]));
+    assert_eq!(moved["layer_normal"], json!([1.0, 0.0, 0.0]));
+    assert!(
+        number(&moved["max_layer_peel_mpa"]) > number(&first["max_layer_peel_mpa"]) + 0.5,
+        "layer_normal along beam axis should see bending tension across print layers: {moved}"
+    );
+    assert!(
+        number(&moved["layer_safety_factor"]) < number(&first["layer_safety_factor"]),
+        "layer_safety_factor should drop when bending pulls print layers apart: {moved}"
+    );
 
     // A load of its own ignores the cases.
     let own = AnalyzeStressRequest {
