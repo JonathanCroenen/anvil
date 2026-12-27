@@ -39,8 +39,8 @@ guides and export them. The server holds one design at a time, and every tool wo
    world and local per-part motion telemetry (`part_summaries`), `force_sweep` entries, `warnings`
    (such as stalled motors), `failures` (divergence, interference jams, `expect` bounds, and
    `check()` failures), and collisions with images of key moments. Add declarative `expect` bounds
-   or a JS `check(res, params)` predicate in `.test()` (or as a function expression string without a
-   trailing semicolon in `override_test.check`) to verify mechanisms behave as intended — inside
+   or a JS `check(res, params)` predicate in `.test()` (or as a JS function string such as
+   `"(res, params) => ..."` in `override_test.check`) to verify mechanisms behave as intended — inside
    `check()`, parts are keyed by name in `res.parts` (whereas MCP JSON uses the `part_summaries`
    array), `res.sweep_force_n` identifies sweep entries (`null` on the main run), and
    `res.min_observed_clearance_mm` is `null` when clearance was not sampled.

@@ -598,3 +598,73 @@ fn reference_example_runs_and_every_input_field_is_documented() {
         assert!(section.contains(&field), "`{field}` is not documented");
     }
 }
+
+#[test]
+fn nested_telemetry_proxy_catches_typos_and_allows_proxied_arrays() {
+    assert_error(
+        "(res) => res.parts.stand.final_com_mm.z < 100 ? 'fell' : true",
+        &["TypeError", "final_com_mm", "\"z\"", "indices 0..2"],
+    );
+    assert_error(
+        "(res) => res.parts.stand.final_pose.position.z < 100 ? 'fell' : true",
+        &["TypeError", "final_pose.position", "\"z\""],
+    );
+    assert_error(
+        "(res) => res.parts.stand.final_com_mm[3] === 0",
+        &["TypeError", "final_com_mm", "\"3\"", "indices 0..2"],
+    );
+    assert_error(
+        "(res) => res.interference_events[0].part_c === 'x'",
+        &["TypeError", "interference_events[0]", "\"part_c\""],
+    );
+    // Returning a proxied array directly from `res` still follows the array return contract.
+    let mut no_warnings = input();
+    no_warnings.warnings.clear();
+    assert_eq!(
+        evaluate_sim_check("(res) => res.warnings", &no_warnings, TIMEOUT).unwrap(),
+        passed()
+    );
+    let mut with_warning = input();
+    with_warning.warnings = vec!["motor stalled".into()];
+    assert_eq!(
+        evaluate_sim_check("(res) => res.warnings", &with_warning, TIMEOUT).unwrap(),
+        SimCheckOutcome {
+            passed: false,
+            messages: vec!["motor stalled".into()],
+        }
+    );
+    assert_eq!(
+        evaluate_sim_check(
+            "(res) => ({ passed: false, messages: res.warnings })",
+            &with_warning,
+            TIMEOUT
+        )
+        .unwrap(),
+        SimCheckOutcome {
+            passed: false,
+            messages: vec!["motor stalled".into()],
+        }
+    );
+    // Trailing semicolons are accepted on string check expressions.
+    assert_passes("(res) => true;");
+    assert_passes("function(res) { return res.parts.stand.final_com_mm[2] > 0; };");
+}
+
+#[test]
+fn class_constructors_are_rejected_and_reference_hint_is_scoped() {
+    let err = validate_sim_check("class A {}").unwrap_err().to_string();
+    assert!(err.contains("class constructor"), "{err}");
+
+    let err = evaluate_sim_check(
+        "(res) => { const y = x; let x = 1; return y === 1; }",
+        &input(),
+        TIMEOUT,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("ReferenceError"), "{err}");
+    assert!(
+        !err.contains("second argument"),
+        "TDZ ReferenceError should not suggest reading params: {err}"
+    );
+}

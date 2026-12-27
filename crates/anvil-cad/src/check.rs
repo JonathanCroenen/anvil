@@ -27,23 +27,39 @@ const REFERENCE_HINT: &str = "(check() runs in an isolated sandbox — read scri
 const CONSOLE: &str =
     "globalThis.console = { log() {}, warn() {}, error() {}, info() {}, debug() {} };";
 
-/// Wraps the inputs of a check so that reading an unknown property throws. A misspelled metric
-/// would otherwise read as `undefined`, and every comparison with it as `false`.
+/// Recursively wraps the inputs of a check so that reading an unknown property or out-of-range
+/// array index throws. A misspelled metric or `.z` access on a `[x, y, z]` vector would otherwise
+/// read as `undefined`, and comparisons with it as `false`.
 const STRICT_INPUTS: &str = r#"(res, params) => {
-  const strict = (target, label) => new Proxy(target, {
-    get(target, prop, receiver) {
-      if (typeof prop === "string" && !(prop in target) && prop !== "toJSON") {
-        const keys = Object.keys(target).join(", ") || "none";
-        throw new TypeError(`${label} has no property ${JSON.stringify(prop)}; valid properties: ${keys}`);
+  const ident = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+  const strict = (target, label) => {
+    if (target === null || typeof target !== "object") {
+      return target;
+    }
+    if (Array.isArray(target)) {
+      for (let i = 0; i < target.length; i++) {
+        target[i] = strict(target[i], `${label}[${i}]`);
       }
-      return Reflect.get(target, prop, receiver);
-    },
-  });
-  const { parts } = res;
-  for (const name of Object.keys(parts)) {
-    parts[name] = strict(parts[name], `res.parts[${JSON.stringify(name)}]`);
-  }
-  res.parts = strict(parts, "res.parts");
+    } else {
+      for (const key of Object.keys(target)) {
+        const childLabel = label !== "res.parts" && ident.test(key)
+          ? `${label}.${key}`
+          : `${label}[${JSON.stringify(key)}]`;
+        target[key] = strict(target[key], childLabel);
+      }
+    }
+    return new Proxy(target, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && !(prop in target) && prop !== "toJSON") {
+          const valid = Array.isArray(target)
+            ? (target.length > 0 ? `indices 0..${target.length - 1}` : "empty array")
+            : (Object.keys(target).join(", ") || "none");
+          throw new TypeError(`${label} has no property ${JSON.stringify(prop)}; valid properties: ${valid}`);
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+  };
   return [strict(res, "res"), strict(params, "params")];
 }"#;
 
@@ -129,13 +145,25 @@ impl Sandbox {
             .map_err(|e| self.explain("", &e))
     }
 
-    /// Evaluates `src` to the function it defines, first as an expression and, if that does not
-    /// parse, as the only method of an object literal.
+    /// Evaluates `src` to the function it defines, first as an expression (accepting optional
+    /// trailing semicolons) and, if that does not parse, as the only method of an object literal.
     fn compile<'js>(&self, ctx: &Ctx<'js>, src: &str) -> Result<Function<'js>> {
         let src = src.trim();
         ensure!(!src.is_empty(), "{EXPECTED}, got empty source");
 
-        let value = match self.parse(ctx, src, &format!("(\n{src}\n)")) {
+        let expr_attempt = match self.parse(ctx, src, &format!("(\n{src}\n)")) {
+            Err(ParseError::Syntax { .. }) if src.ends_with(';') => {
+                let stripped = src.trim_end_matches(';').trim_end();
+                if stripped.is_empty() {
+                    self.parse(ctx, src, &format!("(\n{src}\n)"))
+                } else {
+                    self.parse(ctx, stripped, &format!("(\n{stripped}\n)"))
+                }
+            }
+            other => other,
+        };
+
+        let value = match expr_attempt {
             Err(ParseError::Syntax {
                 line,
                 column,
@@ -173,6 +201,10 @@ impl Sandbox {
         ensure!(
             kind == "Function",
             "check must be a plain synchronous function, not async or a generator (got {kind})"
+        );
+        ensure!(
+            !source.trim_start().starts_with("class"),
+            "{EXPECTED}, got a class constructor"
         );
         ensure!(
             !source.contains(NATIVE_CODE),
@@ -214,7 +246,7 @@ impl Sandbox {
         if let Some(line) = line.filter(|line| (1..=src.trim().lines().count()).contains(line)) {
             message.push_str(&format!(" (at line {line} of check)"));
         }
-        if message.starts_with("ReferenceError") {
+        if message.starts_with("ReferenceError") && message.contains("is not defined") {
             message.push(' ');
             message.push_str(REFERENCE_HINT);
         }
@@ -236,8 +268,8 @@ impl Sandbox {
             })?;
             return Ok(verdict(false, vec![reason], ""));
         }
-        if let Some(items) = returned.as_array() {
-            let reasons = self.reasons(ctx, src, items, "the array returned by check()")?;
+        if let Some(items) = self.as_js_array(ctx, src, returned)? {
+            let reasons = self.reasons(ctx, src, &items, "the array returned by check()")?;
             return Ok(verdict(reasons.is_empty(), reasons, ""));
         }
         let object = returned.as_object().filter(|_| !returned.is_function());
@@ -270,13 +302,13 @@ impl Sandbox {
         }
         let messages = field("messages")?;
         if is_given(&messages) {
-            let items = messages.as_array().ok_or_else(|| {
+            let items = self.as_js_array(ctx, src, &messages)?.ok_or_else(|| {
                 anyhow!(
                     "`messages` returned by check() must be an array of non-empty strings, got {}",
                     type_name(&messages)
                 )
             })?;
-            reasons.extend(self.reasons(ctx, src, items, "`messages` returned by check()")?);
+            reasons.extend(self.reasons(ctx, src, &items, "`messages` returned by check()")?);
         }
         Ok(verdict(
             passed,
@@ -285,28 +317,51 @@ impl Sandbox {
         ))
     }
 
-    /// Failure reasons in an array that may hold nothing but non-empty strings.
+    /// Treats both plain arrays and `Proxy`-wrapped arrays (such as `res.warnings`) as arrays.
+    fn as_js_array<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        src: &str,
+        value: &Value<'js>,
+    ) -> Result<Option<Object<'js>>> {
+        if let Some(array) = value.as_array() {
+            return Ok(Some(array.as_object().clone()));
+        }
+        let Some(obj) = value.as_object() else {
+            return Ok(None);
+        };
+        let is_array = eval::<Function>(ctx, PRELUDE_NAME, "Array.isArray")
+            .and_then(|f| f.call::<_, bool>((value.clone(),)))
+            .catch(ctx)
+            .map_err(|e| self.explain(src, &e))?;
+        Ok(is_array.then(|| obj.clone()))
+    }
+
+    /// Failure reasons in an array (or proxied array) that may hold nothing but non-empty strings.
     fn reasons<'js>(
         &self,
         ctx: &Ctx<'js>,
         src: &str,
-        items: &Array<'js>,
+        items: &Object<'js>,
         label: &str,
     ) -> Result<Vec<String>> {
-        items
-            .iter::<Value>()
-            .enumerate()
-            .map(|(i, item)| {
-                let item = item.catch(ctx).map_err(|e| self.explain(src, &e))?;
-                reason(&item).ok_or_else(|| {
-                    let got = match item.is_string() {
-                        true => "an empty string",
-                        false => type_name(&item),
-                    };
-                    anyhow!("{label} must hold only non-empty strings, got {got} at index {i}")
-                })
-            })
-            .collect()
+        let len: u32 = items
+            .get("length")
+            .catch(ctx)
+            .map_err(|e| self.explain(src, &e))?;
+        let mut out = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            let item: Value = items.get(i).catch(ctx).map_err(|e| self.explain(src, &e))?;
+            let text = reason(&item).ok_or_else(|| {
+                let got = match item.is_string() {
+                    true => "an empty string",
+                    false => type_name(&item),
+                };
+                anyhow!("{label} must hold only non-empty strings, got {got} at index {i}")
+            })?;
+            out.push(text);
+        }
+        Ok(out)
     }
 }
 

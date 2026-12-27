@@ -1,4 +1,4 @@
-//! Judges the outcome of a test and puts it into words.
+//! Evaluates declarative motion expectations and formats human-readable simulation summaries.
 
 use super::interference::{ClearanceMonitor, Closest};
 use super::motion::MotorTracker;

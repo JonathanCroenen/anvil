@@ -2083,7 +2083,7 @@ assembly("brush_cradle")
 "#;
     let server = loaded(script).await;
 
-    // Exploratory run without expect/check returns `completed` even when the brush rolls >20°.
+    // Exploratory run without expect/check returns `completed` while reporting full roll telemetry.
     let exploratory = json(
         server
             .run_simulation(Parameters(RunSimulationRequest {
@@ -2107,7 +2107,7 @@ assembly("brush_cradle")
         "expected brush to roll >20 deg, got {brush}"
     );
 
-    // Script `check(res, params)` passes even though the brush rolled >20°, because the stand stays upright.
+    // Script `check(res, params)` verifies both that the stand stayed upright and the brush rolled.
     let checked = json(
         server
             .run_simulation(Parameters(RunSimulationRequest {
@@ -2146,7 +2146,7 @@ assembly("brush_cradle")
                 override_test: Some(SimTestDef {
                     name: "bad_check".into(),
                     duration_s: 10.0,
-                    check: Some("res => true;".into()),
+                    check: Some("(res) => {".into()),
                     ..Default::default()
                 }),
                 render_keyframes: Some(false),

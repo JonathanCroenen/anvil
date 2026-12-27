@@ -1085,11 +1085,12 @@ impl AnvilMcpServer {
                        `completed` when no explicit `expect`/`check` assertions are declared), \
                        world and local per-part motion telemetry, `force_sweep` entries, \
                        `failures`, `warnings`, and interference events between moving parts. \
-                       `override_test.check` accepts a JS function expression string `check(res, params)` \
-                       (no trailing semicolon). Attaches an image of evenly spaced moments. \
-                       `timeout_s` limits computing time (default 30 s). A test with `params` runs \
-                       on a rebuilt copy (`params_applied`), leaving the current design unchanged. \
-                       Other results also play in the Anvil window when one is open.",
+                       `override_test.check` accepts a JS function string such as \
+                       `\"(res, params) => ...\"` or `\"check(res, params) { ... }\"`. Attaches \
+                       an image of evenly spaced moments. `timeout_s` limits computing time \
+                       (default 30 s). A test with `params` runs on a rebuilt copy \
+                       (`params_applied`), leaving the current design unchanged. Other results \
+                       also play in the Anvil window when one is open.",
         annotations(
             title = "Run simulation",
             read_only_hint = false,
@@ -1120,9 +1121,10 @@ impl AnvilMcpServer {
             .transpose()?;
         let mut override_test = request.override_test;
         if let Some(test) = override_test.as_mut()
-            && let Some(src) = test.check.as_deref()
+            && let Some(src) = test.check.clone()
         {
-            test.check = Some(anvil_cad::validate_sim_check(src)?);
+            let validated = blocking(move || anvil_cad::validate_sim_check(&src)).await?;
+            test.check = Some(validated);
         }
         let design = self.design().await?;
         let declared = match (&override_test, &request.test_name) {

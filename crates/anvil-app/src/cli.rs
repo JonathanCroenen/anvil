@@ -35,6 +35,9 @@ pub enum Commands {
     /// Render a CAD script headlessly to a PNG image or 2x2 contact sheet.
     Render(RenderArgs),
     /// Run a rigid-body physics simulation test on a CAD script.
+    ///
+    /// Exits with a failure only when the test status is `failed`; both `passed` and `completed`
+    /// exit with success.
     Sim(SimArgs),
     /// Analyze FDM 3D-printability (overhangs, bed fit, thin walls, clearances).
     ///
@@ -984,7 +987,7 @@ pub fn format_sim_summary(result: &SimResult) -> String {
             };
             let _ = writeln!(
                 out,
-                "  - {}: tilt {:.1} deg, disp {:.2} mm, net {:.1} deg / total {:.1} deg{speed}",
+                "  - {}: tilt {:.1} deg, disp {:.2} mm, rot {:.1} net / {:.1} total deg{speed}",
                 part.name,
                 part.max_tilt_deg,
                 part.max_displacement_mm,
@@ -996,11 +999,11 @@ pub fn format_sim_summary(result: &SimResult) -> String {
     if !result.force_sweep.is_empty() {
         let _ = writeln!(out, "Force sweep:");
         for entry in &result.force_sweep {
-            let reason = entry
-                .failures
-                .first()
-                .map(|msg| format!(" — {msg}"))
-                .unwrap_or_default();
+            let reason = match entry.failures.as_slice() {
+                [] => String::new(),
+                [only] => format!(" — {only}"),
+                [first, rest @ ..] => format!(" — {first} (+{} more)", rest.len()),
+            };
             let _ = writeln!(
                 out,
                 "  - {:>5.2} N -> {:<4} (max tilt {:.1} deg, disp {:.2} mm){reason}",

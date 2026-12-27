@@ -277,10 +277,10 @@ Create a focused module `crates/anvil-cad/src/check.rs` and re-export `validate_
   - Runs in a fresh sandboxed QuickJS `Runtime` with `MEMORY_LIMIT_BYTES = 16 * 1024 * 1024`, `STACK_LIMIT_BYTES` (reusing `runtime::STACK_LIMIT_BYTES = 512 KiB`), no CAD globals, and an `Instant::now() >= deadline` interrupt handler (no watchdog thread needed since there are no native C++ geometry ops).
   - Let QuickJS parse and classify the function (no fragile string heuristics):
     1. Reject empty/whitespace-only source.
-    2. Try evaluating `(\n{src}\n)`.
-    3. If that throws a `SyntaxError`, try evaluating `(() => { const __o = {\n{src}\n}; const __k = Object.keys(__o); if (__k.length !== 1) throw new SyntaxError("check must be a single function"); return __o[__k[0]]; })()`. This handles all ES6 method shorthands (`check(res) {}`, `check(res, f = x => x) {}`, `'check'(res) {}`, `['check'](res) {}`, `default(res) {}`) and trailing line comments.
+    2. Try evaluating `(\n{src}\n)` (retrying with trailing semicolons stripped if that throws a `SyntaxError`).
+    3. If that still throws a `SyntaxError`, try evaluating `(() => { const __o = {\n{src}\n}; const __k = Object.keys(__o); if (__k.length !== 1) throw new SyntaxError("check must be a single function"); return __o[__k[0]]; })()`. This handles all ES6 method shorthands (`check(res) {}`, `check(res, f = x => x) {}`, `'check'(res) {}`, `['check'](res) {}`, `default(res) {}`) and trailing line comments.
     4. Require `typeof fn === "function"`.
-    5. Require `fn.constructor && fn.constructor.name === "Function"` (rejecting `AsyncFunction`, `GeneratorFunction`, `AsyncGeneratorFunction` cleanly).
+    5. Require `fn.constructor && fn.constructor.name === "Function"` and reject ES6 `class` constructors cleanly.
     6. Require `!Function.prototype.toString.call(fn).includes("[native code]")`.
   - Reuse `runtime.rs`'s exception extraction/formatting helper rather than duplicating `CaughtError` logic.
   - Returns the trimmed source string on success.
@@ -291,8 +291,8 @@ Create a focused module `crates/anvil-cad/src/check.rs` and re-export `validate_
 
 - Fresh sandboxed QuickJS `Runtime`: `16 MiB` memory, `runtime::STACK_LIMIT_BYTES` (512 KiB) stack, `Instant::now() + timeout` interrupt handler, no CAD/host globals, plus a no-op `console` (`{ log(){}, warn(){}, error(){}, info(){}, debug(){} }`) so debugging calls don't raise spurious `ReferenceError`s.
 - Compiles `check_src` using the same parser helper as `validate_sim_check`.
-- Serializes `input` (without `params`, which is `#[serde(skip_serializing)]`) and `input.params` via `serde_json`, parses both inside QuickJS, and wraps `res`, `res.parts`, each `res.parts[name]`, and `params` in a **strict-property `Proxy`**:
-  - On `get(target, prop, receiver)`: if `typeof prop === "string"` and `!(prop in target)` and `prop !== "toJSON"`, throw a `TypeError` naming the unknown property and listing valid keys (`Object.keys(target)`). This catches typos like `p.max_tilt`, removed fields like `p.tipped`, wrong container names like `res.part_summaries`, and misspelled part names immediately instead of silently evaluating `undefined > 20` as `false`.
+- Serializes `input` (without `params`, which is `#[serde(skip_serializing)]`) and `input.params` via `serde_json`, parses both inside QuickJS, and recursively wraps `res`, `params`, and all nested objects and arrays inside them in a **strict-property `Proxy`**:
+  - On `get(target, prop, receiver)`: if `typeof prop === "string"` and `!(prop in target)` and `prop !== "toJSON"`, throw a `TypeError` naming the unknown property and listing valid keys (or valid index range for arrays). This catches typos like `p.max_tilt`, `p.final_com_mm.z`, `p.final_com_mm[3]`, removed fields like `p.tipped`, wrong container names like `res.part_summaries`, and misspelled part names immediately instead of silently evaluating `undefined > 20` as `false`. Returning a proxied array directly (e.g. `return res.warnings`) is still treated as a valid return array.
 - Invokes `fn(resProxy, paramsProxy)`.
 - **Return value contract:**
   - `true` ⇒ `Ok(SimCheckOutcome { passed: true, messages: vec![] })`

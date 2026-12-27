@@ -7,9 +7,7 @@ use crate::theme::{
     GREEN_SURFACE, RED, RED_SURFACE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, dock_toggle,
     mode_tab, primary_button, section_label, sim_status_badge, status_pill, studio_card,
 };
-use anvil_core::{
-    ContactMode, ExportFormat, ExportLayout, InterferenceEvent, ParamOverrides, SimStatus,
-};
+use anvil_core::{ContactMode, ExportFormat, ExportLayout, InterferenceEvent, ParamOverrides};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -952,23 +950,31 @@ impl AnvilApp {
                             }
                             ui.end_row();
                             for entry in &res.force_sweep {
-                                ui.label(RichText::new(format!("{:.1} N", entry.force_n)).small());
-                                let col = match entry.status {
-                                    SimStatus::Passed => GREEN,
-                                    SimStatus::Failed => RED,
-                                    SimStatus::Completed => TEXT_MUTED,
+                                let force_txt = if (entry.force_n * 10.0).fract().abs() > 1e-3 {
+                                    format!("{:.2} N", entry.force_n)
+                                } else {
+                                    format!("{:.1} N", entry.force_n)
                                 };
-                                let status_resp = ui.label(
-                                    RichText::new(entry.status.label()).small().color(col),
+                                let (lbl, col, _) = sim_status_badge(entry.status);
+                                let tip = (!entry.failures.is_empty())
+                                    .then(|| entry.failures.join("\n"));
+
+                                let f_resp = ui.label(RichText::new(force_txt).small());
+                                let mut s_resp =
+                                    ui.label(RichText::new(lbl).small().color(col));
+                                let t_resp = ui.label(
+                                    RichText::new(format!("{:.1}°", entry.max_tilt_deg)).small(),
                                 );
-                                if !entry.failures.is_empty() {
-                                    status_resp.on_hover_text(entry.failures.join("\n"));
-                                }
-                                ui.label(RichText::new(format!("{:.1}°", entry.max_tilt_deg)).small());
-                                ui.label(
+                                let d_resp = ui.label(
                                     RichText::new(format!("{:.1} mm", entry.max_displacement_mm))
                                         .small(),
                                 );
+                                if let Some(tip) = tip {
+                                    s_resp = s_resp.on_hover_cursor(egui::CursorIcon::Help);
+                                    for r in [f_resp, s_resp, t_resp, d_resp] {
+                                        r.on_hover_text(&tip);
+                                    }
+                                }
                                 ui.end_row();
                             }
                         });

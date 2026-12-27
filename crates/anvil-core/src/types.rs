@@ -454,7 +454,8 @@ pub struct SimTestDef {
     /// Optional motion assertions checked against part summaries; any failure fails the test.
     #[serde(default)]
     pub expect: Vec<MotionExpectation>,
-    /// Optional JavaScript predicate `check(res, params)` evaluated after the simulation.
+    /// Optional JavaScript predicate evaluated after the simulation, e.g.
+    /// `"(res, params) => res.parts.stand.max_tilt_deg < 20"` or `"check(res, params) { ... }"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<String>,
 }
@@ -1034,7 +1035,8 @@ pub struct SimCheckInput {
     /// Minimum pairwise clearance observed (mm), or `None` if unchecked / no non-adjacent pair sampled.
     pub min_observed_clearance_mm: Option<f32>,
     pub warnings: Vec<String>,
-    /// Evaluated `param()` values of the assembly (passed to JS as the 2nd arg `params`, not on `res`).
+    /// Evaluated `param()` values of the assembly, passed separately as the second argument
+    /// `params` to JavaScript `check(res, params)`.
     #[serde(default, skip_serializing)]
     pub params: ParamOverrides,
 }

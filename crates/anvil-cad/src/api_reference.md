@@ -285,17 +285,19 @@ when the solver diverged, and cannot override a jam or a missed `expect` bound.
 })
 ```
 
-- Write it as an arrow function, `function` or method, or as a string with the source of one. It
-  cannot be `async` or a generator
+- Write it as an arrow function, `function`, or method shorthand, or as a string containing the source
+  of one (e.g. `"(res, params) => ..."` or `"check(res, params) { ... }"`). It cannot be `async`, a
+  generator, or a `class`
 - It runs in an isolated sandbox with a 1 s limit. Variables and functions of the script, `param()`
   and the CAD functions do **not** exist there: define helpers inside the function, and read
   parameter values from `params` (`params.width` for `param("width", ...)`). `console.log()` does
   nothing
-- Return `true` or `[]` to pass. Return `false`, a non-empty reason string, an array of reasons, or
-  `{ passed, message?, messages? }` to fail with those reasons. Returning nothing, `null`, a number
-  or an empty string is an error and fails the test
-- Reading a property that does not exist on `res`, `res.parts`, a part or `params` throws and lists
-  the valid names. Test for an optional one with `"name" in res.parts`
+- Return `true`, `[]`, or `{ passed: true }` to pass. Return `false`, a non-empty reason string, an
+  array of reasons, or `{ passed: false, message?, messages? }` to fail with those reasons. Returning
+  nothing, `null`, a number or an empty string is an error and fails the test
+- Reading a property or array index that does not exist anywhere inside `res` or `params` (including
+  nested poses, vectors like `final_com_mm`, and `interference_events`) throws and lists the valid
+  names or index range. Test for an optional property with `"name" in res.parts`
 
 `res` holds:
 
