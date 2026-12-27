@@ -61,8 +61,12 @@ pub struct CustomCamera {
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RenderViewsRequest {
+    /// Name of a `.scene()` of the script to preview. Its `params` apply to a throwaway copy, so
+    /// the loaded design stays as it is. Its `view` is used unless `views` or `custom_camera` is
+    /// given, and its `ground_plane` sets the default of `show_grid`.
+    pub scene_name: Option<String>,
     /// Any of `iso`, `front`, `back`, `left`, `right`, `top` and `bottom`. Defaults to iso, front,
-    /// right and top, unless `custom_camera` is given.
+    /// right and top, unless `custom_camera` is given or the scene has a `view`.
     pub views: Option<Vec<String>>,
     /// Extra view from an explicit camera position, for close-ups and unusual angles.
     pub custom_camera: Option<CustomCamera>,
@@ -82,7 +86,8 @@ pub struct RenderViewsRequest {
     pub section_plane: Option<SectionPlane>,
     /// Move parts apart along their `explode_dir`: 0 is assembled (default), 1 is far apart.
     pub explode_factor: Option<f32>,
-    /// Show the build plate grid of 10 mm squares (default true).
+    /// Show the build plate grid of 10 mm squares (default true, or the `ground_plane` of the
+    /// scene).
     pub show_grid: Option<bool>,
     /// Show payload parts, which are simulated but not printed (default true).
     pub show_payloads: Option<bool>,

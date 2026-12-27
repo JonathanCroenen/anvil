@@ -7,8 +7,8 @@ use crate::requests::{
 use crate::sheet::{Frame, Grid, Image, STRESS_LEGEND_HEIGHT, append_stress_colorbar, stitch};
 use anvil_core::ipc::BridgeViewSync;
 use anvil_core::{
-    Aabb3, Assembly, AssemblyStep, BuildStepFrame, DEFAULT_PRINT_SPACING_MM, Pose, SimKeyframe,
-    StepCameraView, StressAnalysis, StressReport,
+    Aabb3, Assembly, AssemblyStep, BuildStepFrame, DEFAULT_PRINT_SPACING_MM, PhysicsSceneDef, Pose,
+    SimKeyframe, StepCameraView, StressAnalysis, StressReport,
 };
 use anvil_render::{OffscreenRenderer, OrbitCamera, RenderOptions, ViewPreset, visible_bounds};
 use anyhow::{Context, Result, bail, ensure};
@@ -25,6 +25,9 @@ const KEYFRAME_RANGE: RangeInclusive<usize> = 1..=8;
 const MAX_SHARED_CAMERA_GROWTH: f32 = 5.0;
 /// Elevation of the heatmap camera, below the horizon because overhangs face down.
 const HEATMAP_PITCH: f32 = -0.45;
+/// Steepest pitch of a view given by angles. An eye exactly above or below its target would not
+/// tell the yaw.
+const MAX_VIEW_PITCH_DEG: f32 = 89.95;
 
 const MARKER_OUTLINE: [u8; 3] = [15, 23, 42];
 const LOAD_COLOR: [u8; 3] = [239, 68, 68];
@@ -66,7 +69,40 @@ impl ViewPlan {
         if views.is_empty() {
             views.extend(ViewPreset::CONTACT_SHEET);
         }
+        Self::with_views(request, views)
+    }
 
+    /// Plan for a preview of `scene`, as `assembly` declares it. The scene decides on the view and
+    /// the grid where the request does not.
+    pub fn for_scene(
+        request: RenderViewsRequest,
+        assembly: &Assembly,
+        scene: &PhysicsSceneDef,
+    ) -> Result<Self> {
+        let request = RenderViewsRequest {
+            show_grid: request.show_grid.or(Some(scene.ground_plane)),
+            ..request
+        };
+        let view = match &scene.view {
+            Some(view) if request.views.is_none() && request.custom_camera.is_none() => view,
+            _ => return Self::new(request),
+        };
+        // What the view has to frame depends on the options.
+        let mut plan = Self::with_views(request, vec![ViewPreset::default()])?;
+        let options = &plan.options;
+        let view = resolve_step_camera_view(
+            view,
+            &visible_bounds(assembly, options),
+            options.width as f32 / options.height as f32,
+            options.orthographic,
+        )
+        .with_context(|| format!("cannot use the view of scene '{}'", scene.name))?;
+        plan.views = vec![view];
+        Ok(plan)
+    }
+
+    /// Plan that shows `views` with the other settings of `request`.
+    fn with_views(request: RenderViewsRequest, views: Vec<ViewPreset>) -> Result<Self> {
         let as_sheet = views.len() > 1 && request.contact_sheet.unwrap_or(true);
         let grid = Grid::for_count(if as_sheet { views.len() } else { 1 });
         let [width, height] = image_size(request.width, request.height, grid)?;
@@ -672,13 +708,28 @@ fn step_camera(
     aspect: f32,
 ) -> OrbitCamera {
     let orthographic = shared.orthographic;
+    view.and_then(|view| resolve_step_camera_view(view, bounds, aspect, orthographic).ok())
+        .map_or(shared, |view| {
+            OrbitCamera::from_preset_ortho(&view, bounds, aspect, orthographic)
+        })
+}
+
+/// The view that a build step or scene of a script asks for. Angles become a fixed camera that
+/// frames `bounds`.
+fn resolve_step_camera_view(
+    view: &StepCameraView,
+    bounds: &Aabb3,
+    aspect: f32,
+    orthographic: bool,
+) -> Result<ViewPreset> {
     match view {
-        Some(StepCameraView::Preset { name }) => name.parse().map_or(shared, |preset| {
-            OrbitCamera::from_preset_ortho(&preset, bounds, aspect, orthographic)
-        }),
-        Some(StepCameraView::Angles { yaw_deg, pitch_deg })
-            if yaw_deg.is_finite() && pitch_deg.is_finite() =>
-        {
+        StepCameraView::Preset { name } => Ok(name.parse()?),
+        StepCameraView::Angles { yaw_deg, pitch_deg } => {
+            ensure!(
+                yaw_deg.is_finite() && pitch_deg.is_finite(),
+                "yaw_deg and pitch_deg must be finite numbers"
+            );
+            let pitch_deg = pitch_deg.clamp(-MAX_VIEW_PITCH_DEG, MAX_VIEW_PITCH_DEG);
             let mut camera = OrbitCamera {
                 yaw: yaw_deg.to_radians(),
                 pitch: pitch_deg.to_radians(),
@@ -686,13 +737,9 @@ fn step_camera(
                 ..OrbitCamera::default()
             };
             camera.fit_bounds_to_aspect(bounds, aspect);
-            camera
+            Ok(fixed_view(&camera))
         }
-        Some(StepCameraView::LookAt { eye, target }) => OrbitCamera {
-            orthographic,
-            ..OrbitCamera::from_eye_target(Vec3::from(*eye), Vec3::from(*target))
-        },
-        _ => shared,
+        StepCameraView::LookAt { eye, target } => look_at("the view", *eye, *target),
     }
 }
 
@@ -861,10 +908,14 @@ fn fixed_view(camera: &OrbitCamera) -> ViewPreset {
 }
 
 fn custom_view(camera: CustomCamera) -> Result<ViewPreset> {
-    let CustomCamera { eye, target } = camera;
+    look_at("custom_camera", camera.eye, camera.target)
+}
+
+/// View from `eye` toward `target`, which `name` stands for in an error.
+fn look_at(name: &str, eye: [f32; 3], target: [f32; 3]) -> Result<ViewPreset> {
     ensure!(
         eye.iter().chain(&target).all(|v| v.is_finite()) && eye != target,
-        "custom_camera needs an eye and a target at different points"
+        "{name} needs an eye and a target at different points"
     );
     Ok(ViewPreset::Custom { eye, target })
 }
@@ -1022,6 +1073,55 @@ mod tests {
         let expected = [ViewPreset::Top, ViewPreset::Custom { eye, target }];
         assert_eq!(plan.views, expected);
         assert!(plan.as_sheet);
+    }
+
+    #[test]
+    fn scene_views_resolve_to_presets_and_exact_cameras() {
+        let script = r#"assembly("slab").part("slab", box(60, 20, 10));"#;
+        let assembly = anvil_cad::evaluate_script(script, &Default::default()).unwrap();
+        let plan = |view, orthographic| {
+            let scene = PhysicsSceneDef {
+                view: Some(view),
+                ..Default::default()
+            };
+            let request = RenderViewsRequest {
+                orthographic: Some(orthographic),
+                ..Default::default()
+            };
+            ViewPlan::for_scene(request, &assembly, &scene)
+        };
+        let named = StepCameraView::Preset {
+            name: "side".into(),
+        };
+        assert_eq!(plan(named, false).unwrap().views, [ViewPreset::Right]);
+        let (eye, target) = ([90.0, -40.0, 30.0], [5.0, 0.0, 2.0]);
+        let look_at = plan(StepCameraView::LookAt { eye, target }, false).unwrap();
+        assert_eq!(look_at.views, [ViewPreset::Custom { eye, target }]);
+
+        let bounds = assembly.bounds();
+        let aspect = 4.0 / 3.0;
+        for (yaw_deg, pitch_deg) in [(30.0, 20.0), (-120.0, -35.0), (30.0, 90.0)] {
+            for orthographic in [false, true] {
+                let mut expected = OrbitCamera {
+                    yaw: f32::to_radians(yaw_deg),
+                    pitch: f32::to_radians(pitch_deg),
+                    orthographic,
+                    ..OrbitCamera::default()
+                };
+                expected.fit_bounds_to_aspect(&bounds, aspect);
+                let plan = plan(StepCameraView::Angles { yaw_deg, pitch_deg }, orthographic);
+                let view = plan.unwrap().views[0];
+                let seen = OrbitCamera::from_preset_ortho(&view, &bounds, aspect, orthographic);
+                assert!((seen.yaw - expected.yaw).abs() < 2e-3, "{seen:?}");
+                assert!((seen.pitch - expected.pitch).abs() < 2e-3, "{seen:?}");
+                assert!((seen.distance - expected.distance).abs() < 0.2, "{seen:?}");
+                assert!(seen.target.distance(expected.target) < 1e-3, "{seen:?}");
+            }
+        }
+
+        let same_point = StepCameraView::LookAt { eye, target: eye };
+        let error = plan(same_point, false).err().expect("an error");
+        assert!(format!("{error:#}").contains("scene 'Free Physics'"));
     }
 
     #[test]

@@ -1839,3 +1839,161 @@ assembly("close_up")
     assert!(guide(180) && guide(300));
     assert!(!guide(100));
 }
+
+/// A slider whose scenes stage it, with a view that follows it in `close`.
+const SCENES: &str = r##"
+const lift = param("lift", 0, { min: 0, max: 40 });
+const design = assembly("slider")
+  .part("block", box(30, 20, 10).translate(0, 0, lift), { color: "#ff0000" })
+  .part("post", box(5, 5, 50).translate(40, 0, 0), { color: "#808080" })
+  .scene("front", { view: "front", ground_plane: false })
+  .scene("angled", { view: { yaw_deg: 30, pitch_deg: 25 } })
+  .scene("close", {
+    params: { lift: 30 }, ground_plane: false,
+    view: { eye: [15, -90, 5 + lift], target: [15, 10, 5 + lift] },
+  })
+  .scene("beyond", { params: { lift: 90 } });
+if (lift < 35) design.scene("vanishing", { params: { lift: 38 } });
+"##;
+
+fn preview(scene: &str) -> RenderViewsRequest {
+    RenderViewsRequest {
+        scene_name: Some(scene.into()),
+        width: Some(320),
+        ..Default::default()
+    }
+}
+
+async fn render(server: &AnvilMcpServer, request: RenderViewsRequest) -> (Value, Png) {
+    let (json, mut images) = unpack(server.render_views(Parameters(request)).await);
+    assert_eq!(images.len(), 1);
+    (json, images.remove(0))
+}
+
+#[tokio::test]
+async fn scene_previews_use_every_kind_of_view() {
+    let server = loaded(SCENES).await;
+    let plain = |request: RenderViewsRequest| RenderViewsRequest {
+        width: Some(320),
+        ..request
+    };
+
+    let (json, front) = render(&server, preview("front")).await;
+    assert_eq!(json["scene_name"], "front");
+    assert_eq!(json["images"][0]["views"], json!(["front"]));
+    assert!(json.get("params_applied").is_none() && json.get("warnings").is_none());
+    let expected = plain(RenderViewsRequest {
+        views: Some(vec!["front".into()]),
+        show_grid: Some(false),
+        ..Default::default()
+    });
+    let (json, expected) = render(&server, expected).await;
+    assert!(json.get("scene_name").is_none());
+    assert!(front.pixels == expected.pixels);
+
+    // The camera angles frame the parts that are shown.
+    let red = |png: &Png| png.count(|r, _, b| r > b + 80);
+    let (json, angled) = render(&server, preview("angled")).await;
+    assert_eq!(json["images"][0]["views"], json!(["custom"]));
+    let alone = RenderViewsRequest {
+        hidden_parts: Some(vec!["post".into()]),
+        ..preview("angled")
+    };
+    let (_, alone) = render(&server, alone).await;
+    assert!(red(&angled) > 500 && red(&alone) > 2 * red(&angled));
+    let orthographic = RenderViewsRequest {
+        orthographic: Some(true),
+        ..preview("angled")
+    };
+    assert!(render(&server, orthographic).await.1.pixels != angled.pixels);
+
+    // The eye and target are those of the staged design.
+    let (json, close) = render(&server, preview("close")).await;
+    assert_eq!(json["images"][0]["views"], json!(["custom"]));
+    let request = UpdateParamsRequest {
+        params: [("lift".to_string(), 30.0)].into(),
+        reset_others: None,
+    };
+    common::json(server.update_params(Parameters(request)).await);
+    let expected = plain(RenderViewsRequest {
+        custom_camera: Some(CustomCamera {
+            eye: [15.0, -90.0, 35.0],
+            target: [15.0, 10.0, 35.0],
+        }),
+        show_grid: Some(false),
+        ..Default::default()
+    });
+    assert!(close.pixels == render(&server, expected).await.1.pixels);
+}
+
+#[tokio::test]
+async fn scene_previews_stage_params_without_changing_the_design() {
+    let server = loaded(SCENES).await;
+    let (json, _) = render(&server, preview("close")).await;
+    assert_eq!(json["params_applied"], json!({ "lift": 30.0 }));
+    assert_eq!(json["bridge_synced"], false);
+    assert!(json.get("warnings").is_none());
+
+    // A scene without a view shows the usual contact sheet.
+    let (json, _) = render(&server, preview("beyond")).await;
+    assert_eq!(json["params_applied"], json!({ "lift": 40.0 }));
+    assert_eq!(
+        json["warnings"],
+        json!(["'lift' was set to 90 but is limited to 40"])
+    );
+    let views = json!(["iso", "front", "right", "top"]);
+    assert_eq!(json["images"][0]["views"], views);
+
+    let state = common::json(server.get_state(defaults()).await);
+    assert_eq!(state["params"], json!({}));
+    assert_eq!(number(&param(&state["assembly"], "lift")["value"]), 0.0);
+}
+
+#[tokio::test]
+async fn given_views_and_grid_replace_those_of_the_scene() {
+    let server = loaded(SCENES).await;
+    let views = RenderViewsRequest {
+        views: Some(vec!["top".into()]),
+        ..preview("front")
+    };
+    let (json, _) = render(&server, views).await;
+    assert_eq!(json["images"][0]["views"], json!(["top"]));
+    let (eye, target) = ([15.0, -120.0, 40.0], [15.0, 10.0, 5.0]);
+    let camera = RenderViewsRequest {
+        custom_camera: Some(CustomCamera { eye, target }),
+        ..preview("front")
+    };
+    let (json, from_camera) = render(&server, camera.clone()).await;
+    assert_eq!(json["images"][0]["views"], json!(["custom"]));
+
+    // The grid follows the ground of the scene unless it is asked for.
+    let with_grid = |scene: &str, show_grid| RenderViewsRequest {
+        scene_name: Some(scene.into()),
+        show_grid,
+        ..camera.clone()
+    };
+    let (_, off) = render(&server, with_grid("front", Some(false))).await;
+    let (_, on) = render(&server, with_grid("front", Some(true))).await;
+    assert!(off.pixels != on.pixels);
+    assert!(from_camera.pixels == off.pixels);
+    let (_, grounded) = render(&server, with_grid("angled", None)).await;
+    assert!(grounded.pixels == on.pixels);
+    let (_, hidden) = render(&server, with_grid("angled", Some(false))).await;
+    assert!(hidden.pixels == off.pixels);
+}
+
+#[tokio::test]
+async fn scenes_that_cannot_be_previewed_are_explained() {
+    let server = loaded(SCENES).await;
+    let failure = async |scene| error(server.render_views(Parameters(preview(scene))).await);
+    let unknown = failure("frnt").await;
+    assert!(
+        unknown.contains("no scene named 'frnt'") && unknown.contains("angled"),
+        "{unknown}"
+    );
+    let vanishing = failure("vanishing").await;
+    assert!(
+        vanishing.contains("no longer declares scene 'vanishing'"),
+        "{vanishing}"
+    );
+}

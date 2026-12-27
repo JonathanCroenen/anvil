@@ -16,6 +16,8 @@ guides and export them. The server holds one design at a time, and every tool wo
    `orthographic: true` for distortion-free alignment checks, `section_plane` for internal features,
    `hidden_parts` and `part_opacity` (e.g. `{"outer_shell": 0.25}`) to see through surrounding
    parts, `explode_factor` for assemblies and `custom_camera` for close-ups.
+   `scene_name` previews a `.scene()` in one call, with its staged `params`, its `view` and a grid
+   if it has a `ground_plane`. Given `views`, `custom_camera` or `show_grid` take precedence.
 3. `measure` gives exact gaps, overlaps, sizes and masses, including `closest_point_a_mm` and
    `closest_point_b_mm` on each clearance pair. `analyze_printability` checks overhangs, wall
    thickness (including `min_wall_point_mm` for the thinnest spot), bed fit and clearances, and
@@ -35,13 +37,14 @@ guides and export them. The server holds one design at a time, and every tool wo
 5. `run_simulation` runs a `.test()` of the script, or an `override_test`, and reports tipping,
    motion, `warnings` (such as stalled motors), `expectation_failures` and collisions with images of
    key moments. Add `expect` motion assertions in `.test()` to verify mechanisms move as intended.
-   Tests and stress cases with `params` run on a copy of the design rebuilt with those values, and
-   the result lists the values in effect as `params_applied`, with a warning for each one that was
-   limited to the range of its parameter. The current design keeps its parameters, so when they
-   differ the result is not shown in the Anvil window (`"bridge_synced": false`). Also declare
-   curated `.scene()` presets (e.g., motorized kinematics vs. freehand full-contact cranking, or
+   Tests, stress cases and scene previews with `params` use a copy of the design rebuilt with those
+   values, and the result lists the values in effect as `params_applied`, with a warning for each
+   one that was limited to the range of its parameter. The current design keeps its parameters, so
+   when they differ the result is not shown in the Anvil window (`"bridge_synced": false`). Also
+   declare curated `.scene()` presets (e.g., motorized kinematics vs. freehand full-contact cranking, or
    held-housing hinge play vs. desk balance) so the user gets dedicated one-click playgrounds in
-   Physics mode separate from automated `.test()` checks.
+   Physics mode separate from automated `.test()` checks, and check each with `render_views` and
+   `scene_name`.
 6. `get_build_guide` builds the printed parts list, hardware BOM (`asm.bom()`), ordered assembly
    steps (`asm.step()`, or auto-generated from topology), printable Markdown and a step-by-step
    visual assembly sheet. Set `step_progress` (0 to 1, e.g. 0.5) to see the parts on their way in,

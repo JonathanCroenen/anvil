@@ -11,7 +11,7 @@ use crate::summary;
 use anvil_core::ipc::BridgeViewSync;
 use anvil_core::{
     Annotation, Assembly, BridgeCommand, DEFAULT_PRINT_SPACING_MM, ExportFormat, ExportLayout,
-    LoadCase, ParamOverrides, SimTestDef, StressCaseDef, SupportMode,
+    LoadCase, ParamOverrides, PhysicsSceneDef, SimTestDef, StressCaseDef, SupportMode,
 };
 use anvil_render::OffscreenRenderer;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -86,7 +86,7 @@ struct Design {
     assembly: Arc<Assembly>,
 }
 
-/// The design as a declared test or stress case sees it.
+/// The design as a declared test, stress case or scene sees it.
 struct CaseDesign {
     assembly: Arc<Assembly>,
     /// Whether `assembly` differs from the current one.
@@ -128,8 +128,8 @@ impl Design {
         .await
     }
 
-    /// The design with the `params` of a declared test or stress case applied on top of the current
-    /// values. The script only runs again if that changes any of them.
+    /// The design with the `params` of a declared test, stress case or scene applied on top of the
+    /// current values. The script only runs again if that changes any of them.
     async fn evaluate_for_case_params(&self, case_params: &ParamOverrides) -> Result<CaseDesign> {
         if self.assembly.params_match(case_params) {
             return Ok(CaseDesign {
@@ -531,7 +531,10 @@ impl AnvilMcpServer {
                        labeled iso, front, right and top views. Supports orthographic projection, \
                        explicit cameras, section cuts, exploded views, part hiding (`hidden_parts`), \
                        per-part transparency (`part_opacity`), part highlighting and an overhang \
-                       heatmap. When the Anvil GUI has Follow enabled, the viewport tracks this view.",
+                       heatmap. `scene_name` previews a `.scene()` of the script with its own \
+                       `params` (`params_applied`), `view` and ground, which leaves the current \
+                       design as it is. When the Anvil GUI has Follow enabled, the viewport tracks \
+                       this view.",
         annotations(
             title = "Render views",
             read_only_hint = false,
@@ -544,16 +547,40 @@ impl AnvilMcpServer {
         &self,
         Parameters(request): Parameters<RenderViewsRequest>,
     ) -> ToolResult {
-        let plan = ViewPlan::new(request)?;
         let design = self.design().await?;
+        let scene_name = request.scene_name.clone();
+        let (plan, staged) = match &scene_name {
+            Some(name) => {
+                let params = &find_scene(&design.assembly, name)?.params;
+                let staged = design.evaluate_for_case_params(params).await?;
+                let scene = find_scene(&staged.assembly, name)
+                    .with_context(|| under_own_params("scene", name))?;
+                let plan = ViewPlan::for_scene(request, &staged.assembly, scene)?;
+                (plan, Some(staged))
+            }
+            None => (ViewPlan::new(request)?, None),
+        };
+        let params_changed = staged.as_ref().is_some_and(|staged| staged.params_changed);
         let view_sync = plan.bridge_view_sync(Some(design.fingerprint()));
-        let assembly = design.assembly;
+        let assembly = staged
+            .as_ref()
+            .map_or(design.assembly, |staged| staged.assembly.clone());
         let renderer = self.renderer.clone();
         let images = blocking(move || plan.render(&renderer, &assembly)).await?;
         let described: Vec<Value> = images.iter().map(describe_image).collect();
         let mut fields = Map::from_iter([("images".to_string(), json!(described))]);
-        let synced = self.bridge.send_full(BridgeCommand::SetView(view_sync)).await;
-        self.sync_fields(&mut fields, synced).await;
+        if let Some(name) = scene_name {
+            fields.insert("scene_name".into(), name.into());
+        }
+        if let Some(staged) = staged {
+            staged.insert_fields(&mut fields);
+        }
+        if params_changed {
+            fields.insert("bridge_synced".into(), false.into());
+        } else {
+            let synced = self.bridge.send_full(BridgeCommand::SetView(view_sync)).await;
+            self.sync_fields(&mut fields, synced).await;
+        }
         Ok(success(fields, images.into_iter().map(|image| image.png)))
     }
 
@@ -1210,7 +1237,15 @@ fn find_stress_case<'a>(assembly: &'a Assembly, name: &str) -> Result<&'a Stress
     })
 }
 
-/// Why a test or stress case that exists cannot be used.
+fn find_scene<'a>(assembly: &'a Assembly, name: &str) -> Result<&'a PhysicsSceneDef> {
+    assembly.scene_by_name(name).with_context(|| {
+        let scenes = &assembly.physics_scenes;
+        let known: Vec<&str> = scenes.iter().map(|s| s.name.as_str()).collect();
+        format!("no scene named '{name}' (available: {known:?})")
+    })
+}
+
+/// Why a test, stress case or scene that exists cannot be used.
 fn under_own_params(kind: &str, name: &str) -> String {
     format!("the script no longer declares {kind} '{name}' once the params of that {kind} apply")
 }

@@ -3,7 +3,7 @@
 mod common;
 
 use anvil_core::ipc::BridgeStateSnapshot;
-use anvil_core::{Annotation, BridgeCommand, BridgeResponse, ParamOverrides};
+use anvil_core::{Annotation, BridgeCommand, BridgeResponse, ParamOverrides, StepCameraView};
 use anvil_mcp::AnvilMcpServer;
 use anvil_mcp::requests::*;
 use common::*;
@@ -642,4 +642,59 @@ assembly("beam")
         assert_eq!(result["params_applied"], json!({ "lift": 30.0 }));
     }
     assert_eq!(gui.take_changes().len(), 2);
+}
+
+#[tokio::test]
+async fn scene_previews_reach_the_gui_unless_their_params_differ() {
+    let script = r#"
+const lift = param("lift", 0);
+assembly("beam")
+  .part("beam", box(60, 10, 10).translate(0, 0, lift))
+  .scene("free", { view: "front", ground_plane: false })
+  .scene("lifted", { params: { lift: 30 }, view: { eye: [0, -90, lift], target: [0, 0, lift] } });
+"#;
+    let gui = MockGui::start();
+    let server = gui.server();
+    set_script(&server, script, &[]).await;
+    gui.take_changes();
+    let preview = async |scene: &str| {
+        let request = RenderViewsRequest {
+            scene_name: Some(scene.into()),
+            width: Some(200),
+            ..Default::default()
+        };
+        unpack(server.render_views(Parameters(request)).await).0
+    };
+    let synced_view = || {
+        let changes = gui.take_changes();
+        let [BridgeCommand::SetView(view)] = &changes[..] else {
+            panic!("{changes:?}");
+        };
+        view.clone()
+    };
+
+    assert_eq!(preview("free").await["bridge_synced"], true);
+    let view = synced_view();
+    let front = StepCameraView::Preset {
+        name: "front".into(),
+    };
+    assert_eq!((view.view, view.show_grid), (Some(front), Some(false)));
+
+    let lifted = preview("lifted").await;
+    assert_eq!(lifted["bridge_synced"], false);
+    assert_eq!(lifted["params_applied"], json!({ "lift": 30.0 }));
+    assert!(gui.take_changes().is_empty());
+
+    // With the same values set already, the GUI shows the design that was rendered.
+    update_params(&server, &[("lift", 30.0)], false).await;
+    gui.take_changes();
+    let lifted = preview("lifted").await;
+    assert_eq!(lifted["bridge_synced"], true);
+    assert_eq!(lifted["params_applied"], json!({ "lift": 30.0 }));
+    let view = synced_view();
+    let look_at = StepCameraView::LookAt {
+        eye: [0.0, -90.0, 30.0],
+        target: [0.0, 0.0, 30.0],
+    };
+    assert_eq!((view.view, view.show_grid), (Some(look_at), Some(true)));
 }
