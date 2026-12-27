@@ -9,7 +9,7 @@ use eframe::egui::{self, PointerButton};
 use glam::Vec3;
 use std::sync::Arc;
 
-const STIFFNESS_N_PER_M: f32 = 80.0;
+const STIFFNESS_N_PER_M: f32 = 140.0;
 /// Critically damped, so that a part follows the pointer without overshoot.
 const DAMPING_RATIO: f32 = 1.0;
 
@@ -95,11 +95,10 @@ impl AnvilApp {
         }
     }
 
-    /// Takes hold of the part at `hit`, unless it is fixed, and starts the live simulation.
+    /// Takes hold of the part at `hit`, unless it is fixed or anchored, and starts the live simulation.
     fn grab(&mut self, hit: &PickHit, camera: &OrbitCamera) {
         let name = &hit.part_name;
-        let part = self.display_assembly().part_by_name(name);
-        if part.is_none_or(|p| p.fixed) {
+        if self.is_fixed_by_script(name) || self.explain_anchor(name) {
             return;
         }
         let drawn = Placement::drawn(self.display_assembly(), &self.render_options);

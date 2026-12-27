@@ -7,8 +7,11 @@ use crate::theme::{
     dock_toggle, icon_pill_button, mode_tab, primary_button, section_label, status_pill,
     studio_card,
 };
-use anvil_core::{ContactMode, ExportFormat, ExportLayout, ParamOverrides, Part};
+use anvil_core::{
+    ContactMode, ExportFormat, ExportLayout, InterferenceEvent, ParamOverrides, Part,
+};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 mod build;
@@ -945,7 +948,7 @@ impl AnvilApp {
     }
 
     // -----------------------------------------------------------------------------------------
-    // Physics Mode Drawer (Test Selector, Contact Mode, Telemetry & Tip Sweep)
+    // Physics Mode Drawer (Live Setup, Solver, Telemetry & Verification Tests)
     // -----------------------------------------------------------------------------------------
 
     fn draw_physics_drawer(&mut self, ui: &mut egui::Ui) {
@@ -956,37 +959,6 @@ impl AnvilApp {
                 section_label(ui, "Simulation Setup");
                 ui.add_space(4.0);
                 studio_card(ui, |ui| {
-                    let test_names: Vec<String> = if self.assembly.tests.is_empty() {
-                        vec!["default".into()]
-                    } else {
-                        self.assembly.tests.iter().map(|t| t.name.clone()).collect()
-                    };
-                    let selected_name = test_names
-                        .get(self.selected_test_idx)
-                        .cloned()
-                        .unwrap_or_else(|| "default".into());
-
-                    egui::Grid::new("physics_setup_grid")
-                        .num_columns(2)
-                        .spacing([10.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Test").color(TEXT_SECONDARY));
-                            egui::ComboBox::from_id_salt("physics_test_select")
-                                .selected_text(&selected_name)
-                                .show_ui(ui, |ui| {
-                                    for (idx, name) in test_names.iter().enumerate() {
-                                        if ui
-                                            .selectable_label(self.selected_test_idx == idx, name)
-                                            .clicked()
-                                        {
-                                            self.select_test(idx);
-                                        }
-                                    }
-                                });
-                            ui.end_row();
-                        });
-
-                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.button("Step 1/60s").clicked() {
                             self.step_live_sim();
@@ -1106,61 +1078,131 @@ impl AnvilApp {
                     });
                 }
 
-                if let Some(res) = self.sim_result.clone() {
-                    ui.add_space(10.0);
-                    section_label(ui, "Test Report");
-                    ui.add_space(4.0);
-                    studio_card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if res.passed {
-                                status_pill(ui, "PASS", GREEN, GREEN_SURFACE);
-                            } else {
-                                status_pill(ui, "FAIL", RED, RED_SURFACE);
+                ui.add_space(10.0);
+                section_label(ui, "Verification Tests");
+                ui.add_space(4.0);
+                self.draw_verification_tests(ui);
+            });
+    }
+
+    /// Runs the `.test()` scenarios of the script, which check the design by themselves.
+    fn draw_verification_tests(&mut self, ui: &mut egui::Ui) {
+        studio_card(ui, |ui| {
+            let test_names: Vec<String> =
+                self.assembly.tests.iter().map(|t| t.name.clone()).collect();
+            let Some(selected_name) = test_names.get(self.selected_test_idx) else {
+                ui.label(
+                    RichText::new("The script declares no `.test()`.")
+                        .small()
+                        .color(TEXT_MUTED),
+                );
+                return;
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Test").color(TEXT_SECONDARY));
+                egui::ComboBox::from_id_salt("physics_test_select")
+                    .selected_text(selected_name)
+                    .show_ui(ui, |ui| {
+                        for (idx, name) in test_names.iter().enumerate() {
+                            if ui
+                                .selectable_label(self.selected_test_idx == idx, name)
+                                .clicked()
+                            {
+                                self.select_test(idx);
                             }
-                            ui.label(RichText::new(&res.test_name).strong());
-                        });
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(&res.summary).small().color(TEXT_SECONDARY));
-
-                        if !res.expectation_failures.is_empty() {
-                            ui.add_space(4.0);
-                            draw_messages(ui, "Expectation failures", &res.expectation_failures, RED);
-                        }
-                        if !res.warnings.is_empty() {
-                            ui.add_space(4.0);
-                            draw_messages(ui, "Warnings", &res.warnings, AMBER);
-                        }
-
-                        if !res.tip_sweep.is_empty() {
-                            ui.add_space(6.0);
-                            egui::Grid::new("tip_sweep_grid")
-                                .striped(true)
-                                .spacing([10.0, 3.0])
-                                .show(ui, |ui| {
-                                    for h in ["Force", "Result", "Tilt", "Disp"] {
-                                        ui.label(RichText::new(h).small().strong().color(TEXT_MUTED));
-                                    }
-                                    ui.end_row();
-                                    for entry in &res.tip_sweep {
-                                        ui.label(RichText::new(format!("{:.1} N", entry.force_n)).small());
-                                        let (lbl, col) = if entry.tipped {
-                                            ("TIPPED", RED)
-                                        } else {
-                                            ("Stable", GREEN)
-                                        };
-                                        ui.label(RichText::new(lbl).small().color(col));
-                                        ui.label(RichText::new(format!("{:.1}°", entry.max_tilt_deg)).small());
-                                        ui.label(
-                                            RichText::new(format!("{:.1} mm", entry.max_displacement_mm))
-                                                .small(),
-                                        );
-                                        ui.end_row();
-                                    }
-                                });
                         }
                     });
+            });
+            ui.add_space(6.0);
+            let running = self.sim_run.is_some();
+            let label = if running {
+                "Testing..."
+            } else {
+                "Run Verification Test"
+            };
+            if ui
+                .add_enabled_ui(!running, |ui| primary_button(ui, label))
+                .inner
+                .on_hover_text("Run the full scripted physics test & tipping sweep")
+                .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.start_background_sim_test(&ctx);
+            }
+        });
+
+        if let Some(res) = self.sim_result.clone() {
+            ui.add_space(6.0);
+            studio_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if res.passed {
+                        status_pill(ui, "PASS", GREEN, GREEN_SURFACE);
+                    } else {
+                        status_pill(ui, "FAIL", RED, RED_SURFACE);
+                    }
+                    ui.label(RichText::new(&res.test_name).strong());
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new(&res.summary).small().color(TEXT_SECONDARY));
+
+                if !res.expectation_failures.is_empty() {
+                    ui.add_space(4.0);
+                    draw_messages(ui, "Expectation failures", &res.expectation_failures, RED);
+                }
+                if !res.warnings.is_empty() {
+                    ui.add_space(4.0);
+                    draw_messages(ui, "Warnings", &res.warnings, AMBER);
+                }
+
+                if !res.interference_events.is_empty() {
+                    ui.add_space(4.0);
+                    let mut closest: BTreeMap<_, &InterferenceEvent> = BTreeMap::new();
+                    for event in &res.interference_events {
+                        let pair = (&event.part_a, &event.part_b);
+                        let worst = closest.entry(pair).or_insert(event);
+                        if event.signed_distance_mm < worst.signed_distance_mm {
+                            *worst = event;
+                        }
+                    }
+                    let events: Vec<String> = closest
+                        .iter()
+                        .map(|((a, b), event)| {
+                            let (gap, at) = (event.signed_distance_mm, event.time_s);
+                            format!("{a} / {b}: {gap:.2} mm at {at:.2} s")
+                        })
+                        .collect();
+                    draw_messages(ui, "Pairs too close", &events, AMBER);
+                }
+
+                if !res.tip_sweep.is_empty() {
+                    ui.add_space(6.0);
+                    egui::Grid::new("tip_sweep_grid")
+                        .striped(true)
+                        .spacing([10.0, 3.0])
+                        .show(ui, |ui| {
+                            for h in ["Force", "Result", "Tilt", "Disp"] {
+                                ui.label(RichText::new(h).small().strong().color(TEXT_MUTED));
+                            }
+                            ui.end_row();
+                            for entry in &res.tip_sweep {
+                                ui.label(RichText::new(format!("{:.1} N", entry.force_n)).small());
+                                let (lbl, col) = if entry.tipped {
+                                    ("TIPPED", RED)
+                                } else {
+                                    ("Stable", GREEN)
+                                };
+                                ui.label(RichText::new(lbl).small().color(col));
+                                ui.label(RichText::new(format!("{:.1}°", entry.max_tilt_deg)).small());
+                                ui.label(
+                                    RichText::new(format!("{:.1} mm", entry.max_displacement_mm))
+                                        .small(),
+                                );
+                                ui.end_row();
+                            }
+                        });
                 }
             });
+        }
     }
 
     // -----------------------------------------------------------------------------------------

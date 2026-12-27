@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 mod build_preview;
 mod grab;
 mod history;
+mod scenes;
 mod stress;
 #[cfg(test)]
 mod tests;
@@ -216,6 +217,9 @@ pub struct AnvilApp {
     pub(crate) last_mcp_update: Option<Instant>,
 
     // Physics mode state
+    /// The curated scene that live physics plays, if the script declares any.
+    pub(crate) selected_scene_idx: usize,
+    /// The test to verify. Live physics plays it too if the script declares no scenes.
     pub(crate) selected_test_idx: usize,
     pub(crate) user_selected_test: bool,
     pub(crate) contact_mode_override: Option<ContactMode>,
@@ -226,8 +230,9 @@ pub struct AnvilApp {
     pub(crate) live_sim: Option<LiveSim>,
     pub(crate) live_session: LiveSession,
     pub(crate) live_playing: bool,
-    /// When `false` (default in interactive Physics mode), joint motors are disengaged so the user
-    /// can grab or flick gear trains and mechanisms freely by hand.
+    /// When `false`, joint motors are disengaged so the user can grab or flick gear trains and
+    /// mechanisms freely by hand. A curated scene declares its own default, which is `false` without
+    /// scenes.
     pub(crate) live_motors_enabled: bool,
     pub(crate) live_error: Option<String>,
     pub(crate) design_gen: u64,
@@ -448,6 +453,7 @@ impl AnvilApp {
             last_mcp_event: None,
             last_mcp_update: None,
 
+            selected_scene_idx: 0,
             selected_test_idx: initial_test_idx,
             user_selected_test: false,
             contact_mode_override: None,
@@ -552,10 +558,7 @@ impl AnvilApp {
             let preferred = preferred_interactive_test_idx(&self.assembly);
             if self.selected_test_idx != preferred {
                 self.selected_test_idx = preferred;
-                self.contact_mode_override = None;
-                self.sim_dt_override = None;
-                self.sim_gravity_override = None;
-                self.sim_ground_override = None;
+                self.clear_solver_overrides();
                 self.live_sim = None;
             }
         }
@@ -574,7 +577,7 @@ impl AnvilApp {
         self.assembly_guides.clear();
         self.context_menu = None;
 
-        let mut preserve_step_camera = false;
+        let mut preserve_camera = false;
         match self.mode {
             WorkspaceMode::Cad => {
                 self.render_options.stage = SceneStage::StudioGrid;
@@ -615,6 +618,7 @@ impl AnvilApp {
             WorkspaceMode::Physics => {
                 if entering_mode {
                     self.drawer_open = false;
+                    self.adopt_physics_scene();
                 }
                 self.sync_physics_stage();
                 self.render_options.show_grid = true;
@@ -627,7 +631,7 @@ impl AnvilApp {
                 }
                 // Start the live interactive sandbox ready on the table immediately.
                 if self.live_sim.is_none() {
-                    if self.start_live_sim(LiveSession::Poke) {
+                    if self.start_live_sim(self.live_session_for_motors()) {
                         self.live_playing = true;
                     }
                 } else {
@@ -635,6 +639,12 @@ impl AnvilApp {
                     self.live_playing = true;
                 }
                 self.sync_part_visibility();
+                if refit_camera
+                    && let Some(view) = self.physics_scene().and_then(|scene| scene.view.clone())
+                {
+                    self.apply_step_camera_view(&view);
+                    preserve_camera = matches!(view, anvil_core::StepCameraView::LookAt { .. });
+                }
             }
             WorkspaceMode::Stress => {
                 if entering_mode {
@@ -665,13 +675,13 @@ impl AnvilApp {
                 self.active_tool = ViewportTool::Inspect;
                 self.select_build_step(self.build_step);
                 let steps = self.assembly.effective_build_steps();
-                preserve_step_camera = steps
+                preserve_camera = steps
                     .get(self.build_step)
                     .is_some_and(|s| matches!(s.view, Some(anvil_core::StepCameraView::LookAt { .. })));
             }
         }
 
-        if refit_camera && !preserve_step_camera {
+        if refit_camera && !preserve_camera {
             self.fit_camera();
         }
     }
@@ -852,18 +862,29 @@ impl AnvilApp {
         if self.mode != WorkspaceMode::Physics {
             return;
         }
-        let test = self.current_sim_test();
+        let test = self.shown_sim_test();
         self.render_options.stage = if test.ground_plane {
             SceneStage::Tabletop {
-                z_mm: self.physics_table_z(),
+                z_mm: self.physics_table_z(&test),
             }
         } else {
             SceneStage::StudioGrid
         };
     }
 
-    fn physics_table_z(&self) -> f32 {
-        let test = self.current_sim_test();
+    /// What moves the parts on screen: the test behind the keyframes, or else live physics.
+    fn shown_sim_test(&self) -> SimTestDef {
+        if self.pose_source == PoseSource::Keyframe
+            && self.physics_scene().is_some()
+            && let Some(result) = &self.sim_result
+            && let Some(test) = self.display_assembly().test_by_name(&result.test_name)
+        {
+            return test.clone();
+        }
+        self.current_sim_test()
+    }
+
+    fn physics_table_z(&self, test: &SimTestDef) -> f32 {
         if let Some(z) = test.ground_z_mm {
             return z;
         }
@@ -891,12 +912,7 @@ impl AnvilApp {
         self.live_motors_enabled = enabled;
         if self.mode == WorkspaceMode::Physics || self.live_sim.is_some() {
             let was_playing = self.live_playing;
-            let session = if enabled {
-                LiveSession::Test
-            } else {
-                LiveSession::Poke
-            };
-            if self.start_live_sim(session) {
+            if self.start_live_sim(self.live_session_for_motors()) {
                 self.live_playing = was_playing || self.mode == WorkspaceMode::Physics;
             }
         }
@@ -1242,6 +1258,11 @@ impl AnvilApp {
     }
 
     fn apply_new_assembly(&mut self, assembly: Arc<Assembly>, switched: bool, refit_camera: bool) {
+        let scene_start = |assembly: &Assembly, idx: usize| {
+            let scene = assembly.physics_scenes.get(idx);
+            scene.map(|scene| (scene.name.clone(), scene.motors))
+        };
+        let old_scene_start = scene_start(&self.assembly, self.selected_scene_idx);
         self.assembly = assembly;
         self.staged_assembly = None;
         self.design_gen += 1;
@@ -1255,23 +1276,21 @@ impl AnvilApp {
         if switched || self.selected_test_idx >= self.assembly.tests.len() {
             self.selected_test_idx = preferred_interactive_test_idx(&self.assembly);
             self.user_selected_test = false;
-            self.contact_mode_override = None;
-            self.sim_dt_override = None;
-            self.sim_gravity_override = None;
-            self.sim_ground_override = None;
+            self.clear_solver_overrides();
         }
 
-        self.sim_run = None;
+        if switched || self.selected_scene_idx >= self.assembly.physics_scenes.len() {
+            self.selected_scene_idx = 0;
+        }
+        let scene_changed = switched
+            || scene_start(&self.assembly, self.selected_scene_idx) != old_scene_start;
+
         self.live_sim = None;
         self.live_playing = false;
         self.live_error = None;
         self.release_parts();
         self.last_poke_feedback = None;
-        self.sim_result = None;
-        self.sim_result_params.clear();
-        self.keyframe_idx = 0;
-        self.playback_playing = false;
-        self.playback_time_s = 0.0;
+        self.discard_sim_result();
         self.pose_source = PoseSource::Design;
         self.render_options.pose_overrides = None;
         self.print_layout_poses = None;
@@ -1280,7 +1299,6 @@ impl AnvilApp {
             self.print_report = None;
             self.build_step = 0;
             self.assembly_autoplay = false;
-            self.live_motors_enabled = false;
             self.user_hidden_parts.clear();
             self.user_part_opacity.clear();
             self.context_menu = None;
@@ -1302,6 +1320,13 @@ impl AnvilApp {
         self.reset_stress(switched);
 
         self.clear_picks();
+
+        if scene_changed {
+            self.live_motors_enabled = false;
+            if self.mode == WorkspaceMode::Physics {
+                self.adopt_physics_scene();
+            }
+        }
 
         self.section_offset = Self::default_section_offset(&self.assembly, self.section_axis);
         self.apply_mode_stage(refit_camera || switched, false);
@@ -1531,7 +1556,7 @@ impl AnvilApp {
     }
 
     fn script_contact_mode(&self) -> ContactMode {
-        self.declared_sim_test()
+        self.declared_live_scenario()
             .map_or(ContactMode::Hybrid, |t| t.contact_mode)
     }
 
@@ -1547,19 +1572,26 @@ impl AnvilApp {
         }
     }
 
-    pub(crate) fn select_test(&mut self, idx: usize) {
-        self.selected_test_idx = idx;
-        self.user_selected_test = true;
+    pub(super) fn clear_solver_overrides(&mut self) {
         self.contact_mode_override = None;
         self.sim_dt_override = None;
         self.sim_gravity_override = None;
         self.sim_ground_override = None;
-        self.rebuild_live_sim();
+    }
+
+    /// Selects the test to verify, which live physics plays as well if there are no scenes.
+    pub(crate) fn select_test(&mut self, idx: usize) {
+        self.selected_test_idx = idx;
+        self.user_selected_test = true;
+        if self.physics_scene().is_none() {
+            self.clear_solver_overrides();
+            self.rebuild_live_sim();
+        }
     }
 
     pub(crate) fn set_sim_dt(&mut self, dt_s: f32) {
         let base_dt = self
-            .declared_sim_test()
+            .declared_live_scenario()
             .map_or_else(|| SimTestDef::default().dt_s, |t| t.dt_s);
         let next = ((dt_s - base_dt).abs() > 1e-6).then_some(dt_s);
         if self.sim_dt_override != next {
@@ -1570,7 +1602,7 @@ impl AnvilApp {
 
     pub(crate) fn set_sim_gravity(&mut self, enabled: bool) {
         let base_gravity = self
-            .declared_sim_test()
+            .declared_live_scenario()
             .map_or_else(|| SimTestDef::default().gravity, |t| t.gravity);
         let next = (enabled != base_gravity).then_some(enabled);
         if self.sim_gravity_override != next {
@@ -1581,7 +1613,7 @@ impl AnvilApp {
 
     pub(crate) fn set_sim_ground(&mut self, enabled: bool) {
         let base_ground = self
-            .declared_sim_test()
+            .declared_live_scenario()
             .map_or_else(|| SimTestDef::default().ground_plane, |t| t.ground_plane);
         let next = (enabled != base_ground).then_some(enabled);
         if self.sim_ground_override != next {
@@ -1590,10 +1622,10 @@ impl AnvilApp {
         }
     }
 
+    /// The scenario of live physics with the solver settings that the user changed.
     pub(crate) fn current_sim_test(&self) -> SimTestDef {
         let mut test = self
-            .declared_sim_test()
-            .cloned()
+            .declared_live_scenario()
             .unwrap_or_default();
         test.contact_mode = self.contact_mode();
         if let Some(dt_s) = self.sim_dt_override {
@@ -1618,12 +1650,7 @@ impl AnvilApp {
                 true
             }
             _ => {
-                let session = if self.live_motors_enabled {
-                    LiveSession::Test
-                } else {
-                    LiveSession::Poke
-                };
-                self.start_live_sim(session)
+                self.start_live_sim(self.live_session_for_motors())
             }
         }
     }
@@ -1646,8 +1673,10 @@ impl AnvilApp {
 
     fn start_live_sim(&mut self, session: LiveSession) -> bool {
         self.release_parts();
-        let started = self.stage_for_selected_test().and_then(|assembly| {
+        let started = self.stage_for_live_scenario().and_then(|assembly| {
             let mut test = self.current_sim_test();
+            // The user may have switched the motors since.
+            test.motors = Some(self.live_motors_enabled);
             if session == LiveSession::Poke {
                 test.pushes.clear();
             }
@@ -1679,8 +1708,11 @@ impl AnvilApp {
     fn show_live_sim(&mut self) {
         if let Some(sim) = &self.live_sim {
             self.playback_playing = false;
-            self.pose_source = PoseSource::LiveSim;
             self.render_options.pose_overrides = Some(sim.current_poses());
+            if self.pose_source != PoseSource::LiveSim {
+                self.pose_source = PoseSource::LiveSim;
+                self.sync_physics_stage();
+            }
         }
     }
 
@@ -1722,18 +1754,26 @@ impl AnvilApp {
         self.show_live_sim();
     }
 
+    /// Drops the result of a verification test, also of one that is still running.
+    fn discard_sim_result(&mut self) {
+        self.sim_run = None;
+        self.sim_result = None;
+        self.sim_result_params.clear();
+        self.keyframe_idx = 0;
+        self.playback_playing = false;
+        self.playback_time_s = 0.0;
+    }
+
     pub(crate) fn reset_live_sim(&mut self) {
         self.live_error = None;
         self.release_parts();
-        self.playback_playing = false;
-        self.sim_result = None;
-        self.keyframe_idx = 0;
+        self.discard_sim_result();
         if let Some(sim) = &mut self.live_sim {
             sim.reset();
             self.show_live_sim();
             self.live_playing = self.mode == WorkspaceMode::Physics;
         } else if self.mode == WorkspaceMode::Physics {
-            if self.start_live_sim(LiveSession::Poke) {
+            if self.start_live_sim(self.live_session_for_motors()) {
                 self.live_playing = true;
             }
         } else {
@@ -1750,11 +1790,7 @@ impl AnvilApp {
         self.release_parts();
         self.sync_physics_stage();
         if self.mode == WorkspaceMode::Physics {
-            if self.start_live_sim(if self.live_motors_enabled {
-                LiveSession::Test
-            } else {
-                LiveSession::Poke
-            }) {
+            if self.start_live_sim(self.live_session_for_motors()) {
                 self.live_playing = true;
             }
         } else if self.pose_source == PoseSource::LiveSim {
@@ -1763,18 +1799,28 @@ impl AnvilApp {
         }
     }
 
+    /// Verifies the selected test. The solver settings of the user belong to live physics, so they
+    /// apply only if that plays the same test.
     pub(crate) fn start_background_sim_test(&mut self, ctx: &egui::Context) {
         if self.sim_run.is_some() {
             return;
         }
+        let has_scenes = self.physics_scene().is_some();
         let assembly = match self.stage_for_selected_test() {
             Ok(assembly) => assembly,
             Err(err) => {
                 self.set_status(format!("Simulation failed: {err:#}"), true);
+                if has_scenes && self.live_sim.is_none() {
+                    self.rebuild_live_sim();
+                }
                 return;
             }
         };
-        let test = self.current_sim_test();
+        let test = if has_scenes {
+            self.declared_sim_test().cloned().unwrap_or_default()
+        } else {
+            self.current_sim_test()
+        };
         self.spawn_sim_run(ctx, move || {
             anvil_sim::run_simulation(&assembly, None, Some(test)).map_err(|e| format!("{e:#}"))
         });
@@ -1861,6 +1907,7 @@ impl AnvilApp {
         } else if self.pose_source == PoseSource::Keyframe {
             self.pose_source = PoseSource::Design;
             self.render_options.pose_overrides = None;
+            self.sync_physics_stage();
         }
     }
 
@@ -1887,8 +1934,11 @@ impl AnvilApp {
             return;
         };
         self.keyframe_idx = idx;
-        self.pose_source = PoseSource::Keyframe;
         self.render_options.pose_overrides = Some(keyframe.poses.clone());
+        if self.pose_source != PoseSource::Keyframe {
+            self.pose_source = PoseSource::Keyframe;
+            self.sync_physics_stage();
+        }
     }
 
     fn print_inputs(&self) -> PrintInputs {
@@ -2015,8 +2065,11 @@ impl AnvilApp {
         let Some(part) = assembly.part_by_name(name) else {
             return;
         };
-        if part.fixed {
+        if self.is_fixed_by_script(name) {
             self.set_status(format!("`{name}` is fixed and cannot be pushed"), false);
+            return;
+        }
+        if self.explain_anchor(name) {
             return;
         }
         let mass_kg = part.stats.mass_g / 1000.0;

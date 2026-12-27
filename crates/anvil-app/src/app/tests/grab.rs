@@ -27,22 +27,22 @@ fn scenes(output: egui::FullOutput) -> Vec<Rect> {
 }
 
 /// Where a designed point of a part is on screen.
-fn on_screen(gui: &mut Gui, part: &str, designed: Vec3) -> Pos2 {
+pub(super) fn on_screen(gui: &mut Gui, part: &str, designed: Vec3) -> Pos2 {
     let rect = scenes(gui.frame())[0];
-    let drawn = Placement::drawn(&gui.app.assembly, &gui.app.render_options);
+    let drawn = Placement::drawn(gui.app.display_assembly(), &gui.app.render_options);
     let point = drawn.place_point(part, designed);
     let view_proj = gui.app.camera.view_proj(rect.aspect_ratio());
     project_world_to_screen(point, view_proj, rect).unwrap()
 }
 
 /// Presses the button and moves far enough for a drag.
-fn start_drag(gui: &mut Gui, from: Pos2, by: egui::Vec2) {
+pub(super) fn start_drag(gui: &mut Gui, from: Pos2, by: egui::Vec2) {
     gui.move_to(from);
     gui.button(from, true);
     gui.move_to(from + by);
 }
 
-fn hold(gui: &mut Gui, frames: usize) {
+pub(super) fn hold(gui: &mut Gui, frames: usize) {
     for _ in 0..frames {
         gui.frame();
     }
@@ -126,13 +126,18 @@ fn the_tether_is_drawn_from_the_part_to_the_pointer() {
     let from = on_screen(&mut gui, "block", ON_BLOCK);
     let by = egui::vec2(0.0, -60.0);
     start_drag(&mut gui, from, by);
+    let rect = scenes(gui.frame())[0];
     let shapes = flat_shapes(gui.frame());
     let line = shapes.iter().find_map(|shape| match shape {
         Shape::LineSegment { points, stroke } if stroke.width == 2.0 => Some(*points),
         _ => None,
     });
     let [held, target] = line.expect("the tether is drawn");
-    assert!(held.distance(from) < 30.0 && target.distance(from + by) < 0.5);
+    assert!(target.distance(from + by) < 0.5, "{target:?}");
+    let view_proj = gui.app.camera.view_proj(rect.aspect_ratio());
+    let part = project_world_to_screen(gui.app.grab_tether().unwrap()[0], view_proj, rect);
+    assert!(held.distance(part.unwrap()) < 0.5, "{held:?} {part:?}");
+    assert!(held.y < from.y && held.y > target.y, "{held:?}");
 
     gui.button(from + by, false);
     let shapes = flat_shapes(gui.frame());

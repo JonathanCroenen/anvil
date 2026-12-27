@@ -245,6 +245,7 @@ pub enum IconKind {
     Highlight,
     Fit,
     Reset,
+    Anchor,
 }
 
 /// Paints a crisp vector icon centered inside `rect`.
@@ -333,6 +334,27 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: IconKind, color: Co
                     Stroke::new(1.2, color),
                 );
             }
+        }
+        IconKind::Anchor => {
+            let ring_r = r * 0.22;
+            let ring = Pos2::new(c.x, c.y - r * 0.68);
+            painter.circle_stroke(ring, ring_r, stroke);
+            let bottom = c.y + r * 0.88;
+            painter.line_segment([Pos2::new(c.x, ring.y + ring_r), Pos2::new(c.x, bottom)], stroke);
+            let bar_y = c.y - r * 0.18;
+            painter.line_segment(
+                [Pos2::new(c.x - r * 0.4, bar_y), Pos2::new(c.x + r * 0.4, bar_y)],
+                stroke,
+            );
+            // The flukes: the lower half of an ellipse that ends at the foot of the shank.
+            let flukes = (0..=12)
+                .map(|i| {
+                    let a = std::f32::consts::PI * i as f32 / 12.0;
+                    let y = c.y + r * 0.2;
+                    Pos2::new(c.x + r * 0.82 * a.cos(), y + (bottom - y) * a.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::line(flukes, stroke));
         }
         IconKind::Reset => {
             let arc_r = r * 0.78;

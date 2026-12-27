@@ -3,9 +3,9 @@
 //! Each workspace mode surfaces only its core controls cleanly inside the viewport so the 3D scene
 //! stays front-and-center and secondary details stay tucked inside the collapsible drawer.
 
-use super::{FileDialogState, SectionAxis, safe_stem};
-use crate::app::{AnvilApp, StressContextStyle, WorkspaceMode};
-use crate::overlay::ViewportTool;
+use super::{FileDialogState, SectionAxis, contact_mode_label, safe_stem};
+use crate::app::{AnvilApp, PoseSource, StressContextStyle, WorkspaceMode};
+use crate::overlay::{ViewportTool, bottom_dock_id};
 use crate::strength::{Safety, format_safety_factor};
 use crate::theme::{
     ACCENT, ACCENT_HOVER, ACCENT_SURFACE, AMBER, AMBER_SURFACE, BG_PILL, BORDER_SUBTLE, GREEN,
@@ -31,10 +31,11 @@ impl AnvilApp {
             return;
         }
 
-        // Top-left mode summary card (Stress legend / Print summary / Annotation input popup)
+        // Top-left mode summary card (Stress legend / Print summary / Physics scene / Annotation input popup)
         match self.mode {
             WorkspaceMode::Stress => self.draw_stress_floating_card(ctx, viewport_rect),
             WorkspaceMode::Print => self.draw_print_floating_badge(ctx, viewport_rect),
+            WorkspaceMode::Physics => self.draw_physics_floating_badge(ctx, viewport_rect),
             WorkspaceMode::Cad if self.pending_annotation.is_some() => {
                 self.draw_annotation_composer(ctx, viewport_rect);
             }
@@ -43,7 +44,7 @@ impl AnvilApp {
 
         // Bottom-center primary floating action dock tailored to the active mode
         let bottom_anchor = Pos2::new(viewport_rect.center().x, viewport_rect.bottom() - 14.0);
-        egui::Area::new(egui::Id::unique("anvil_viewport_bottom_dock"))
+        egui::Area::new(bottom_dock_id())
             .order(egui::Order::Foreground)
             .fade_in(false)
             .pivot(Align2::CENTER_BOTTOM)
@@ -321,8 +322,50 @@ impl AnvilApp {
     }
 
     // -----------------------------------------------------------------------------------------
-    // 3. Physics mode floating dock (Grab | Impulse | Motors | Play/Pause | Reset | Run Test)
+    // 3. Physics mode floating dock (Scenes | Grab / Impulse | Play/Pause / Reset / Motors | Anchors)
+    //    & top-left scene card
     // -----------------------------------------------------------------------------------------
+
+    /// Tells what to do in the scene that live physics plays.
+    fn draw_physics_floating_badge(&self, ctx: &egui::Context, viewport_rect: Rect) {
+        if self.pose_source == PoseSource::Keyframe {
+            return;
+        }
+        let Some(scene) = self.physics_scene() else {
+            return;
+        };
+        let Some(description) = &scene.description else {
+            return;
+        };
+        let mut setup = contact_mode_label(self.contact_mode()).to_owned();
+        if self.has_motorized_joints() {
+            setup += if self.live_motors_enabled {
+                " · Motors on"
+            } else {
+                " · Motors off"
+            };
+        }
+        let pos = Pos2::new(viewport_rect.left() + 14.0, viewport_rect.top() + 14.0);
+        egui::Area::new(egui::Id::unique("anvil_physics_badge"))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .fixed_pos(pos)
+            .interactable(false)
+            .show(ctx, |ui| {
+                floating_card_frame().show(ui, |ui| {
+                    ui.set_max_width(290.0);
+                    ui.label(
+                        RichText::new(&scene.name)
+                            .size(13.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(RichText::new(description).size(11.5).color(TEXT_SECONDARY));
+                    ui.add_space(6.0);
+                    status_pill(ui, &setup, ACCENT_HOVER, ACCENT_SURFACE);
+                });
+            });
+    }
 
     fn draw_physics_dock(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
@@ -370,46 +413,32 @@ impl AnvilApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                    if self.assembly.tests.len() > 1 {
-                        let test_names: Vec<String> =
-                            self.assembly.tests.iter().map(|t| t.name.clone()).collect();
-                        let selected_name = test_names
-                            .get(self.selected_test_idx)
-                            .cloned()
-                            .unwrap_or_else(|| "default".into());
-                        let mut next_idx = None;
-                        egui::ComboBox::from_id_salt("physics_dock_test_select")
-                            .selected_text(RichText::new(&selected_name).size(12.0))
-                            .width(126.0)
-                            .show_ui(ui, |ui| {
-                                for (idx, name) in test_names.iter().enumerate() {
-                                    if ui
-                                        .selectable_label(self.selected_test_idx == idx, name)
-                                        .clicked()
-                                    {
-                                        next_idx = Some(idx);
-                                    }
-                                }
-                            });
-                        if let Some(idx) = next_idx {
-                            self.select_test(idx);
+                    let scenes = self.assembly.physics_scenes.iter();
+                    let scenes: Vec<_> = scenes
+                        .map(|scene| (scene.name.clone(), scene.description.clone()))
+                        .collect();
+                    for (idx, (name, description)) in scenes.iter().enumerate() {
+                        let active = self.selected_scene_idx == idx
+                            && self.pose_source != PoseSource::Keyframe;
+                        if dock_toggle(ui, active, name)
+                            .on_hover_text(
+                                description
+                                    .as_deref()
+                                    .unwrap_or("Start this physics scene from the beginning"),
+                            )
+                            .clicked()
+                        {
+                            self.select_physics_scene(idx);
                             ctx.request_repaint();
                         }
+                    }
+                    if !scenes.is_empty() {
                         dock_divider(ui);
                     }
 
                     if !self.current_sim_test().gravity {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Zero-G").size(12.0).strong().color(AMBER),
-                                )
-                                .fill(AMBER_SURFACE)
-                                .stroke(Stroke::new(1.0, AMBER))
-                                .corner_radius(CornerRadius::same(99))
-                                .min_size(Vec2::new(0.0, 26.0)),
-                            )
-                            .on_hover_text("Gravity is off for this test — click to enable gravity")
+                        if amber_pill_button(ui, "Zero-G")
+                            .on_hover_text("Gravity is off — click to enable gravity")
                             .clicked()
                         {
                             self.set_sim_gravity(true);
@@ -441,24 +470,6 @@ impl AnvilApp {
                         .on_hover_text("Impulse force magnitude (drag or click to type any value)");
                     }
 
-                    if self.has_motorized_joints() {
-                        dock_divider(ui);
-                        let motor_lbl = if self.live_motors_enabled {
-                            "Motors: On"
-                        } else {
-                            "Motors: Off"
-                        };
-                        if dock_toggle(ui, self.live_motors_enabled, motor_lbl)
-                            .on_hover_text(
-                                "Turn motors off to spin gears & linkages freely by hand; turn on to run scripted motors",
-                            )
-                            .clicked()
-                        {
-                            self.set_live_motors_enabled(!self.live_motors_enabled);
-                            ctx.request_repaint();
-                        }
-                    }
-
                     dock_divider(ui);
 
                     let play_label = if self.live_playing { "Pause" } else { "Play" };
@@ -479,23 +490,32 @@ impl AnvilApp {
                         ctx.request_repaint();
                     }
 
-                    if !self.assembly.tests.is_empty() {
-                        dock_divider(ui);
-                        let running = self.sim_run.is_some();
-                        let label = if running { "Testing..." } else { "Run Test" };
-                        if ui
-                            .add_enabled(
-                                !running,
-                                egui::Button::new(RichText::new(label).size(12.5))
-                                    .fill(BG_PILL)
-                                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                                    .corner_radius(CornerRadius::same(7))
-                                    .min_size(Vec2::new(0.0, 28.0)),
+                    if self.has_motorized_joints() {
+                        let motor_lbl = if self.live_motors_enabled {
+                            "Motors: On"
+                        } else {
+                            "Motors: Off"
+                        };
+                        if dock_toggle(ui, self.live_motors_enabled, motor_lbl)
+                            .on_hover_text(
+                                "Turn motors off to spin gears & linkages freely by hand; turn on to run scripted motors",
                             )
-                            .on_hover_text("Run full scripted physics test & tipping sweep")
                             .clicked()
                         {
-                            self.start_background_sim_test(&ctx);
+                            self.set_live_motors_enabled(!self.live_motors_enabled);
+                            ctx.request_repaint();
+                        }
+                    }
+
+                    let anchored = self.anchored_part_count();
+                    if anchored > 0 {
+                        dock_divider(ui);
+                        if amber_pill_button(ui, &format!("{anchored} anchored"))
+                            .on_hover_text("Click to release all anchored parts")
+                            .clicked()
+                        {
+                            self.unpin_all_live_parts();
+                            ctx.request_repaint();
                         }
                     }
                 });
@@ -782,6 +802,17 @@ impl AnvilApp {
     }
 }
 
+/// Clickable amber pill for a condition that a click ends.
+fn amber_pill_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).size(12.0).strong().color(AMBER))
+            .fill(AMBER_SURFACE)
+            .stroke(Stroke::new(1.0, AMBER))
+            .corner_radius(CornerRadius::same(99))
+            .min_size(Vec2::new(0.0, 26.0)),
+    )
+}
+
 fn safety_colors(sf: f32) -> (Color32, Color32) {
     match Safety::of(sf) {
         Safety::Safe => (GREEN, GREEN_SURFACE),
@@ -837,7 +868,14 @@ impl AnvilApp {
 
         // Keep the floating menu safely inside the viewport bounds.
         let menu_w = 248.0;
-        let menu_h = 240.0;
+        let anchor_part = menu
+            .part
+            .as_deref()
+            .filter(|name| self.mode == WorkspaceMode::Physics && !self.is_fixed_by_script(name));
+        let any_anchored =
+            self.mode == WorkspaceMode::Physics && self.anchored_part_count() > 0;
+        let anchor_rows = usize::from(anchor_part.is_some()) + usize::from(any_anchored);
+        let menu_h = 240.0 + 32.0 * anchor_rows as f32;
         let clamped_pos = Pos2::new(
             menu.pos.x.clamp(
                 viewport_rect.left() + 8.0,
@@ -940,6 +978,25 @@ impl AnvilApp {
                             }
                         });
 
+                        if anchor_part.is_some() {
+                            let anchored = self.is_anchored(part_name);
+                            let (label, hint) = if anchored {
+                                ("Release Anchor", "Let this part move again")
+                            } else {
+                                (
+                                    "Anchor in Space",
+                                    "Hold this part where it is while you move the others",
+                                )
+                            };
+                            if icon_menu_row(ui, IconKind::Anchor, label, anchored)
+                                .on_hover_text(hint)
+                                .clicked()
+                            {
+                                self.toggle_live_pin(part_name);
+                                close_menu = true;
+                            }
+                        }
+
                         let mut opacity_pct =
                             (self.effective_part_opacity(part_name) * 100.0).round() as u32;
                         ui.add_space(2.0);
@@ -1015,6 +1072,13 @@ impl AnvilApp {
                             self.render_options.show_payloads = !self.render_options.show_payloads;
                             close_menu = true;
                         }
+                    }
+
+                    if any_anchored
+                        && icon_menu_row(ui, IconKind::Reset, "Release All Anchors", false).clicked()
+                    {
+                        self.unpin_all_live_parts();
+                        close_menu = true;
                     }
 
                     if !self.user_hidden_parts.is_empty() {

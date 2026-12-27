@@ -76,6 +76,11 @@ pub struct OverlayData<'a> {
     pub status_message: Option<(&'a str, bool)>,
 }
 
+/// The area of the dock at the bottom of the viewport.
+pub(crate) fn bottom_dock_id() -> egui::Id {
+    egui::Id::unique("anvil_viewport_bottom_dock")
+}
+
 /// Projects a 3D world-space point (mm) into `egui` viewport coordinates.
 ///
 /// Returns `None` when the point lies outside the `0..1` clip depth range.
@@ -414,7 +419,14 @@ fn draw_minimal_toast(painter: &egui::Painter, data: &OverlayData<'_>) {
         data.rect.left() + margin,
         data.rect.bottom() - margin - box_size.y,
     );
-    let box_rect = Rect::from_min_size(box_min, box_size);
+    let mut box_rect = Rect::from_min_size(box_min, box_size);
+    // The dock is painted on top, so a message that reaches it goes above it.
+    let dock = painter
+        .ctx()
+        .memory(|memory| memory.area_rect(bottom_dock_id()));
+    if let Some(dock) = dock.filter(|dock| dock.intersects(box_rect)) {
+        box_rect = box_rect.translate(Vec2::new(0.0, dock.top() - margin - box_rect.bottom()));
+    }
     painter.rect_filled(box_rect, CornerRadius::same(8), BG_FLOATING);
     painter.rect_stroke(
         box_rect,

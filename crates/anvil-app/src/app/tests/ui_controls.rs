@@ -97,10 +97,11 @@ fn physics_drawer_solver_overrides_propagate_to_test_and_stage() {
         SceneStage::Tabletop { .. }
     ));
 
-    // Selecting a test resets session solver overrides.
+    // The verification test does not touch them, but starting a scene does.
     gui.click_text("1/480s");
-    assert!(gui.app.sim_dt_override.is_some());
     gui.app.select_test(0);
+    assert!(gui.app.sim_dt_override.is_some());
+    gui.app.select_physics_scene(0);
     assert_eq!(gui.app.sim_dt_override, None);
     assert_eq!(gui.app.sim_gravity_override, None);
     assert_eq!(gui.app.sim_ground_override, None);
@@ -123,6 +124,7 @@ fn entering_physics_mode_prefers_gravity_test_and_shows_zero_g_pill() {
         SceneStage::Tabletop { .. }
     ));
     assert!(!gui.shows_text("Zero-G"));
+    gui.app.drawer_open = true;
     assert!(gui.shows_text("stand_stability"));
 
     // Explicitly selecting the zero-G test switches to StudioGrid and renders the Zero-G pill.

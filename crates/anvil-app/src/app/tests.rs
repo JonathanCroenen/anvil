@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 mod build_preview;
 mod grab;
 mod history;
+mod physics_scenes;
 mod staging;
 mod stress;
 mod ui_controls;
@@ -1141,7 +1142,7 @@ fn built_in_examples_open_and_draw_across_all_modes() {
 }
 
 #[test]
-fn physics_mode_opens_ready_on_tabletop_with_freehand_gears() {
+fn physics_mode_opens_ready_on_tabletop_with_spinning_gears() {
     // Grounded tests (like phone stand) show the Tabletop stage at the test's ground plane.
     let mut stand = Gui::new(PHONE_STAND_JS);
     stand.click_text("Physics");
@@ -1153,10 +1154,12 @@ fn physics_mode_opens_ready_on_tabletop_with_freehand_gears() {
     assert_eq!(gui.app.mode, WorkspaceMode::Physics);
     assert_eq!(gui.app.render_options.stage, SceneStage::StudioGrid);
     assert_eq!(gui.app.active_tool, ViewportTool::Grab);
-    assert!(!gui.app.live_motors_enabled, "freehand by default so user controls gears");
+    assert!(gui.app.live_motors_enabled, "as the first scene declares");
     assert!(gui.app.live_playing && gui.app.live_sim.is_some());
 
-    // Advance without touching: gears stay stationary instead of spinning at fixed motor speed.
+    // Without motors, gears that nobody touches stay stationary.
+    gui.click_text("Motors: On");
+    assert!(!gui.app.live_motors_enabled);
     for _ in 0..30 {
         gui.app.advance_live_sim(1.0 / 60.0);
     }
