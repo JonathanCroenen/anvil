@@ -853,11 +853,10 @@ impl Cantilever {
             turned(self.point),
             load("beam", turned(self.force), SupportMode::Auto),
         );
-        let up = Some(turned(self.print_up));
         if on_load {
-            case.layer_normal = up;
+            case.layer_normal = Some(turned(self.print_up));
         } else {
-            beam.print_up = up;
+            beam.print_up = Some(self.print_up.to_array());
         }
         analyze_jointed(vec![beam], vec![hold], case)
     }
@@ -1015,4 +1014,34 @@ fn unusable_layer_directions_are_errors() {
         assert!(solve(Some([0.0, 0.0, 1.0]), Some(bad)).is_err());
     }
     assert!(solve(None, Some([f32::MAX; 3])).is_ok());
+}
+
+#[test]
+fn print_up_rotates_with_initial_pose() {
+    let mut flat = part("beam", beam_mesh());
+    flat.print_up = Some([0.0, 0.0, 1.0]);
+    let flat_report = analyze(
+        flat.clone(),
+        load("beam", [0.0, 0.0, -10.0], SupportMode::MinX),
+    )
+    .report;
+    assert_eq!(flat_report.max_layer_peel_mpa, 0.0);
+
+    // Rotate the same flat-printed beam 90 deg around Y via initial_pose; print_up stays local [0,0,1]
+    // and rotates into world [-1,0,0], so bending still runs cleanly along the print layers.
+    let mut tilted = flat;
+    tilted.initial_pose = Pose::from_pos_euler_deg([0.0; 3], [0.0, -90.0, 0.0]);
+    tilted.recompute_stats();
+    let tilted_report = analyze(
+        tilted,
+        load("beam", [10.0, 0.0, 0.0], SupportMode::MinZ),
+    )
+    .report;
+    assert_close(tilted_report.layer_normal[0], -1.0, 1e-4);
+    assert!(tilted_report.max_layer_peel_mpa < 1e-4, "{:?}", tilted_report);
+    assert_close(
+        tilted_report.layer_safety_factor,
+        flat_report.layer_safety_factor,
+        1e-3,
+    );
 }

@@ -70,6 +70,8 @@ pub struct BridgeViewSync {
     pub overhang_heatmap: Option<bool>,
     #[serde(default)]
     pub overhang_angle_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_orient: Option<bool>,
     #[serde(default)]
     pub hidden_parts: Option<Vec<String>>,
     #[serde(default)]

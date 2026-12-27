@@ -266,9 +266,10 @@ pub struct Part {
     pub initial_pose: Pose,
     pub collider_hint: ColliderHint,
     pub explode_dir: Option<[f32; 3]>,
-    /// Optional FDM print-bed up vector `[x, y, z]` in world coordinates at the initial pose.
-    /// Defaults to `[0, 0, 1]` when omitted. Used by stress analysis so parts staged off their
-    /// print orientation still evaluate layer delamination along their actual print layers.
+    /// Optional FDM print-bed up vector `[x, y, z]` in the part's local frame (transformed into
+    /// world space by `initial_pose.rotation`, defaulting to world `[0, 0, 1]` when omitted).
+    /// Honored by print auto-orientation and stress layer-delamination analysis so parts staged
+    /// off their print orientation keep consistent layer normals across printing and FEA.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub print_up: Option<[f32; 3]>,
     pub stats: PartStats,

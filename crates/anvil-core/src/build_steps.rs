@@ -74,9 +74,7 @@ impl Assembly {
                 }
                 let (pose, guide) = choreographed_pose(part, motion, t);
                 poses.insert(part.name.clone(), pose);
-                if t < 0.99
-                    && let Some(line) = guide
-                {
+                if let Some(line) = guide {
                     guides.push(line);
                 }
             } else if is_active {
@@ -96,9 +94,7 @@ impl Assembly {
                 };
                 let (pose, guide) = choreographed_pose(part, &synthesized, t);
                 poses.insert(part.name.clone(), pose);
-                if t < 0.99
-                    && let Some(line) = guide
-                {
+                if let Some(line) = guide {
                     guides.push(line);
                 }
             } else {

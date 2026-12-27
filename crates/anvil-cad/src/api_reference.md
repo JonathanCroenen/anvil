@@ -154,10 +154,11 @@ is simulated but not printed, such as a phone. Options:
   the assembly diagonal, **not millimeters**: at full explode (`explode_factor` 1) a
   vector of length 1 moves the part by half the diagonal. Typical lengths are 0.3 to 1.0, e.g.
   `[0, 0, 0.6]`; a value like `[0, 0, 40]` throws the part far out of view
-- `print_up: [x, y, z]`: optional unit vector (world coordinates at the initial pose) pointing
-  along this part's FDM print-bed +Z axis (defaults to `[0, 0, 1]`). Set this when a part is
-  staged tilted or upright in its assembled pose so structural stress analysis evaluates layer
-  delamination against the actual printed layers rather than world Z
+- `print_up: [x, y, z]`: optional unit vector (in the solid's local frame, rotated automatically
+  by `rot` when `rot` is used) pointing along this part's FDM print-bed +Z axis (defaults to
+  world `[0, 0, 1]`). Honored by both print auto-orientation (`analyze_printability`,
+  `export_model`, Print mode) and structural stress layer-delamination checks so printing and
+  stress analysis always agree on the part's print layers
 - `collider`: `"auto"` (default; exact where known, otherwise a convex decomposition), `"convex"`,
   `"compound"` or `"trimesh"`
 

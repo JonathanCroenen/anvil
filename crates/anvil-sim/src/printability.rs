@@ -326,6 +326,18 @@ fn shelf_pack(
 }
 
 fn best_print_rotation(part: &Part, overhang_angle_deg: f32) -> Quat {
+    if let Some(up) = part.print_up {
+        let local_up = DVec3::new(f64::from(up[0]), f64::from(up[1]), f64::from(up[2]));
+        if local_up.is_finite() && local_up.length() > 1e-6 {
+            let unit = local_up.normalize();
+            let q = if unit.dot(DVec3::Z) < -0.999_999 {
+                DQuat::from_rotation_x(std::f64::consts::PI)
+            } else {
+                DQuat::from_rotation_arc(unit, DVec3::Z)
+            };
+            return q.as_quat().normalize();
+        }
+    }
     let base_rot = {
         let q = Quat::from_array(part.initial_pose.rotation);
         if q.is_finite() && q.length() > 1e-6 {
@@ -1314,5 +1326,18 @@ mod tests {
         let mut open = part("open", MeshData::default());
         open.recompute_stats();
         assert_eq!(analyze(vec![open]).parts[0].min_wall_point_mm, None);
+    }
+
+    #[test]
+    fn auto_orient_honors_explicit_print_up() {
+        let mut bar = part("bar", box_mesh([0.0, 0.0, 0.0], [40.0, 10.0, 10.0]));
+        bar.print_up = Some([1.0, 0.0, 0.0]);
+        let scene = assembly(vec![bar], vec![]);
+        let poses = compute_optimal_print_layout_for_bed(&scene, 45.0, 6.0, Some([220.0; 2]));
+        let report = analyze_printability_with_poses(&scene, Some(&poses), 0.4, 45.0, BED, 0.2);
+        let bar = &report.parts[0];
+        // Standing the 40 mm axis along +Z yields height 40 mm and 10 x 10 mm footprint.
+        assert!((bar.size_mm[2] - 40.0).abs() < 0.05, "{bar:?}");
+        assert!((bar.bed_contact_area_mm2 - 100.0).abs() < 1.0, "{bar:?}");
     }
 }

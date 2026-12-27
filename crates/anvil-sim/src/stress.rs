@@ -376,19 +376,41 @@ fn eval_vertex_severity(
 
 /// Unit vector along which the layers of the part are stacked, in world space.
 fn resolve_layer_normal(part: &Part, load: &LoadCase) -> Result<DVec3> {
-    let (source, vector) = match (load.layer_normal, part.print_up) {
-        (Some(normal), _) => ("layer_normal of the load on", normal),
-        (None, Some(up)) => ("print_up of", up),
-        (None, None) => return Ok(DVec3::Z),
-    };
-    let normal = double(vector);
-    if !normal.is_finite() || normal.length() <= MIN_LAYER_NORMAL_LENGTH {
-        bail!(
-            "the {source} '{}' needs a finite direction other than zero, got {vector:?}",
-            part.name
-        );
+    if let Some(vector) = load.layer_normal {
+        let normal = double(vector);
+        if !normal.is_finite() || normal.length() <= MIN_LAYER_NORMAL_LENGTH {
+            bail!(
+                "the layer_normal of the load on '{}' needs a finite direction other than zero, got {vector:?}",
+                part.name
+            );
+        }
+        return Ok(normal.normalize());
     }
-    Ok(normal.normalize())
+    if let Some(vector) = part.print_up {
+        let local = double(vector);
+        if !local.is_finite() || local.length() <= MIN_LAYER_NORMAL_LENGTH {
+            bail!(
+                "the print_up of '{}' needs a finite direction other than zero, got {vector:?}",
+                part.name
+            );
+        }
+        let pose_rot = {
+            let r = part.initial_pose.rotation;
+            let q = glam::DQuat::from_xyzw(
+                f64::from(r[0]),
+                f64::from(r[1]),
+                f64::from(r[2]),
+                f64::from(r[3]),
+            );
+            if q.is_finite() && q.length() > 1e-6 {
+                q.normalize()
+            } else {
+                glam::DQuat::IDENTITY
+            }
+        };
+        return Ok((pose_rot * local.normalize()).normalize());
+    }
+    Ok(DVec3::Z)
 }
 
 fn double(v: [f32; 3]) -> DVec3 {
