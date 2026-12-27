@@ -9,6 +9,7 @@ use anvil_core::{
 use anvil_render::{OffscreenRenderer, RenderOptions, SectionPlane, ViewPreset};
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
+use glam::Vec3;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -706,7 +707,7 @@ pub struct StressOutput {
 
 pub fn run_stress(args: &StressArgs) -> Result<StressOutput> {
     let mut assembly = load_and_evaluate(&args.file, &args.params)?;
-    let load = if let Some(case_name) = args.case.as_deref() {
+    let (load, ghost_parts, hide_parts) = if let Some(case_name) = args.case.as_deref() {
         let initial_case = assembly
             .stress_case_by_name(case_name)
             .cloned()
@@ -738,8 +739,13 @@ pub fn run_stress(args: &StressArgs) -> Result<StressOutput> {
             initial_case
         };
         let mut load = case.load;
-        if let Some(part) = &args.part {
+        if let Some(part) = &args.part
+            && *part != load.part
+        {
+            // The load point and layer direction of the case only make sense on its own part.
             load.part = part.clone();
+            load.point_mm = None;
+            load.layer_normal = None;
         }
         if let Some(force) = args.force {
             load.force_n = force;
@@ -756,7 +762,7 @@ pub fn run_stress(args: &StressArgs) -> Result<StressOutput> {
         if let Some(resolution) = args.resolution {
             load.resolution = resolution.into();
         }
-        load
+        (load, case.ghost_parts, case.hide_parts)
     } else {
         let part = args
             .part
@@ -765,7 +771,7 @@ pub fn run_stress(args: &StressArgs) -> Result<StressOutput> {
         let force_n = args
             .force
             .context("missing required `--force` (or pass `--case <NAME>`)")?;
-        LoadCase {
+        let load = LoadCase {
             part,
             force_n,
             point_mm: args.point,
@@ -774,11 +780,14 @@ pub fn run_stress(args: &StressArgs) -> Result<StressOutput> {
             resolution: args
                 .resolution
                 .map_or(StressResolution::Standard, Into::into),
-        }
+        };
+        (load, Vec::new(), Vec::new())
     };
     let analysis = anvil_sim::analyze_stress(&assembly, &load)?;
     let heatmap_bytes = match &args.out {
         Some(out) => {
+            let (show_payloads, opacities) =
+                stress_visibility(&assembly, &load.part, &ghost_parts, &hide_parts);
             let severity = BTreeMap::from([(load.part.clone(), analysis.severity_per_triangle)]);
             let fields = analysis
                 .stress_field
@@ -787,6 +796,8 @@ pub fn run_stress(args: &StressArgs) -> Result<StressOutput> {
                 width: 1024,
                 height: 768,
                 orthographic: args.orthographic,
+                show_payloads,
+                part_opacity_overrides: Some(opacities),
                 stress_heatmap: Some(severity),
                 stress_fields: fields,
                 ..RenderOptions::default()
@@ -799,6 +810,41 @@ pub fn run_stress(args: &StressArgs) -> Result<StressOutput> {
         report: analysis.report,
         heatmap_bytes,
     })
+}
+
+/// Whether the heatmap of `part` shows payloads, and how opaque it draws every part, so that the
+/// surroundings do not cover the stress. They are all ghosted unless the load case picks parts.
+fn stress_visibility(
+    assembly: &Assembly,
+    part: &str,
+    ghost_parts: &[String],
+    hide_parts: &[String],
+) -> (bool, BTreeMap<String, f32>) {
+    let lists = |names: &[String], name: &str| names.iter().any(|listed| listed == name);
+    let auto_ghost = ghost_parts.is_empty() && hide_parts.is_empty();
+    let opacities = assembly
+        .parts
+        .iter()
+        .map(|p| {
+            let opacity = if p.name == part {
+                1.0
+            } else if lists(hide_parts, &p.name) {
+                0.0
+            } else if lists(ghost_parts, &p.name) {
+                0.16
+            } else if auto_ghost {
+                0.18
+            } else {
+                1.0
+            };
+            (p.name.clone(), opacity)
+        })
+        .collect();
+    let show_payloads = assembly
+        .parts
+        .iter()
+        .any(|p| p.is_payload && (p.name == part || lists(ghost_parts, &p.name)));
+    (show_payloads, opacities)
 }
 
 /// Everything needed to build an assembly, as printed by `anvil guide --json`.
@@ -855,7 +901,7 @@ pub fn format_stress_report(report: &StressReport) -> String {
             report.safety_factor,
         ),
         (
-            "Peak Z-layer peel",
+            "Peak layer peel",
             report.max_layer_peel_mpa,
             report.effective_layer_yield_mpa,
             report.layer_safety_factor,
@@ -872,6 +918,10 @@ pub fn format_stress_report(report: &StressReport) -> String {
         "  Critical point: {} mm",
         point(report.critical_point_mm)
     );
+    if !Vec3::from(report.layer_normal).abs_diff_eq(Vec3::Z, 1e-4) {
+        let [x, y, z] = report.layer_normal;
+        let _ = writeln!(out, "  Layers stacked along ({x:.2}, {y:.2}, {z:.2})");
+    }
     if !report.warnings.is_empty() {
         let _ = writeln!(out, "Warnings ({}):", report.warnings.len());
         for warning in &report.warnings {
@@ -1913,6 +1963,89 @@ mod tests {
             run_stress(&stress_args(&[path, "--case", "missing"]).unwrap()).unwrap_err()
         );
         assert!(err.contains("missing") && err.contains("extended_load"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writes a beam under a cover, with load cases that differ in how they show the cover.
+    fn write_covered_beam(dir: &Path) -> String {
+        let file = dir.join("covered.js");
+        let script = r#"
+            const load = { part: "beam", force_n: [0, 0, -5], support: "min_x" };
+            assembly("covered")
+              .part("beam", box(40, 10, 10), { material: "PLA", infill: 1.0 })
+              .part("cover", box(40, 20, 4).translate(0, -5, 14), { infill: 1.0 })
+              .payload("weight", box(10, 10, 10).translate(15, 0, 20), { mass_g: 100 })
+              .stress("auto", load)
+              .stress("ghosted", { ...load, ghost_parts: ["weight"] })
+              .stress("hidden", { ...load, hide_parts: ["cover"] })
+              .stress("placed", { ...load, point_mm: [20, 5, 10], layer_normal: [0, 1, 0] });"#;
+        std::fs::write(&file, script).unwrap();
+        file.to_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn stress_case_heatmap_ghosts_and_hides_its_parts() {
+        let dir = temp_dir("stress_visibility");
+        let file = write_covered_beam(&dir);
+        let assembly = load_and_evaluate(Path::new(&file), &[]).unwrap();
+        for (case_name, payloads, [beam, cover, weight]) in [
+            ("auto", false, [1.0, 0.18, 0.18]),
+            ("ghosted", true, [1.0, 1.0, 0.16]),
+            ("hidden", false, [1.0, 0.0, 1.0]),
+        ] {
+            let case = assembly.stress_case_by_name(case_name).unwrap();
+            let (show_payloads, opacities) =
+                stress_visibility(&assembly, "beam", &case.ghost_parts, &case.hide_parts);
+            assert_eq!(show_payloads, payloads, "{case_name}");
+            let expected = [("beam", beam), ("cover", cover), ("weight", weight)];
+            let expected = expected.map(|(name, opacity)| (name.to_owned(), opacity));
+            assert_eq!(opacities, BTreeMap::from(expected), "{case_name}");
+        }
+        assert!(stress_visibility(&assembly, "weight", &[], &[]).0);
+
+        let heatmap = |case: &str| {
+            let out = dir.join(format!("{case}.png"));
+            let args = [file.as_str(), "--case", case, "--out", out.to_str().unwrap()];
+            run_stress(&stress_args(&args).unwrap()).unwrap();
+            std::fs::read(&out).unwrap()
+        };
+        let [auto, ghosted, hidden] = ["auto", "ghosted", "hidden"].map(heatmap);
+        assert_ne!(auto, ghosted);
+        assert_ne!(auto, hidden);
+        assert_ne!(ghosted, hidden);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stress_case_on_another_part_drops_the_point_and_layers_of_the_case() {
+        let dir = temp_dir("stress_part_override");
+        let file = write_covered_beam(&dir);
+        let report = |extra: &[&str]| {
+            let args = [&[file.as_str(), "--case", "placed"], extra].concat();
+            run_stress(&stress_args(&args).unwrap()).unwrap().report
+        };
+        for same_part in [report(&[]), report(&["--part", "beam"])] {
+            assert_eq!(same_part.load_point_mm, [20.0, 5.0, 10.0]);
+            assert_eq!(same_part.layer_normal, [0.0, 1.0, 0.0]);
+            let text = format_stress_report(&same_part);
+            assert!(text.contains("  Peak layer peel: "), "{text}");
+            assert!(text.contains("Layers stacked along (0.00, 1.00, 0.00)"), "{text}");
+        }
+
+        let cover = report(&["--part", "cover"]);
+        assert_eq!(cover.part, "cover");
+        let args = ["--part", "cover", "--force", "0,0,-5", "--support", "min_x"];
+        let args = stress_args(&[&[file.as_str()], &args[..]].concat()).unwrap();
+        assert_eq!(cover.load_point_mm, run_stress(&args).unwrap().report.load_point_mm);
+        assert_eq!(cover.layer_normal, [0.0, 0.0, 1.0]);
+        assert!(!format_stress_report(&cover).contains("Layers stacked along"));
+
+        let placed = ["--part", "cover", "--point", "30,5,18", "--layer-normal", "1,0,0"];
+        let placed = report(&placed);
+        assert_eq!(placed.load_point_mm, [30.0, 5.0, 18.0]);
+        assert_eq!(placed.layer_normal, [1.0, 0.0, 0.0]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

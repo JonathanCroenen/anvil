@@ -430,75 +430,246 @@ fn stress_resolution_selector_updates_state_and_reruns_analysis() {
     assert_heatmap_of(&gui, "pole");
 }
 
+/// A beam with a load at its tip, in the user's own length and extended to 120 mm.
+const STAGED_BEAM_JS: &str = r#"
+    const len = param("len", 40, { min: 20, max: 200 });
+    assembly("staged_beam")
+      .part("beam", box(len, 10, 10), { material: "PLA", infill: 1.0 })
+      .stress("extended_check", {
+        part: "beam",
+        force_n: [0, 0, -5],
+        support: "min_x",
+        point_mm: [len, 5, 5],
+        layer_normal: [0, -3, 4],
+        params: { len: 120 },
+      })
+      .stress("plain_check", {
+        part: "beam",
+        force_n: [0, 0, -5],
+        support: "min_x",
+        point_mm: [len, 5, 5],
+        layer_normal: [0, 3, 4],
+      });
+"#;
+
+fn length(assembly: &Assembly) -> f32 {
+    assembly.parts[0].stats.size_mm[0]
+}
+
+fn assert_design_untouched(gui: &Gui, len: f32) {
+    assert!((length(&gui.app.assembly) - len).abs() < 1e-3);
+    gui.assert_consistent();
+}
+
+fn assert_run(gui: &Gui, label: &str, len: f32) {
+    assert_eq!(gui.app.stress_error, None);
+    let run = gui.app.stress_run.as_ref().unwrap();
+    assert_eq!(run.label, label);
+    assert!((run.analysis.report.load_point_mm[0] - len).abs() < 1e-2);
+    assert!((length(gui.app.display_assembly()) - len).abs() < 1e-3);
+    assert_heatmap_of(gui, "beam");
+}
+
+fn push_stress(gui: &Gui, label: &str, part: &str) {
+    gui.mcp(BridgeCommand::SetStressResult {
+        label: Some(label.into()),
+        load: anvil_core::LoadCase {
+            part: part.into(),
+            force_n: [0.0, 0.0, -5.0],
+            point_mm: None,
+            support: SupportMode::Auto,
+            layer_normal: None,
+            resolution: Default::default(),
+        },
+        ghost_parts: vec![],
+        hide_parts: vec![],
+        expected_design_hash: None,
+    });
+}
+
+fn mcp_mode(gui: &Gui, mode: &str) {
+    gui.mcp(BridgeCommand::SetView(BridgeViewSync {
+        mode: Some(mode.into()),
+        ..Default::default()
+    }));
+}
+
 #[test]
-fn curated_stress_preserves_layer_normal_across_resolutions_and_stages_params_cleanly() {
-    let script = r#"
-        const len = param("len", 40, { min: 20, max: 200 });
-        assembly("staged_beam")
-          .part("beam", box(len, 10, 10), { material: "PLA", infill: 1.0 })
-          .stress("folded_check", {
-            part: "beam",
-            force_n: [0, 0, -5],
-            support: "min_x",
-            point_mm: [len, 5, 5],
-            layer_normal: [0, 3, 4],
-            params: { len: 40 },
-          })
-          .stress("extended_check", {
-            part: "beam",
-            force_n: [0, 0, -5],
-            support: "min_x",
-            point_mm: [len, 5, 5],
-            layer_normal: [0, -3, 4],
-            params: { len: 120 },
-          });
-    "#;
-    let mut gui = in_stress(script);
-    let gen_after_first = gui.app.design_gen;
-    let run0 = gui.app.stress_run.as_ref().unwrap();
-    assert_eq!(run0.label, "Folded Check");
-    let ln0 = run0.inputs.layer_normal.expect("layer_normal preserved");
-    assert!((ln0[1] - 0.6).abs() < 1e-5 && (ln0[2] - 0.8).abs() < 1e-5);
-    assert!((run0.analysis.report.load_point_mm[0] - 40.0).abs() < 1e-2);
-    let stress_short = run0.analysis.report.max_stress_mpa;
+fn staged_stress_case_leaves_the_design_undo_and_bridge_alone() {
+    let mut gui = Gui::new(STAGED_BEAM_JS);
+    let design = Arc::clone(&gui.app.assembly);
+    gui.click_text("Stress");
+    assert_run(&gui, "Extended Check", 120.0);
+    let long = gui.app.stress_run.as_ref().unwrap().analysis.report.max_stress_mpa;
 
-    // Changing resolution must preserve `layer_normal` without dropping it.
-    gui.app.set_stress_resolution(StressResolution::Fast);
-    let run_fast = gui.app.stress_run.as_ref().unwrap();
-    assert_eq!(run_fast.inputs.resolution, StressResolution::Fast);
-    assert_eq!(run_fast.inputs.layer_normal, Some(ln0));
+    assert!(Arc::ptr_eq(&gui.app.assembly, &design));
+    assert!(gui.app.params.is_empty());
+    assert_eq!(gui.app.design_gen, 0);
+    assert!(!gui.app.history.can_undo());
+    assert_eq!(lock_state(&gui.app.shared).assembly_rev, 0);
+    assert_design_untouched(&gui, 40.0);
 
-    // Selecting the second curated stress case merges `params: { len: 120 }`, re-evaluates once
-    // without recursion, syncs the bridge, and analyzes the newly staged 120 mm beam.
-    gui.app.select_curated_stress(1);
-    assert_eq!(gui.app.design_gen, gen_after_first + 1);
-    assert_eq!(gui.app.params.get("len"), Some(&120.0));
-    assert!((gui.app.assembly.parts[0].stats.size_mm[0] - 120.0).abs() < 1e-3);
-    gui.assert_consistent();
-
-    let run1 = gui.app.stress_run.as_ref().unwrap();
-    assert_eq!(run1.label, "Extended Check");
-    assert_eq!(run1.inputs.design_gen, gui.app.design_gen);
-    let ln1 = run1.inputs.layer_normal.expect("extended layer_normal");
-    assert!((ln1[1] + 0.6).abs() < 1e-5 && (ln1[2] - 0.8).abs() < 1e-5);
-    assert!((run1.analysis.report.load_point_mm[0] - 120.0).abs() < 1e-2);
-    assert!(
-        (run1.analysis.report.max_stress_mpa / stress_short - 3.0).abs() < 0.25,
-        "staged 3x longer beam should have ~3x bending stress"
+    // The viewport shows and picks the staged beam, 80 mm from the end of the real one.
+    let hit = pick_visible_surface(
+        gui.app.display_assembly(),
+        &gui.app.render_options,
+        Vec3::new(110.0, 5.0, 50.0),
+        -Vec3::Z,
     );
+    assert_eq!(hit.unwrap().part_name, "beam");
 
-    // Changing resolution on the staged case keeps both the staged pose and its `layer_normal`.
-    gui.app.set_stress_resolution(StressResolution::Fine);
-    let run1_fine = gui.app.stress_run.as_ref().unwrap();
-    assert_eq!(run1_fine.inputs.resolution, StressResolution::Fine);
-    assert_eq!(run1_fine.inputs.layer_normal, Some(ln1));
-    assert_eq!(gui.app.design_gen, gen_after_first + 1);
-    assert_heatmap_of(&gui, "beam");
+    // A case without params runs on the user's own geometry.
+    gui.app.select_curated_stress(1);
+    assert!(gui.app.staged_assembly.is_none());
+    assert_run(&gui, "Plain Check", 40.0);
+    let short = gui.app.stress_run.as_ref().unwrap().analysis.report.max_stress_mpa;
+    assert!((long / short - 3.0).abs() < 0.25, "{long} / {short}");
 
-    // Switching back to case 0 re-stages `len = 40` cleanly in a single evaluation.
+    // Other modes show the design, and coming back brings the staged pose with its heatmap.
     gui.app.select_curated_stress(0);
-    assert_eq!(gui.app.design_gen, gen_after_first + 2);
-    assert_eq!(gui.app.params.get("len"), Some(&40.0));
-    assert_eq!(gui.app.stress_run.as_ref().unwrap().inputs.layer_normal, Some(ln0));
-    gui.assert_consistent();
+    gui.click_text("CAD");
+    assert!(gui.app.staged_assembly.is_none());
+    assert!(Arc::ptr_eq(gui.app.display_assembly(), &design));
+    gui.click_text("Stress");
+    assert_run(&gui, "Extended Check", 120.0);
+    assert_design_untouched(&gui, 40.0);
+}
+
+#[test]
+fn staged_stress_case_follows_edits_of_the_design() {
+    let mut gui = in_stress(STAGED_BEAM_JS);
+    let wider = STAGED_BEAM_JS.replace("box(len, 10, 10)", "box(len, 20, 10)");
+    for script in [&wider, STAGED_BEAM_JS] {
+        gui.mcp_script(script);
+        gui.frame();
+        assert_run(&gui, "Extended Check", 120.0);
+        let shown = gui.app.display_assembly().parts[0].stats.size_mm;
+        assert_eq!(shown[1], gui.app.assembly.parts[0].stats.size_mm[1]);
+        assert_design_untouched(&gui, 40.0);
+    }
+
+    // The case keeps its own length while the user's length changes underneath, also with undo.
+    gui.mcp_params(&[("len", 60.0)]);
+    gui.frame();
+    assert_run(&gui, "Extended Check", 120.0);
+    assert_eq!(gui.app.params, overrides(&[("len", 60.0)]));
+    assert_design_untouched(&gui, 60.0);
+    gui.app.select_curated_stress(1);
+    assert_run(&gui, "Plain Check", 60.0);
+    gui.app.undo();
+    assert_run(&gui, "Plain Check", 40.0);
+    assert_design_untouched(&gui, 40.0);
+
+    // A design that already has the length of the case needs no staging.
+    gui.mcp_params(&[("len", 120.0)]);
+    gui.frame();
+    gui.app.select_curated_stress(0);
+    assert!(gui.app.staged_assembly.is_none());
+    assert_run(&gui, "Extended Check", 120.0);
+}
+
+#[test]
+fn stress_case_that_cannot_be_staged_is_explained_on_the_unchanged_design() {
+    let script = STAGED_BEAM_JS.replace(
+        "assembly(",
+        "if (len > 100) throw new Error(\"too long\");\n    assembly(",
+    );
+    let mut gui = Gui::new(&script);
+    gui.click_text("Stress");
+    let error = gui.app.stress_error.clone().unwrap();
+    assert!(error.contains("too long"), "{error}");
+    assert!(gui.app.stress_run.is_none() && gui.app.staged_assembly.is_none());
+    assert_eq!(gui.app.eval_error, None);
+    assert_design_untouched(&gui, 40.0);
+}
+
+#[test]
+fn agent_stress_push_survives_a_mode_switch_and_a_staged_first_case() {
+    // The GUI may draw a frame between the last two commands, or see them at once.
+    for frame_between in [true, false] {
+        let plain = STAGED_BEAM_JS.replace("params: { len: 120 },", "");
+        let mut gui = Gui::new(&plain);
+        push_stress(&gui, "a", "beam");
+        gui.frame();
+        push_stress(&gui, "b", "beam");
+        gui.frame();
+        assert_eq!(gui.app.stress_run.as_ref().unwrap().label, "b");
+        mcp_mode(&gui, "cad");
+        gui.frame();
+        assert_eq!(gui.app.mode, WorkspaceMode::Cad);
+
+        gui.mcp_script(STAGED_BEAM_JS);
+        if frame_between {
+            gui.frame();
+        }
+        push_stress(&gui, "c", "beam");
+        gui.frame();
+
+        let labels: Vec<_> = gui.app.agent_stress_results.iter().map(|e| &e.label).collect();
+        assert_eq!(labels, ["c"]);
+        assert_eq!(lock_state(&gui.app.shared).stress_results.len(), 1);
+        assert!(gui.app.params.is_empty());
+        assert_design_untouched(&gui, 40.0);
+        assert!(gui.app.staged_assembly.is_none());
+        assert_eq!(gui.app.mode, WorkspaceMode::Stress);
+        let run = gui.app.stress_run.as_ref().unwrap();
+        assert!(run.from_agent && run.label == "c");
+        assert!(gui.shows_text("★ c"));
+
+        // The staged script case can be shown next to it without losing it.
+        gui.app.select_curated_stress(1);
+        assert_run(&gui, "Extended Check", 120.0);
+        assert_eq!(gui.app.agent_stress_results.len(), 1);
+    }
+}
+
+#[test]
+fn unfollowed_agent_push_keeps_the_script_case_selected() {
+    let mut gui = in_stress(STAGED_BEAM_JS);
+    gui.app.follow_mcp = false;
+    push_stress(&gui, "a", "beam");
+    gui.frame();
+    assert_run(&gui, "Extended Check", 120.0);
+    let layer_normal = gui.app.stress_run.as_ref().unwrap().inputs.layer_normal;
+    gui.app.set_stress_resolution(StressResolution::Fast);
+    assert_run(&gui, "Extended Check", 120.0);
+    let inputs = &gui.app.stress_run.as_ref().unwrap().inputs;
+    assert_eq!(inputs.layer_normal, layer_normal);
+    assert_eq!(inputs.resolution, StressResolution::Fast);
+}
+
+#[test]
+fn curated_runs_keep_their_layer_normal_and_custom_runs_do_not_inherit_it() {
+    let mut gui = in_stress(STAGED_BEAM_JS);
+    let inputs = |gui: &Gui| gui.app.stress_run.as_ref().unwrap().inputs.clone();
+    for (idx, y) in [(0, -0.6), (1, 0.6)] {
+        gui.app.set_stress_resolution(StressResolution::Standard);
+        gui.app.select_curated_stress(idx);
+        for resolution in [StressResolution::Fast, StressResolution::Fine] {
+            gui.app.set_stress_resolution(resolution);
+            let inputs = inputs(&gui);
+            assert_eq!(inputs.resolution, resolution);
+            let normal = Vec3::from(inputs.layer_normal.unwrap());
+            assert!(normal.abs_diff_eq(Vec3::new(0.0, y, 0.8), 1e-5), "{normal}");
+        }
+    }
+
+    // The custom load runs on the geometry on screen, with the layers of the part itself.
+    gui.app.select_curated_stress(0);
+    gui.app.drawer_open = true;
+    gui.click_text("Analyze Stress");
+    for resolution in [StressResolution::Fine, StressResolution::Fast] {
+        gui.app.set_stress_resolution(resolution);
+        assert_eq!(inputs(&gui).resolution, resolution);
+        assert_eq!(inputs(&gui).layer_normal, None);
+        let report = &gui.app.stress_run.as_ref().unwrap().analysis.report;
+        assert_eq!(report.layer_normal, [0.0, 0.0, 1.0]);
+        assert_run(&gui, "Custom: beam (5.0 N)", 120.0);
+    }
+
+    // It is still shown on that geometry after a visit to another mode.
+    gui.click_text("CAD");
+    gui.click_text("Stress");
+    assert_run(&gui, "Custom: beam (5.0 N)", 120.0);
+    assert_design_untouched(&gui, 40.0);
 }

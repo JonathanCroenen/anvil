@@ -13,6 +13,8 @@ use std::str::FromStr;
 
 /// Duration of one step's slide & rotation animation (seconds).
 const SLIDE_ANIM_S: f32 = 0.65;
+/// Guides to where the parts go disappear at this point of the animation, when they are seated.
+const SEATED_ANIM_T: f32 = 0.99;
 /// Pause after a step lands before auto-play advances to the next step (seconds).
 const AUTOPLAY_DWELL_S: f32 = 1.35;
 
@@ -137,11 +139,14 @@ impl AnvilApp {
         let eased = 1.0 - (1.0 - t).powi(3);
         let mut frame = self.assembly.build_step_frame(&steps, step_idx, eased);
 
-        self.assembly_guides = frame
-            .guides
-            .into_iter()
-            .map(|[a, b]| [Vec3::from(a), Vec3::from(b)])
-            .collect();
+        // Easing brings the parts close long before the animation ends, so its raw progress counts.
+        if t < SEATED_ANIM_T {
+            self.assembly_guides = frame
+                .guides
+                .iter()
+                .map(|guide| guide.map(Vec3::from))
+                .collect();
+        }
         self.render_options.show_payloads = frame.show_payloads;
         for (name, &user_op) in &self.user_part_opacity {
             if let Some(op) = frame.opacities.get_mut(name)

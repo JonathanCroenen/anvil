@@ -117,7 +117,7 @@ impl AnvilApp {
                     // Per-part visibility overrides so users can ghost or hide specific parts
                     let analyzed_part = run.inputs.part.clone();
                     let other_parts: Vec<String> = self
-                        .assembly
+                        .display_assembly()
                         .parts
                         .iter()
                         .filter(|p| p.name != analyzed_part)
@@ -180,7 +180,7 @@ impl AnvilApp {
     }
 
     fn draw_load_case(&mut self, ui: &mut egui::Ui) {
-        let assembly = self.assembly.clone();
+        let assembly = self.display_assembly().clone();
         let selected = self.stress_part().unwrap_or("None").to_owned();
         egui::Grid::new("stress_load_grid")
             .num_columns(2)
@@ -195,7 +195,6 @@ impl AnvilApp {
                             if ui.selectable_label(is_selected, &part.name).clicked() {
                                 if !is_selected {
                                     self.stress_point_mm = None;
-                                    self.stress_layer_normal = None;
                                 }
                                 self.stress_part_choice = Some(part.name.clone());
                             }

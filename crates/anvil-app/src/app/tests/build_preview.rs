@@ -228,3 +228,25 @@ fn sync_build_preview_matches_shared_build_step_frame_mid_animation() {
         &expected.poses,
     );
 }
+
+#[test]
+fn guides_follow_the_raw_progress_of_the_animation() {
+    // Guides under 1 mm are never drawn. Easing leaves 0.3% of the way at 85% of the animation, so
+    // the part has to come from far away to have a longer one by then.
+    let script = r#"
+        assembly("far")
+          .part("base", box(60, 40, 5))
+          .part("lid", box(60, 40, 5).translate(0, 0, 5))
+          .step("Lay the base", { parts: ["base"], instruction: "Put it down." })
+          .step("Add the lid", {
+            parts: ["lid"], instruction: "Lower it.", slide_dir: [0, 0, 1], slide_mm: 400
+          });
+    "#;
+    let mut gui = in_assembly(script);
+    gui.app.select_build_step(1);
+    for (anim_t, visible) in [(0.0, true), (0.5, true), (0.85, true), (0.99, false), (1.0, false)] {
+        gui.app.assembly_anim_t = anim_t;
+        gui.app.sync_build_preview();
+        assert_eq!(!gui.app.assembly_guides.is_empty(), visible, "at {anim_t}");
+    }
+}

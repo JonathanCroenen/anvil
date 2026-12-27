@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 mod build_preview;
 mod grab;
 mod history;
+mod staging;
 mod stress;
 mod ui_controls;
 

@@ -128,6 +128,7 @@ pub struct ActivePoke {
 
 pub struct SimRun {
     design_gen: u64,
+    staged_params: ParamOverrides,
     rx: mpsc::Receiver<Result<SimResult, String>>,
 }
 
@@ -177,6 +178,10 @@ pub struct AnvilApp {
     pub(crate) active_example_id: Option<&'static str>,
     pub(crate) params: ParamOverrides,
     pub(crate) assembly: Arc<Assembly>,
+    /// The design in the pose of the stress case or physics test on screen, with the overrides it
+    /// was evaluated with. Only the current mode shows it: the design, its undo history and the
+    /// bridge all stay at `params`.
+    pub(crate) staged_assembly: Option<(ParamOverrides, Arc<Assembly>)>,
     pub(crate) eval_error: Option<String>,
 
     // Undo state
@@ -228,6 +233,8 @@ pub struct AnvilApp {
     pub(crate) design_gen: u64,
     pub(crate) sim_run: Option<SimRun>,
     pub(crate) sim_result: Option<SimResult>,
+    /// Overrides of the staged geometry that `sim_result` moves; empty for the design itself.
+    sim_result_params: ParamOverrides,
     pub(crate) keyframe_idx: usize,
     pub(crate) playback_playing: bool,
     pub(crate) playback_time_s: f32,
@@ -249,14 +256,12 @@ pub struct AnvilApp {
     pub(crate) stress_force_n: [f32; 3],
     pub(crate) stress_point_mm: Option<[f32; 3]>,
     pub(crate) stress_support: SupportMode,
-    pub(crate) stress_layer_normal: Option<[f32; 3]>,
     pub(crate) stress_resolution: StressResolution,
     pub(crate) show_stress_heatmap: bool,
     pub(crate) stress_context_style: StressContextStyle,
     pub(crate) stress_part_opacity: BTreeMap<String, f32>,
     pub(crate) stress_run: Option<StressRun>,
     pub(crate) stress_error: Option<String>,
-    staging_case_params: bool,
 
     // Assembly mode state
     pub(crate) build_step: usize,
@@ -413,6 +418,7 @@ impl AnvilApp {
             active_example_id: bundle.active_example_id,
             params: ParamOverrides::new(),
             assembly: bundle.assembly,
+            staged_assembly: None,
             eval_error: bundle.eval_error,
 
             history: History::default(),
@@ -457,6 +463,7 @@ impl AnvilApp {
             design_gen: 0,
             sim_run: None,
             sim_result: None,
+            sim_result_params: ParamOverrides::new(),
             keyframe_idx: 0,
             playback_playing: false,
             playback_time_s: 0.0,
@@ -476,14 +483,12 @@ impl AnvilApp {
             stress_force_n: [0.0, -10.0, 0.0],
             stress_point_mm: None,
             stress_support: SupportMode::Auto,
-            stress_layer_normal: None,
             stress_resolution: StressResolution::Standard,
             show_stress_heatmap: true,
             stress_context_style: StressContextStyle::Ghost,
             stress_part_opacity: BTreeMap::new(),
             stress_run: None,
             stress_error: None,
-            staging_case_params: false,
 
             build_step: 0,
             assembly_anim_t: 1.0,
@@ -541,6 +546,7 @@ impl AnvilApp {
         if self.mode == WorkspaceMode::Assembly {
             self.assembly_autoplay = false;
         }
+        self.set_staged_assembly(None);
 
         if next_mode == WorkspaceMode::Physics && !self.user_selected_test {
             let preferred = preferred_interactive_test_idx(&self.assembly);
@@ -643,9 +649,7 @@ impl AnvilApp {
                 self.render_options.pose_overrides = None;
                 self.pose_source = PoseSource::Design;
                 self.active_tool = ViewportTool::Inspect;
-                if !self.staging_case_params {
-                    self.ensure_curated_stress_ready_with_staging(entering_mode);
-                }
+                self.ensure_curated_stress_ready();
             }
             WorkspaceMode::Assembly => {
                 if entering_mode {
@@ -670,6 +674,74 @@ impl AnvilApp {
         if refit_camera && !preserve_step_camera {
             self.fit_camera();
         }
+    }
+
+    /// The geometry on screen, which stress analyses, simulations and picks refer to.
+    pub(crate) fn display_assembly(&self) -> &Arc<Assembly> {
+        self.staged_assembly
+            .as_ref()
+            .map_or(&self.assembly, |(_, staged)| staged)
+    }
+
+    /// The overrides of the geometry on screen, or none if that is the design itself. Passing them
+    /// to [`Self::stage_for_case_params`] brings the same geometry back.
+    fn staged_params(&self) -> ParamOverrides {
+        self.staged_assembly
+            .as_ref()
+            .map(|(params, _)| params.clone())
+            .unwrap_or_default()
+    }
+
+    /// Shows the design with the `params` of a stress case or physics test applied on top of the
+    /// user's own, and returns that geometry. The script only runs if it is not on screen already.
+    fn stage_for_case_params(&mut self, case_params: &ParamOverrides) -> Result<Arc<Assembly>> {
+        if case_params.is_empty() || self.assembly.params_match(case_params) {
+            self.set_staged_assembly(None);
+            return Ok(Arc::clone(&self.assembly));
+        }
+        let mut merged = self.params.clone();
+        merged.extend(case_params.iter().map(|(name, &value)| (name.clone(), value)));
+        if let Some((params, staged)) = &self.staged_assembly
+            && *params == merged
+        {
+            return Ok(Arc::clone(staged));
+        }
+        match anvil_cad::evaluate_script(&self.active_script, &merged) {
+            Ok(staged) => {
+                let staged = Arc::new(staged);
+                self.set_staged_assembly(Some((merged, Arc::clone(&staged))));
+                Ok(staged)
+            }
+            Err(err) => {
+                self.set_staged_assembly(None);
+                Err(err.context("the design fails with the params of this case"))
+            }
+        }
+    }
+
+    /// Switches between staged geometry and the design. Live physics, poses and picks belong to the
+    /// geometry they were made on, so they end with it.
+    fn set_staged_assembly(&mut self, staged: Option<(ParamOverrides, Arc<Assembly>)>) {
+        if self.staged_assembly.is_none() && staged.is_none() {
+            return;
+        }
+        self.staged_assembly = staged;
+        self.live_sim = None;
+        self.live_playing = false;
+        self.release_parts();
+        self.pose_source = PoseSource::Design;
+        self.render_options.pose_overrides = None;
+        self.clear_picks();
+        self.sync_physics_stage();
+    }
+
+    fn clear_picks(&mut self) {
+        self.inspect_hit = None;
+        self.measure_a = None;
+        self.measure_b = None;
+        self.pending_annotation = None;
+        self.hover_part = None;
+        self.last_hover_pos = None;
     }
 
     pub(crate) fn sync_part_visibility(&mut self) {
@@ -704,11 +776,10 @@ impl AnvilApp {
     }
 
     pub(crate) fn is_part_isolated(&self, name: &str) -> bool {
-        self.assembly.parts.len() > 1
+        let parts = &self.display_assembly().parts;
+        parts.len() > 1
             && !self.user_hidden_parts.contains(name)
-            && self
-                .assembly
-                .parts
+            && parts
                 .iter()
                 .filter(|p| p.name != name)
                 .all(|p| self.user_hidden_parts.contains(&p.name))
@@ -719,7 +790,7 @@ impl AnvilApp {
             self.user_hidden_parts.clear();
         } else {
             self.user_hidden_parts = self
-                .assembly
+                .display_assembly()
                 .parts
                 .iter()
                 .filter(|p| p.name != name)
@@ -796,17 +867,18 @@ impl AnvilApp {
         if let Some(z) = test.ground_z_mm {
             return z;
         }
-        let printable = self.assembly.printable_bounds();
+        let assembly = self.display_assembly();
+        let printable = assembly.printable_bounds();
         if printable.is_valid() {
             printable.min[2]
         } else {
-            let all = self.assembly.bounds();
+            let all = assembly.bounds();
             if all.is_valid() { all.min[2] } else { 0.0 }
         }
     }
 
     pub(crate) fn has_motorized_joints(&self) -> bool {
-        self.assembly
+        self.display_assembly()
             .joints
             .iter()
             .any(|j| j.motor_velocity.is_some_and(|v| v != 0.0))
@@ -864,7 +936,7 @@ impl AnvilApp {
     }
 
     fn fit_print_bed_camera(&mut self) {
-        let mut bounds = visible_bounds(&self.assembly, &self.render_options);
+        let mut bounds = visible_bounds(self.display_assembly(), &self.render_options);
         let hx = 0.5 * self.print_bed_mm[0];
         let hy = 0.5 * self.print_bed_mm[1];
         bounds.expand_point([-hx, -hy, 0.0]);
@@ -934,11 +1006,12 @@ impl AnvilApp {
             self.fit_print_bed_camera();
             return;
         }
-        let bounds = visible_bounds(&self.assembly, &self.render_options);
+        let bounds = visible_bounds(self.display_assembly(), &self.render_options);
         if bounds.is_valid() {
             self.camera.fit_bounds(&bounds);
         } else {
-            self.camera.fit_bounds(&self.assembly.bounds());
+            let bounds = self.display_assembly().bounds();
+            self.camera.fit_bounds(&bounds);
         }
     }
 
@@ -1108,34 +1181,6 @@ impl AnvilApp {
         self.set_status(SUPERSEDED, true);
     }
 
-    pub(super) fn stage_case_params(&mut self, overrides: &ParamOverrides) -> Result<(), String> {
-        self.staging_case_params = true;
-        let result = (|| {
-            let script = self.active_script.clone();
-            for _ in 0..EDIT_ATTEMPTS {
-                let mut params = self.params.clone();
-                params.extend(overrides.iter().map(|(k, v)| (k.clone(), *v)));
-                let before = self.snapshot();
-                match self.commit_design(script.clone(), params, Intent::Edit) {
-                    Commit::Applied => {
-                        self.record_change(before);
-                        return Ok(());
-                    }
-                    Commit::Invalid(err) => {
-                        self.eval_error = Some(err.clone());
-                        return Err(err);
-                    }
-                    Commit::Superseded if self.active_script != script => break,
-                    Commit::Superseded => {}
-                }
-            }
-            self.set_status(SUPERSEDED, true);
-            Err(SUPERSEDED.into())
-        })();
-        self.staging_case_params = false;
-        result
-    }
-
     fn commit_design(&mut self, script: String, params: ParamOverrides, intent: Intent) -> Commit {
         let assembly = match anvil_cad::evaluate_script(&script, &params) {
             Ok(assembly) => Arc::new(assembly),
@@ -1198,6 +1243,7 @@ impl AnvilApp {
 
     fn apply_new_assembly(&mut self, assembly: Arc<Assembly>, switched: bool, refit_camera: bool) {
         self.assembly = assembly;
+        self.staged_assembly = None;
         self.design_gen += 1;
 
         if let Some(hl) = &self.render_options.highlight_part
@@ -1222,6 +1268,7 @@ impl AnvilApp {
         self.release_parts();
         self.last_poke_feedback = None;
         self.sim_result = None;
+        self.sim_result_params.clear();
         self.keyframe_idx = 0;
         self.playback_playing = false;
         self.playback_time_s = 0.0;
@@ -1254,11 +1301,7 @@ impl AnvilApp {
         }
         self.reset_stress(switched);
 
-        self.inspect_hit = None;
-        self.measure_a = None;
-        self.measure_b = None;
-        self.pending_annotation = None;
-        self.last_hover_pos = None;
+        self.clear_picks();
 
         self.section_offset = Self::default_section_offset(&self.assembly, self.section_axis);
         self.apply_mode_stage(refit_camera || switched, false);
@@ -1329,14 +1372,20 @@ impl AnvilApp {
         }
         if let Some((stress_results, latest_label)) = new_stress {
             let had_new = !stress_results.is_empty();
-            self.agent_stress_results = stress_results;
+            self.replace_agent_stress_results(stress_results);
             if had_new && self.follow_mcp {
                 let target_idx = latest_label
                     .as_deref()
                     .and_then(|lbl| self.agent_stress_results.iter().position(|e| e.label == lbl))
                     .unwrap_or(self.agent_stress_results.len() - 1);
-                self.set_mode(WorkspaceMode::Stress);
-                self.select_curated_stress(target_idx);
+                if self.mode == WorkspaceMode::Stress {
+                    self.select_curated_stress(target_idx);
+                } else {
+                    // Entering the mode analyzes the selected case when there is no current run.
+                    self.selected_stress_idx = target_idx;
+                    self.stress_run = None;
+                    self.set_mode(WorkspaceMode::Stress);
+                }
             }
         }
         if let Some(view) = new_view
@@ -1347,6 +1396,15 @@ impl AnvilApp {
     }
 
     fn apply_bridge_view(&mut self, view: BridgeViewSync) {
+        // Entering Print mode lays out the plate, so only a plate already on screen needs it here.
+        let mut plate_outdated = false;
+        if let Some(auto_orient) = view.auto_orient
+            && self.print_auto_orient != auto_orient
+        {
+            self.print_auto_orient = auto_orient;
+            self.print_layout_poses = None;
+            plate_outdated = self.mode == WorkspaceMode::Print;
+        }
         if let Some(mode_name) = view.mode.as_deref() {
             let target = match mode_name {
                 "cad" => Some(WorkspaceMode::Cad),
@@ -1393,8 +1451,11 @@ impl AnvilApp {
                 && (self.print_overhang_deg - angle).abs() > 1e-3
             {
                 self.print_overhang_deg = angle;
-                self.refresh_print_plate();
+                plate_outdated = true;
             }
+        }
+        if plate_outdated && self.mode == WorkspaceMode::Print {
+            self.refresh_print_plate();
         }
         if let Some(enabled) = view.section_enabled {
             self.section_enabled = enabled;
@@ -1443,10 +1504,34 @@ impl AnvilApp {
         }
     }
 
+    /// The selected test as the geometry on screen declares it, since its pushes, anchors and
+    /// expectations may follow the staged pose.
+    fn declared_sim_test(&self) -> Option<&SimTestDef> {
+        let test = self.assembly.tests.get(self.selected_test_idx)?;
+        let staged = self
+            .staged_assembly
+            .as_ref()
+            .and_then(|(_, staged)| staged.test_by_name(&test.name));
+        Some(staged.unwrap_or(test))
+    }
+
+    /// Stages the design with the `params` of the selected test and returns the geometry to
+    /// simulate.
+    fn stage_for_selected_test(&mut self) -> Result<Arc<Assembly>> {
+        let Some(test) = self.assembly.tests.get(self.selected_test_idx) else {
+            return self.stage_for_case_params(&ParamOverrides::new());
+        };
+        let (name, params) = (test.name.clone(), test.params.clone());
+        let assembly = self.stage_for_case_params(&params)?;
+        if assembly.test_by_name(&name).is_none() {
+            self.set_staged_assembly(None);
+            anyhow::bail!("the script does not declare test `{name}` with the params of that test");
+        }
+        Ok(assembly)
+    }
+
     fn script_contact_mode(&self) -> ContactMode {
-        self.assembly
-            .tests
-            .get(self.selected_test_idx)
+        self.declared_sim_test()
             .map_or(ContactMode::Hybrid, |t| t.contact_mode)
     }
 
@@ -1469,25 +1554,12 @@ impl AnvilApp {
         self.sim_dt_override = None;
         self.sim_gravity_override = None;
         self.sim_ground_override = None;
-        if let Some(test) = self.assembly.tests.get(idx)
-            && !test.params.is_empty()
-            && !self.assembly.params_match(&test.params)
-        {
-            let params = test.params.clone();
-            if let Err(err) = self.stage_case_params(&params) {
-                self.set_status(format!("Failed staging test params: {err}"), true);
-            }
-            self.selected_test_idx = idx.min(self.assembly.tests.len().saturating_sub(1));
-            self.user_selected_test = true;
-        }
         self.rebuild_live_sim();
     }
 
     pub(crate) fn set_sim_dt(&mut self, dt_s: f32) {
         let base_dt = self
-            .assembly
-            .tests
-            .get(self.selected_test_idx)
+            .declared_sim_test()
             .map_or_else(|| SimTestDef::default().dt_s, |t| t.dt_s);
         let next = ((dt_s - base_dt).abs() > 1e-6).then_some(dt_s);
         if self.sim_dt_override != next {
@@ -1498,9 +1570,7 @@ impl AnvilApp {
 
     pub(crate) fn set_sim_gravity(&mut self, enabled: bool) {
         let base_gravity = self
-            .assembly
-            .tests
-            .get(self.selected_test_idx)
+            .declared_sim_test()
             .map_or_else(|| SimTestDef::default().gravity, |t| t.gravity);
         let next = (enabled != base_gravity).then_some(enabled);
         if self.sim_gravity_override != next {
@@ -1511,9 +1581,7 @@ impl AnvilApp {
 
     pub(crate) fn set_sim_ground(&mut self, enabled: bool) {
         let base_ground = self
-            .assembly
-            .tests
-            .get(self.selected_test_idx)
+            .declared_sim_test()
             .map_or_else(|| SimTestDef::default().ground_plane, |t| t.ground_plane);
         let next = (enabled != base_ground).then_some(enabled);
         if self.sim_ground_override != next {
@@ -1524,9 +1592,7 @@ impl AnvilApp {
 
     pub(crate) fn current_sim_test(&self) -> SimTestDef {
         let mut test = self
-            .assembly
-            .tests
-            .get(self.selected_test_idx)
+            .declared_sim_test()
             .cloned()
             .unwrap_or_default();
         test.contact_mode = self.contact_mode();
@@ -1579,13 +1645,16 @@ impl AnvilApp {
     }
 
     fn start_live_sim(&mut self, session: LiveSession) -> bool {
-        let mut test = self.current_sim_test();
-        if session == LiveSession::Poke {
-            test.pushes.clear();
-        }
-        let motors = self.live_motors_enabled;
         self.release_parts();
-        match anvil_sim::run_live_stepper_with_motors(&self.assembly, None, Some(test), motors) {
+        let started = self.stage_for_selected_test().and_then(|assembly| {
+            let mut test = self.current_sim_test();
+            if session == LiveSession::Poke {
+                test.pushes.clear();
+            }
+            let motors = self.live_motors_enabled;
+            anvil_sim::run_live_stepper_with_motors(&assembly, None, Some(test), motors)
+        });
+        match started {
             Ok(sim) => {
                 self.live_sim = Some(sim);
                 self.live_session = session;
@@ -1698,15 +1767,13 @@ impl AnvilApp {
         if self.sim_run.is_some() {
             return;
         }
-        let test = self.current_sim_test();
-        if !test.params.is_empty() && !self.assembly.params_match(&test.params) {
-            let params = test.params.clone();
-            if let Err(err) = self.stage_case_params(&params) {
-                self.set_status(format!("Simulation failed: {err}"), true);
+        let assembly = match self.stage_for_selected_test() {
+            Ok(assembly) => assembly,
+            Err(err) => {
+                self.set_status(format!("Simulation failed: {err:#}"), true);
                 return;
             }
-        }
-        let assembly = Arc::clone(&self.assembly);
+        };
         let test = self.current_sim_test();
         self.spawn_sim_run(ctx, move || {
             anvil_sim::run_simulation(&assembly, None, Some(test)).map_err(|e| format!("{e:#}"))
@@ -1738,6 +1805,7 @@ impl AnvilApp {
             Ok(_) => {
                 self.sim_run = Some(SimRun {
                     design_gen: self.design_gen,
+                    staged_params: self.staged_params(),
                     rx,
                 });
             }
@@ -1746,7 +1814,7 @@ impl AnvilApp {
     }
 
     fn poll_background_sim_test(&mut self) {
-        let Some(run) = &self.sim_run else {
+        let Some(run) = &mut self.sim_run else {
             return;
         };
         if run.design_gen != self.design_gen {
@@ -1760,28 +1828,36 @@ impl AnvilApp {
                 Err("the simulation thread stopped unexpectedly".into())
             }
         };
+        let staged_params = std::mem::take(&mut run.staged_params);
         self.sim_run = None;
         match outcome {
-            Ok(result) => self.load_sim_result(Some(result)),
+            Ok(result) => self.load_staged_sim_result(Some(result), staged_params),
             Err(err) => self.set_status(format!("Simulation failed: {err}"), true),
         }
     }
 
+    /// Loads a result that was simulated on the design itself.
     pub(crate) fn load_sim_result(&mut self, result: Option<SimResult>) {
+        self.load_staged_sim_result(result, ParamOverrides::new());
+    }
+
+    fn load_staged_sim_result(&mut self, result: Option<SimResult>, params: ParamOverrides) {
         self.sim_result = result;
+        self.sim_result_params = params;
         self.keyframe_idx = 0;
         self.playback_playing = false;
         self.playback_time_s = 0.0;
         if self.mode != WorkspaceMode::Physics {
             return;
         }
-        if let Some(res) = &self.sim_result
-            && let Some(first) = res.keyframes.first()
+        if self
+            .sim_result
+            .as_ref()
+            .is_some_and(|res| !res.keyframes.is_empty())
         {
             self.live_playing = false;
             self.active_grab = None;
-            self.pose_source = PoseSource::Keyframe;
-            self.render_options.pose_overrides = Some(first.poses.clone());
+            self.show_keyframe(0);
         } else if self.pose_source == PoseSource::Keyframe {
             self.pose_source = PoseSource::Design;
             self.render_options.pose_overrides = None;
@@ -1793,12 +1869,26 @@ impl AnvilApp {
             && !res.keyframes.is_empty()
         {
             let clamped = idx.min(res.keyframes.len() - 1);
-            self.keyframe_idx = clamped;
             self.playback_time_s = res.keyframes[clamped].time_s;
             self.live_playing = false;
-            self.pose_source = PoseSource::Keyframe;
-            self.render_options.pose_overrides = Some(res.keyframes[clamped].poses.clone());
+            self.show_keyframe(clamped);
         }
+    }
+
+    /// Poses the geometry that was simulated as in keyframe `idx` of the result.
+    fn show_keyframe(&mut self, idx: usize) {
+        let params = self.sim_result_params.clone();
+        if let Err(err) = self.stage_for_case_params(&params) {
+            self.playback_playing = false;
+            self.set_status(format!("Cannot show the simulation: {err:#}"), true);
+            return;
+        }
+        let Some(keyframe) = self.sim_result.as_ref().and_then(|r| r.keyframes.get(idx)) else {
+            return;
+        };
+        self.keyframe_idx = idx;
+        self.pose_source = PoseSource::Keyframe;
+        self.render_options.pose_overrides = Some(keyframe.poses.clone());
     }
 
     fn print_inputs(&self) -> PrintInputs {
@@ -1873,9 +1963,7 @@ impl AnvilApp {
                     .iter()
                     .rposition(|kf| kf.time_s <= self.playback_time_s)
                     .unwrap_or(0);
-                self.keyframe_idx = idx;
-                self.pose_source = PoseSource::Keyframe;
-                self.render_options.pose_overrides = Some(res.keyframes[idx].poses.clone());
+                self.show_keyframe(idx);
                 ctx.request_repaint();
             } else {
                 self.playback_playing = false;
@@ -1889,7 +1977,7 @@ impl AnvilApp {
         hit: Option<PickHit>,
         ray_dir: Option<Vec3>,
     ) {
-        let drawn = Placement::drawn(&self.assembly, &self.render_options);
+        let drawn = Placement::drawn(self.display_assembly(), &self.render_options);
         match self.active_tool {
             ViewportTool::Inspect => {
                 self.render_options.highlight_part = hit.as_ref().map(|h| h.part_name.clone());
@@ -1923,7 +2011,8 @@ impl AnvilApp {
 
     fn poke(&mut self, drawn: &Placement, hit: &PickHit, ray_dir: Option<Vec3>) {
         let name = &hit.part_name;
-        let Some(part) = self.assembly.part_by_name(name) else {
+        let assembly = Arc::clone(self.display_assembly());
+        let Some(part) = assembly.part_by_name(name) else {
             return;
         };
         if part.fixed {
@@ -1951,7 +2040,7 @@ impl AnvilApp {
         let Some(sim) = &self.live_sim else {
             return;
         };
-        let live = Placement::new(&self.assembly, Some(&sim.current_poses()), 0.0);
+        let live = Placement::new(self.display_assembly(), Some(&sim.current_poses()), 0.0);
         // Normal pokes gently nudge light parts without launching them; deliberately large user
         // forces scale the speed cap upward so heavy impulses feel proportionally stronger.
         let speed_cap = if self.poke_force_n <= 50.0 {
@@ -2061,8 +2150,8 @@ impl AnvilApp {
         let mut viewport_rect = egui::Rect::NOTHING;
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let prev_camera = self.camera;
-            let mut view =
-                show_viewport(ui, &self.assembly, &mut self.camera, &self.render_options);
+            let assembly = Arc::clone(self.display_assembly());
+            let mut view = show_viewport(ui, &assembly, &mut self.camera, &self.render_options);
             viewport_rect = view.response.rect;
 
             // Interactive 3D section plane handle in CAD mode intercepts drag before orbit
@@ -2074,7 +2163,7 @@ impl AnvilApp {
                     viewport_rect,
                     view.response.hovered(),
                     &prev_camera,
-                    &self.assembly.bounds(),
+                    &assembly.bounds(),
                     self.section_axis,
                     self.section_offset,
                     self.section_flip,
@@ -2093,7 +2182,7 @@ impl AnvilApp {
                     if camera_moved || section_gizmo.new_offset.is_some() {
                         let scene = ViewportCallback::new(
                             view.response.id,
-                            Arc::clone(&self.assembly),
+                            Arc::clone(&assembly),
                             self.camera,
                             self.render_options.clone(),
                         );
@@ -2119,7 +2208,7 @@ impl AnvilApp {
                     ui,
                     viewport_rect,
                     &self.camera,
-                    &self.assembly.bounds(),
+                    &assembly.bounds(),
                     self.section_axis,
                     self.section_offset,
                     self.section_flip,
@@ -2130,14 +2219,14 @@ impl AnvilApp {
             if view.response.secondary_clicked()
                 && let Some(pos) = view.response.interact_pointer_pos()
             {
-                let hit = view.pick(&self.assembly, &self.render_options);
+                let hit = view.pick(self.display_assembly(), &self.render_options);
                 self.context_menu = Some(ViewportContextMenu {
                     pos,
                     part: hit.map(|h| h.part_name),
                 });
             } else if view.response.clicked() && !section_gizmo_active {
                 self.context_menu = None;
-                let hit = view.pick(&self.assembly, &self.render_options);
+                let hit = view.pick(self.display_assembly(), &self.render_options);
                 let ray_dir = view.pointer_ray.map(|(_, d)| d);
                 self.handle_viewport_click(&ctx, hit, ray_dir);
             } else if view.response.dragged() {
@@ -2147,7 +2236,7 @@ impl AnvilApp {
                 if hover_pos != self.last_hover_pos || self.camera != prev_camera {
                     self.last_hover_pos = hover_pos;
                     self.hover_part = view
-                        .pick(&self.assembly, &self.render_options)
+                        .pick(self.display_assembly(), &self.render_options)
                         .map(|h| h.part_name);
                 }
             } else if !view.response.hovered() {
@@ -2160,7 +2249,7 @@ impl AnvilApp {
                     .iter()
                     .any(|hit| hit.is_some());
             let placement = if has_pins {
-                Placement::drawn(&self.assembly, &self.render_options)
+                Placement::drawn(self.display_assembly(), &self.render_options)
             } else {
                 Placement::designed()
             };

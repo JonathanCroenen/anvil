@@ -2,10 +2,16 @@
 //! so internal high-stress regions (like hinge knuckles) stay clearly visible inside assemblies.
 
 use super::{AnvilApp, WorkspaceMode};
+use crate::bridge::AgentStressEntry;
 use crate::overlay::StressOverlay;
-use anvil_core::{LoadCase, ParamOverrides, StressAnalysis, StressResolution, SupportMode};
+use anvil_core::{
+    Assembly, LoadCase, ParamOverrides, StressAnalysis, StressCaseDef, StressResolution,
+    SupportMode,
+};
+use anyhow::Result;
 use glam::Vec3;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 const GHOST_OPACITY: f32 = 0.16;
 
@@ -31,7 +37,7 @@ impl StressContextStyle {
     }
 }
 
-/// Everything a custom stress analysis depends on.
+/// Everything a stress analysis depends on.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StressInputs {
     pub part: String,
@@ -41,6 +47,8 @@ pub struct StressInputs {
     pub layer_normal: Option<[f32; 3]>,
     pub resolution: StressResolution,
     pub design_gen: u64,
+    /// Overrides of the staged geometry that was analyzed; empty for the design itself.
+    pub staged_params: ParamOverrides,
 }
 
 /// A finished stress analysis and what it was computed from.
@@ -65,30 +73,64 @@ pub struct CuratedStressItem {
     pub hide_parts: Vec<String>,
     pub load: LoadCase,
     pub params: ParamOverrides,
+    /// Name of the `.stress()` case in the script, if it is one.
+    pub case_name: Option<String>,
     pub precomputed: Option<StressAnalysis>,
 }
 
 impl AnvilApp {
     /// The part to analyze in custom mode: the user's choice, or else the first printable part.
     pub(crate) fn stress_part(&self) -> Option<&str> {
+        let assembly = self.display_assembly();
         let chosen = self.stress_part_choice.as_deref();
         chosen
-            .and_then(|name| self.assembly.part_by_name(name))
-            .or_else(|| self.assembly.printable_parts().next())
-            .or_else(|| self.assembly.parts.first())
+            .and_then(|name| assembly.part_by_name(name))
+            .or_else(|| assembly.printable_parts().next())
+            .or_else(|| assembly.parts.first())
             .map(|part| part.name.as_str())
     }
 
-    fn custom_stress_inputs(&self) -> Option<StressInputs> {
-        Some(StressInputs {
+    /// The load configured in the drawer. The drawer does not show a layer direction, so the part's
+    /// own `print_up` decides it.
+    fn custom_load(&self) -> Option<LoadCase> {
+        Some(LoadCase {
             part: self.stress_part()?.to_owned(),
             force_n: self.stress_force_n,
             point_mm: self.stress_point_mm,
             support: self.stress_support,
-            layer_normal: self.stress_layer_normal,
+            layer_normal: None,
             resolution: self.stress_resolution,
-            design_gen: self.design_gen,
         })
+    }
+
+    fn stress_inputs(&self, load: &LoadCase) -> StressInputs {
+        StressInputs {
+            part: load.part.clone(),
+            force_n: load.force_n,
+            point_mm: load.point_mm,
+            support: load.support,
+            layer_normal: load.layer_normal,
+            resolution: load.resolution,
+            design_gen: self.design_gen,
+            staged_params: self.staged_params(),
+        }
+    }
+
+    fn script_stress_item(&self, case: &StressCaseDef) -> CuratedStressItem {
+        CuratedStressItem {
+            label: humanize_case_name(&case.name),
+            description: case.description.clone(),
+            from_agent: false,
+            ghost_parts: case.ghost_parts.clone(),
+            hide_parts: case.hide_parts.clone(),
+            load: LoadCase {
+                resolution: self.stress_resolution,
+                ..case.load.clone()
+            },
+            params: case.params.clone(),
+            case_name: Some(case.name.clone()),
+            precomputed: None,
+        }
     }
 
     /// Returns all curated stress views available for the current design.
@@ -103,23 +145,12 @@ impl AnvilApp {
                 hide_parts: entry.hide_parts.clone(),
                 load: entry.load.clone(),
                 params: ParamOverrides::new(),
+                case_name: None,
                 precomputed: Some(entry.analysis.clone()),
             });
         }
-        for case in &self.assembly.stress_cases {
-            let mut load = case.load.clone();
-            load.resolution = self.stress_resolution;
-            items.push(CuratedStressItem {
-                label: humanize_case_name(&case.name),
-                description: case.description.clone(),
-                from_agent: false,
-                ghost_parts: case.ghost_parts.clone(),
-                hide_parts: case.hide_parts.clone(),
-                load,
-                params: case.params.clone(),
-                precomputed: None,
-            });
-        }
+        let cases = self.assembly.stress_cases.iter();
+        items.extend(cases.map(|case| self.script_stress_item(case)));
         if items.is_empty()
             && let Some(part) = self.stress_part()
         {
@@ -140,34 +171,37 @@ impl AnvilApp {
                     resolution: self.stress_resolution,
                 },
                 params: ParamOverrides::new(),
+                case_name: None,
                 precomputed: None,
             });
         }
         items
     }
 
-    /// Ensures Stress mode always displays a ready, up-to-date curated FEA heatmap immediately.
+    /// Ensures Stress mode always displays a ready, up-to-date curated FEA heatmap immediately, on
+    /// the geometry it was computed for.
     pub(crate) fn ensure_curated_stress_ready(&mut self) {
-        self.ensure_curated_stress_ready_with_staging(true);
-    }
-
-    pub(crate) fn ensure_curated_stress_ready_with_staging(&mut self, stage_params: bool) {
-        let items = self.curated_stress_items();
-        if items.is_empty() {
+        let current_params = self
+            .stress_run
+            .as_ref()
+            .filter(|run| {
+                run.inputs.design_gen == self.design_gen
+                    && run.inputs.resolution == self.stress_resolution
+            })
+            .map(|run| run.inputs.staged_params.clone());
+        if let Some(params) = current_params
+            && self.stage_for_case_params(&params).is_ok()
+        {
+            self.sync_stress_heatmap();
+            return;
+        }
+        let count = self.curated_stress_items().len();
+        if count == 0 {
             self.stress_run = None;
             self.sync_stress_heatmap();
             return;
         }
-        let already_valid = self.stress_run.as_ref().is_some_and(|run| {
-            run.inputs.design_gen == self.design_gen
-                && run.inputs.resolution == self.stress_resolution
-        });
-        if already_valid {
-            self.sync_stress_heatmap();
-            return;
-        }
-        let idx = self.selected_stress_idx.min(items.len() - 1);
-        self.select_curated_stress_inner(idx, stage_params);
+        self.select_curated_stress(self.selected_stress_idx.min(count - 1));
     }
 
     /// Updates the stress analysis resolution and immediately refreshes the active stress view.
@@ -195,131 +229,113 @@ impl AnvilApp {
     /// Activates curated stress item `idx`, staging any declared case `params` and computing FEA
     /// if not precomputed.
     pub(crate) fn select_curated_stress(&mut self, idx: usize) {
-        self.select_curated_stress_inner(idx, true);
-    }
-
-    fn select_curated_stress_inner(&mut self, idx: usize, stage_params: bool) {
-        let items = self.curated_stress_items();
-        let Some(mut item) = items.get(idx).cloned() else {
+        let Some(item) = self.curated_stress_items().into_iter().nth(idx) else {
             return;
         };
-
-        let mut target_idx = idx;
-        if stage_params
-            && !self.staging_case_params
-            && !item.from_agent
-            && !item.params.is_empty()
-            && !self.assembly.params_match(&item.params)
-        {
-            let script_case_idx = idx.saturating_sub(self.agent_stress_results.len());
-            let case_params = item.params.clone();
-            self.selected_stress_idx = script_case_idx;
-            if let Err(err) = self.stage_case_params(&case_params) {
+        self.selected_stress_idx = idx;
+        let (assembly, item) = match self.stage_curated_item(item) {
+            Ok(staged) => staged,
+            Err(err) => {
                 self.stress_run = None;
-                self.stress_error = Some(err);
+                self.stress_error = Some(format!("{err:#}"));
                 self.sync_stress_heatmap();
                 return;
             }
-            let refreshed = self.curated_stress_items();
-            let Some(updated_item) = refreshed.get(script_case_idx).cloned() else {
-                self.stress_run = None;
-                self.sync_stress_heatmap();
-                return;
-            };
-            target_idx = script_case_idx;
-            item = updated_item;
-        }
+        };
 
-        self.selected_stress_idx = target_idx;
         self.stress_part_choice = Some(item.load.part.clone());
         self.stress_force_n = item.load.force_n;
         self.stress_point_mm = item.load.point_mm;
         self.stress_support = item.load.support;
-        self.stress_layer_normal = item.load.layer_normal;
         self.show_stress_heatmap = true;
         self.stress_part_opacity.clear();
 
         let precomputed = item
             .precomputed
             .filter(|_| item.load.resolution == self.stress_resolution);
-        item.load.resolution = self.stress_resolution;
-
-        let inputs = StressInputs {
-            part: item.load.part.clone(),
-            force_n: item.load.force_n,
-            point_mm: item.load.point_mm,
-            support: item.load.support,
-            layer_normal: item.load.layer_normal,
+        let load = LoadCase {
             resolution: self.stress_resolution,
-            design_gen: self.design_gen,
+            ..item.load
         };
-        if let Some(analysis) = precomputed {
-            self.stress_run = Some(StressRun {
-                label: item.label,
-                description: item.description,
-                from_agent: item.from_agent,
-                ghost_parts: item.ghost_parts,
-                hide_parts: item.hide_parts,
-                analysis,
-                inputs,
-            });
-            self.stress_error = None;
-        } else {
-            match anvil_sim::analyze_stress(&self.assembly, &item.load) {
-                Ok(analysis) => {
-                    self.stress_run = Some(StressRun {
-                        label: item.label,
-                        description: item.description,
-                        from_agent: item.from_agent,
-                        ghost_parts: item.ghost_parts,
-                        hide_parts: item.hide_parts,
-                        analysis,
-                        inputs,
-                    });
-                    self.stress_error = None;
-                }
-                Err(err) => {
-                    self.stress_run = None;
-                    self.stress_error = Some(format!("{err:#}"));
-                }
-            }
-        }
+        let analysis = match precomputed {
+            Some(analysis) => Ok(analysis),
+            None => anvil_sim::analyze_stress(&assembly, &load),
+        };
+        self.show_stress_analysis(analysis.map(|analysis| StressRun {
+            label: item.label,
+            description: item.description,
+            from_agent: item.from_agent,
+            ghost_parts: item.ghost_parts,
+            hide_parts: item.hide_parts,
+            analysis,
+            inputs: self.stress_inputs(&load),
+        }));
+    }
+
+    /// Brings the geometry of `item` on screen. A script case is read again from staged geometry,
+    /// as its load may follow the pose.
+    fn stage_curated_item(
+        &mut self,
+        item: CuratedStressItem,
+    ) -> Result<(Arc<Assembly>, CuratedStressItem)> {
+        let assembly = self.stage_for_case_params(&item.params)?;
+        let Some(name) = item
+            .case_name
+            .as_deref()
+            .filter(|_| self.staged_assembly.is_some())
+        else {
+            return Ok((assembly, item));
+        };
+        let Some(case) = assembly.stress_case_by_name(name) else {
+            self.set_staged_assembly(None);
+            anyhow::bail!(
+                "the script does not declare stress case `{name}` with the params of that case"
+            );
+        };
+        let staged_item = self.script_stress_item(case);
+        Ok((assembly, staged_item))
+    }
+
+    /// Runs the custom stress load configured in the Stress inspector drawer on the geometry on
+    /// screen.
+    pub(crate) fn run_stress_analysis(&mut self) {
+        let Some(load) = self.custom_load() else {
+            return;
+        };
+        let analysis = anvil_sim::analyze_stress(self.display_assembly(), &load);
+        let newtons = Vec3::from(load.force_n).length();
+        self.show_stress_analysis(analysis.map(|analysis| StressRun {
+            label: format!("Custom: {} ({newtons:.1} N)", load.part),
+            description: None,
+            from_agent: false,
+            ghost_parts: Vec::new(),
+            hide_parts: Vec::new(),
+            analysis,
+            inputs: self.stress_inputs(&load),
+        }));
+    }
+
+    fn show_stress_analysis(&mut self, outcome: Result<StressRun>) {
+        (self.stress_run, self.stress_error) = match outcome {
+            Ok(run) => (Some(run), None),
+            Err(err) => (None, Some(format!("{err:#}"))),
+        };
         self.sync_stress_heatmap();
     }
 
-    /// Runs the custom stress load configured in the Stress inspector drawer.
-    pub(crate) fn run_stress_analysis(&mut self) {
-        let Some(inputs) = self.custom_stress_inputs() else {
-            return;
+    /// Installs the cases pushed by MCP agents, which are listed before those of the script, and
+    /// keeps the same script case selected.
+    pub(super) fn replace_agent_stress_results(&mut self, results: Vec<AgentStressEntry>) {
+        let script_idx = self
+            .selected_stress_idx
+            .checked_sub(self.agent_stress_results.len());
+        self.agent_stress_results = results;
+        let count = self.agent_stress_results.len();
+        self.selected_stress_idx = match script_idx {
+            Some(idx) => count + idx,
+            None if self.selected_stress_idx < count => self.selected_stress_idx,
+            None => 0,
         };
-        let load = LoadCase {
-            part: inputs.part.clone(),
-            force_n: inputs.force_n,
-            point_mm: inputs.point_mm,
-            support: inputs.support,
-            layer_normal: inputs.layer_normal,
-            resolution: inputs.resolution,
-        };
-        match anvil_sim::analyze_stress(&self.assembly, &load) {
-            Ok(analysis) => {
-                let mag = Vec3::from(inputs.force_n).length();
-                self.stress_run = Some(StressRun {
-                    label: format!("Custom: {} ({mag:.1} N)", inputs.part),
-                    description: None,
-                    from_agent: false,
-                    ghost_parts: Vec::new(),
-                    hide_parts: Vec::new(),
-                    analysis,
-                    inputs,
-                });
-                self.stress_error = None;
-            }
-            Err(err) => {
-                self.stress_run = None;
-                self.stress_error = Some(format!("{err:#}"));
-            }
-        }
-        self.sync_stress_heatmap();
     }
 
     pub(crate) fn stress_outdated(&self) -> bool {
@@ -358,19 +374,18 @@ impl AnvilApp {
             .as_ref()
             .filter(|r| r.inputs.design_gen == self.design_gen)
         {
-            let needs_payloads = self
-                .assembly
+            let assembly = self.display_assembly();
+            let needs_payloads = assembly
                 .part_by_name(&run.inputs.part)
                 .is_some_and(|p| p.is_payload)
                 || run.ghost_parts.iter().any(|name| {
-                    self.assembly
+                    assembly
                         .part_by_name(name)
                         .is_some_and(|p| p.is_payload)
                 });
-            self.render_options.show_payloads = needs_payloads;
             let mut opacities = BTreeMap::new();
             let mut any_non_default = false;
-            for part in &self.assembly.parts {
+            for part in &assembly.parts {
                 if part.name == run.inputs.part {
                     opacities.insert(part.name.clone(), 1.0);
                     continue;
@@ -393,6 +408,7 @@ impl AnvilApp {
                 }
                 opacities.insert(part.name.clone(), opacity);
             }
+            self.render_options.show_payloads = needs_payloads;
             self.render_options.part_opacity_overrides = any_non_default.then_some(opacities);
         } else {
             self.render_options.part_opacity_overrides = None;
@@ -417,23 +433,19 @@ impl AnvilApp {
         })
     }
 
+    /// Drops the stress results of the previous geometry. Stress mode analyzes the new one when its
+    /// stage is applied.
     pub(super) fn reset_stress(&mut self, switched: bool) {
         self.stress_error = None;
-        self.agent_stress_results.clear();
+        self.replace_agent_stress_results(Vec::new());
         if switched || self.stress_run.as_ref().is_some_and(|r| r.from_agent) {
             self.stress_run = None;
         }
         if switched {
             self.stress_part_choice = None;
             self.stress_point_mm = None;
-            self.stress_layer_normal = None;
             self.selected_stress_idx = 0;
             self.stress_part_opacity.clear();
-        }
-        if self.mode == WorkspaceMode::Stress && !self.staging_case_params {
-            self.ensure_curated_stress_ready_with_staging(switched);
-        } else {
-            self.sync_stress_heatmap();
         }
     }
 }

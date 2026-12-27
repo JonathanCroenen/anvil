@@ -629,7 +629,7 @@ impl AnvilApp {
                     self.sync_stress_heatmap();
                 }
 
-                if self.assembly.parts.len() > 1 {
+                if self.display_assembly().parts.len() > 1 {
                     dock_divider(ui);
                     for style in [
                         StressContextStyle::Solid,
@@ -861,7 +861,7 @@ impl AnvilApp {
                     ui.spacing_mut().item_spacing.y = 6.0;
 
                     if let Some(part_name) = &menu.part {
-                        let part_color = self.assembly.part_by_name(part_name).map(|p| {
+                        let part_color = self.display_assembly().part_by_name(part_name).map(|p| {
                             Color32::from_rgb(
                                 (p.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
                                 (p.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -901,7 +901,7 @@ impl AnvilApp {
                                 self.set_part_hidden(part_name, true);
                                 close_menu = true;
                             }
-                            if self.assembly.parts.len() > 1
+                            if self.display_assembly().parts.len() > 1
                                 && icon_pill_button(
                                     ui,
                                     IconKind::Isolate,

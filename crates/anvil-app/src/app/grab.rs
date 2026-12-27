@@ -64,7 +64,7 @@ impl AnvilApp {
         if starts && let Some(pressed) = ui.input(|i| i.pointer.press_origin()) {
             // The pointer has moved a bit before it counts as a drag.
             view.pointer_ray = Some(pointer_ray(&still_camera, view.response.rect, pressed));
-            if let Some(hit) = view.pick(&self.assembly, &self.render_options) {
+            if let Some(hit) = view.pick(self.display_assembly(), &self.render_options) {
                 self.grab(&hit, &still_camera);
                 ui.ctx().request_repaint();
             }
@@ -87,7 +87,7 @@ impl AnvilApp {
             self.camera = still_camera;
             let scene = ViewportCallback::new(
                 view.response.id,
-                Arc::clone(&self.assembly),
+                Arc::clone(self.display_assembly()),
                 self.camera,
                 self.render_options.clone(),
             );
@@ -98,10 +98,11 @@ impl AnvilApp {
     /// Takes hold of the part at `hit`, unless it is fixed, and starts the live simulation.
     fn grab(&mut self, hit: &PickHit, camera: &OrbitCamera) {
         let name = &hit.part_name;
-        if self.assembly.part_by_name(name).is_none_or(|p| p.fixed) {
+        let part = self.display_assembly().part_by_name(name);
+        if part.is_none_or(|p| p.fixed) {
             return;
         }
-        let drawn = Placement::drawn(&self.assembly, &self.render_options);
+        let drawn = Placement::drawn(self.display_assembly(), &self.render_options);
         let designed = drawn.designed_point(name, Vec3::from(hit.point_mm));
         if !self.ensure_poke_session() {
             let reason = self.live_error.as_deref().unwrap_or("no live simulation");
@@ -113,13 +114,13 @@ impl AnvilApp {
         };
         // The simulation may have the part in another pose than the exploded view or keyframe in
         // which it was picked.
-        let live = Placement::new(&self.assembly, Some(&sim.current_poses()), 0.0)
+        let live = Placement::new(self.display_assembly(), Some(&sim.current_poses()), 0.0)
             .place_point(name, designed);
         let Some(local_anchor) = sim.world_to_local(name, live.to_array()) else {
             return;
         };
         let shown =
-            Placement::drawn(&self.assembly, &self.render_options).place_point(name, designed);
+            Placement::drawn(self.display_assembly(), &self.render_options).place_point(name, designed);
         self.active_poke = None;
         self.active_grab = Some(ActiveGrab {
             part: name.clone(),

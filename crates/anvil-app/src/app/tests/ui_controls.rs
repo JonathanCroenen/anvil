@@ -280,3 +280,37 @@ fn section_gizmo_drag_updates_offset_without_losing_state_and_paints_on_top() {
     assert!(gui.app.section_drag.is_none());
     assert!((gui.app.section_offset - dragged_offset).abs() < 1e-4);
 }
+
+#[test]
+fn mcp_view_sync_sets_auto_orient() {
+    let script = r#"assembly("t").part("pole", box(6, 6, 80));"#;
+    let mut gui = Gui::new(script);
+    let sync = |gui: &mut Gui, mode: &str, auto_orient| {
+        gui.mcp(BridgeCommand::SetView(BridgeViewSync {
+            mode: Some(mode.into()),
+            auto_orient,
+            ..Default::default()
+        }));
+        gui.frame();
+    };
+    let plate = |gui: &Gui| gui.app.render_options.pose_overrides.as_ref().unwrap()["pole"].rotation;
+
+    sync(&mut gui, "print", None);
+    assert!(gui.app.print_auto_orient);
+    let lying = plate(&gui);
+
+    // The plate on screen is laid out again.
+    sync(&mut gui, "print", Some(false));
+    assert!(!gui.app.print_auto_orient && !gui.app.print_report_outdated());
+    let standing = plate(&gui);
+    assert_ne!(standing, lying);
+
+    // From another mode, the setting applies to the next plate and no old layout is exported.
+    sync(&mut gui, "cad", Some(true));
+    assert!(gui.app.print_auto_orient && gui.app.print_layout_poses.is_none());
+    sync(&mut gui, "print", Some(true));
+    assert_eq!(plate(&gui), lying);
+    sync(&mut gui, "cad", None);
+    sync(&mut gui, "print", Some(false));
+    assert_eq!(plate(&gui), standing);
+}
