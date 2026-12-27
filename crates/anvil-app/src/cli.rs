@@ -62,6 +62,10 @@ pub struct OpenArgs {
     /// Disable the localhost MCP HTTP bridge.
     #[arg(long)]
     pub no_bridge: bool,
+    /// Tell the user that an agent is about to send a design. Set by `anvil mcp` for the window
+    /// that it opens.
+    #[arg(long)]
+    pub waiting: bool,
 }
 
 impl Default for OpenArgs {
@@ -70,6 +74,7 @@ impl Default for OpenArgs {
             file: None,
             port: DEFAULT_BRIDGE_PORT,
             no_bridge: false,
+            waiting: false,
         }
     }
 }
@@ -1093,6 +1098,15 @@ mod tests {
                 assert_eq!(args.file.as_deref(), Some(Path::new("part.js")));
                 assert_eq!(args.port, 30000);
                 assert!(args.no_bridge);
+                assert!(!args.waiting);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["anvil", "open", "--waiting"]).unwrap();
+        match cli.command {
+            Some(Commands::Open(args)) => {
+                assert!(args.waiting);
+                assert!(args.file.is_none());
             }
             other => panic!("unexpected {other:?}"),
         }

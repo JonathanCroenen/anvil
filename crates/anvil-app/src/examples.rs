@@ -28,7 +28,3 @@ pub const BUILT_IN_EXAMPLES: &[BuiltInExample] = &[
         script: PIXEL8_PRO_CASE_JS,
     },
 ];
-
-pub fn default_example() -> &'static BuiltInExample {
-    &BUILT_IN_EXAMPLES[0]
-}

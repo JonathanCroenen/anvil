@@ -51,6 +51,8 @@ pub struct BridgeSharedState {
     /// Last command applied via MCP, shown as a subtle badge in the toolbar.
     pub last_mcp_event: Option<String>,
     pub last_mcp_update: Option<Instant>,
+    /// Set when an MCP client asks for the window to close, until the GUI acts on it.
+    pub close_requested: bool,
     egui_ctx: Option<egui::Context>,
 }
 
@@ -72,6 +74,7 @@ impl BridgeSharedState {
             view_rev: 0,
             last_mcp_event: None,
             last_mcp_update: None,
+            close_requested: false,
             egui_ctx: None,
         }
     }
@@ -304,7 +307,12 @@ pub fn handle_command(
             state.record_mcp_event("ClearAnnotations");
             Ok("annotations cleared")
         }
-        BridgeCommand::CloseWindow => Ok("closing window"),
+        BridgeCommand::CloseWindow => {
+            let mut state = lock_state(shared);
+            state.close_requested = true;
+            state.record_mcp_event("CloseWindow");
+            Ok("closing window")
+        }
     };
     match outcome {
         Ok(message) => {

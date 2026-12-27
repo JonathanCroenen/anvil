@@ -199,6 +199,9 @@ impl AnvilApp {
         let Some((report, _)) = &self.print_report else {
             return;
         };
+        if report.parts.is_empty() {
+            return;
+        }
         let pos = Pos2::new(viewport_rect.left() + 14.0, viewport_rect.top() + 14.0);
         let fits = report.fits_bed;
         let bed = self.print_bed_mm;
@@ -299,6 +302,9 @@ impl AnvilApp {
                     self.refresh_print_plate();
                 }
 
+                if self.assembly.parts.is_empty() {
+                    return;
+                }
                 dock_divider(ui);
 
                 if primary_button(ui, "Export STL").clicked() {

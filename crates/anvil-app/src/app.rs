@@ -5,7 +5,7 @@ use crate::bridge::{
     AgentStressEntry, BridgeServer, BridgeSharedState, is_different_design, lock_state,
 };
 use crate::cli::{OpenArgs, write_file};
-use crate::examples::{BUILT_IN_EXAMPLES, BuiltInExample, default_example};
+use crate::examples::{BUILT_IN_EXAMPLES, BuiltInExample};
 use crate::overlay::{OverlayData, ViewportTool, draw_viewport_overlay};
 use crate::panels::{CadDrawerTab, FileDialogState, SectionAxis};
 use crate::placement::Placement;
@@ -210,6 +210,8 @@ pub struct AnvilApp {
     pub(crate) shared: Arc<Mutex<BridgeSharedState>>,
     _bridge_server: Option<BridgeServer>,
     pub(crate) bridge_status: BridgeStatus,
+    /// Whether `anvil mcp` opened this window, so that an agent is about to send a design.
+    pub(crate) launched_by_mcp: bool,
     /// When true (default), the GUI viewport automatically follows MCP mode/camera/view updates.
     pub(crate) follow_mcp: bool,
     pub(crate) seen_assembly_rev: u64,
@@ -305,31 +307,49 @@ pub struct AnvilApp {
     pub(crate) status_banner: Option<(String, bool, Instant)>,
 }
 
+/// The design that the window opens with.
+#[derive(Default)]
+struct InitialDesign {
+    script: String,
+    file: Option<PathBuf>,
+    assembly: Arc<Assembly>,
+    eval_error: Option<String>,
+}
+
+impl InitialDesign {
+    /// Reads and evaluates the script in `file`, or starts empty without one.
+    fn load(file: Option<PathBuf>) -> Result<Self> {
+        let Some(path) = file else {
+            return Ok(Self::default());
+        };
+        let script = std::fs::read_to_string(&path)
+            .with_context(|| format!("failed reading script {}", path.display()))?;
+        let (assembly, eval_error) =
+            match anvil_cad::evaluate_script(&script, &ParamOverrides::new()) {
+                Ok(assembly) => (Arc::new(assembly), None),
+                Err(err) => (Arc::default(), Some(format!("{err:#}"))),
+            };
+        Ok(Self {
+            script,
+            file: Some(path),
+            assembly,
+            eval_error,
+        })
+    }
+
+    fn shared_state(&self) -> Arc<Mutex<BridgeSharedState>> {
+        Arc::new(Mutex::new(BridgeSharedState::new(
+            self.script.clone(),
+            ParamOverrides::new(),
+            Arc::clone(&self.assembly),
+        )))
+    }
+}
+
 /// Launches the native `eframe` + `wgpu` desktop GUI.
 pub fn launch_gui(args: OpenArgs) -> Result<()> {
-    let (initial_script, current_file, active_example_id) = match args.file {
-        Some(path) => {
-            let text = std::fs::read_to_string(&path)
-                .with_context(|| format!("failed reading script {}", path.display()))?;
-            (text, Some(path), None)
-        }
-        None => {
-            let ex = default_example();
-            (ex.script.to_owned(), None, Some(ex.id))
-        }
-    };
-
-    let (assembly, eval_error) =
-        match anvil_cad::evaluate_script(&initial_script, &ParamOverrides::new()) {
-            Ok(asm) => (Arc::new(asm), None),
-            Err(err) => (Arc::new(Assembly::default()), Some(format!("{err:#}"))),
-        };
-
-    let shared = Arc::new(Mutex::new(BridgeSharedState::new(
-        initial_script.clone(),
-        ParamOverrides::new(),
-        Arc::clone(&assembly),
-    )));
+    let design = InitialDesign::load(args.file)?;
+    let shared = design.shared_state();
 
     let (bridge_server, bridge_status) = if args.no_bridge {
         (None, BridgeStatus::Disabled)
@@ -361,14 +381,11 @@ pub fn launch_gui(args: OpenArgs) -> Result<()> {
     };
 
     let startup = StartupBundle {
-        initial_script,
-        current_file,
-        active_example_id,
-        assembly,
-        eval_error,
+        design,
         shared,
         bridge_server,
         bridge_status,
+        launched_by_mcp: args.waiting,
     };
     let mut startup_slot = Some(startup);
 
@@ -425,14 +442,11 @@ fn window_icon_decodes_to_128x128_rgba() {
 }
 
 struct StartupBundle {
-    initial_script: String,
-    current_file: Option<PathBuf>,
-    active_example_id: Option<&'static str>,
-    assembly: Arc<Assembly>,
-    eval_error: Option<String>,
+    design: InitialDesign,
     shared: Arc<Mutex<BridgeSharedState>>,
     bridge_server: Option<BridgeServer>,
     bridge_status: BridgeStatus,
+    launched_by_mcp: bool,
 }
 
 impl AnvilApp {
@@ -441,10 +455,11 @@ impl AnvilApp {
 
         let mut camera = OrbitCamera::default();
         camera.set_view(&ViewPreset::Iso);
-        camera.fit_bounds(&bundle.assembly.bounds());
+        let design = bundle.design;
+        camera.fit_bounds(&design.assembly.bounds());
 
-        let initial_offset = Self::default_section_offset(&bundle.assembly, SectionAxis::Z);
-        let initial_test_idx = preferred_interactive_test_idx(&bundle.assembly);
+        let initial_offset = Self::default_section_offset(&design.assembly, SectionAxis::Z);
+        let initial_test_idx = preferred_interactive_test_idx(&design.assembly);
         let render_options = RenderOptions {
             show_gizmo: false,
             ..RenderOptions::default()
@@ -460,14 +475,14 @@ impl AnvilApp {
             cad_explode_factor: 0.0,
             cad_tool: ViewportTool::Inspect,
 
-            script_editor: bundle.initial_script.clone(),
-            active_script: bundle.initial_script,
-            current_file: bundle.current_file,
-            active_example_id: bundle.active_example_id,
+            script_editor: design.script.clone(),
+            active_script: design.script,
+            current_file: design.file,
+            active_example_id: None,
             params: ParamOverrides::new(),
-            assembly: bundle.assembly,
+            assembly: design.assembly,
             staged_assembly: None,
-            eval_error: bundle.eval_error,
+            eval_error: design.eval_error,
 
             history: History::default(),
             document_id: 0,
@@ -487,6 +502,7 @@ impl AnvilApp {
             shared: bundle.shared,
             _bridge_server: bundle.bridge_server,
             bridge_status: bundle.bridge_status,
+            launched_by_mcp: bundle.launched_by_mcp,
             follow_mcp: true,
             seen_assembly_rev: 0,
             seen_annotations_rev: 0,
@@ -568,6 +584,13 @@ impl AnvilApp {
             dialog_error: None,
             status_banner: None,
         }
+    }
+
+    /// Whether the window has no design yet and invites the user or an agent to provide one.
+    pub(crate) fn is_waiting_for_design(&self) -> bool {
+        self.active_script.trim().is_empty()
+            && self.assembly.parts.is_empty()
+            && self.eval_error.is_none()
     }
 
     /// Switches to `next_mode`, configuring the dedicated 3D stage, overlays, tools, and drawer.
@@ -1376,6 +1399,13 @@ impl AnvilApp {
         self.apply_mode_stage(refit_camera || switched, false);
     }
 
+    /// Closes the window if an MCP client asked for it.
+    fn poll_close_request(&self, ctx: &egui::Context) {
+        if std::mem::take(&mut lock_state(&self.shared).close_requested) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     fn poll_bridge_updates(&mut self) {
         let mut new_design: Option<(String, ParamOverrides, Arc<Assembly>)> = None;
         let mut new_annotations: Option<Vec<Annotation>> = None;
@@ -1717,6 +1747,9 @@ impl AnvilApp {
 
     fn start_live_sim(&mut self, session: LiveSession) -> bool {
         self.release_parts();
+        if self.is_waiting_for_design() {
+            return false;
+        }
         let started = self.stage_for_live_scenario().and_then(|assembly| {
             let mut test = self.current_sim_test();
             // The user may have switched the motors since.
@@ -2388,6 +2421,8 @@ impl AnvilApp {
         // Right-click part visibility & opacity context menu inside the 3D viewport
         self.draw_viewport_context_menu(&ctx, viewport_rect);
 
+        self.draw_waiting_card(&ctx, viewport_rect);
+
         // File / Export modal windows
         self.draw_dialogs(&ctx);
         self.schedule_timed_repaints(&ctx);
@@ -2415,6 +2450,11 @@ pub(crate) fn preferred_interactive_test_idx(assembly: &Assembly) -> usize {
 }
 
 impl eframe::App for AnvilApp {
+    /// Runs before every frame, and also while the window is hidden or minimized.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_close_request(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }

@@ -16,6 +16,7 @@ mod physics_scenes;
 mod staging;
 mod stress;
 mod ui_controls;
+mod waiting;
 
 /// Parameters whose values are off their step grid, have no step, or have no range.
 const OFF_GRID_JS: &str = r#"
@@ -50,19 +51,23 @@ struct Gui {
 
 impl Gui {
     fn new(script: &str) -> Self {
+        let assembly = anvil_cad::evaluate_script(script, &ParamOverrides::new()).unwrap();
+        let design = InitialDesign {
+            script: script.to_owned(),
+            assembly: Arc::new(assembly),
+            ..InitialDesign::default()
+        };
+        Self::start(design, BridgeStatus::Disabled, false)
+    }
+
+    fn start(design: InitialDesign, bridge_status: BridgeStatus, launched_by_mcp: bool) -> Self {
         let ctx = egui::Context::default();
-        let params = ParamOverrides::new();
-        let assembly = Arc::new(anvil_cad::evaluate_script(script, &params).unwrap());
-        let shared = BridgeSharedState::new(script.to_owned(), params, Arc::clone(&assembly));
         let bundle = StartupBundle {
-            initial_script: script.to_owned(),
-            current_file: None,
-            active_example_id: None,
-            assembly,
-            eval_error: None,
-            shared: Arc::new(Mutex::new(shared)),
+            shared: design.shared_state(),
+            design,
             bridge_server: None,
-            bridge_status: BridgeStatus::Disabled,
+            bridge_status,
+            launched_by_mcp,
         };
         let app = AnvilApp::new(&ctx, bundle);
         Self { ctx, app }
@@ -80,7 +85,10 @@ impl Gui {
             ..Default::default()
         };
         let app = &mut self.app;
-        let mut output = self.ctx.run_ui(input, |ui| app.draw(ui));
+        let mut output = self.ctx.run_ui(input, |ui| {
+            app.poll_close_request(ui.ctx());
+            app.draw(ui);
+        });
         // Nothing uploads the textures, which egui insists on being told.
         output.textures_delta.clear();
         output

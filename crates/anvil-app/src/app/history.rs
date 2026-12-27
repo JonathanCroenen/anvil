@@ -83,10 +83,10 @@ impl AnvilApp {
     }
 
     /// Makes the change from `before` to the current design undoable, if there is any. Returns
-    /// whether there is.
+    /// whether there is. The empty start has no script to go back to, so leaving it is not undoable.
     pub(super) fn record_change(&mut self, before: Snapshot) -> bool {
         self.param_gesture = None;
-        let changed = !self.shows(&before);
+        let changed = !self.shows(&before) && !before.script.trim().is_empty();
         if changed {
             self.history.record(before);
         }

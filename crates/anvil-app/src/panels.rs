@@ -16,6 +16,7 @@ mod build;
 mod dock;
 mod parts;
 mod stress;
+mod waiting;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CadDrawerTab {
@@ -76,6 +77,15 @@ pub enum FileDialogState {
 }
 
 impl AnvilApp {
+    pub(super) fn show_open_dialog(&mut self) {
+        let path = self
+            .current_file
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "examples/phone_stand.js".into());
+        self.show_dialog(FileDialogState::OpenFile { path });
+    }
+
     /// Clean 3-zone top studio header bar: File/Examples/Parts | 5 Mode Tabs | Bridge & Drawer toggle.
     pub(crate) fn draw_top_toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
@@ -95,12 +105,7 @@ impl AnvilApp {
             ui.menu_button(RichText::new("File ▾").size(12.5).color(TEXT_PRIMARY), |ui| {
                 ui.set_min_width(170.0);
                 if ui.button("Open .js...").clicked() {
-                    let default_path = self
-                        .current_file
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "examples/phone_stand.js".into());
-                    self.show_dialog(FileDialogState::OpenFile { path: default_path });
+                    self.show_open_dialog();
                     ui.close();
                 }
                 if ui.button("Save .js...").clicked() {
@@ -113,7 +118,11 @@ impl AnvilApp {
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Export STL...").clicked() {
+                let has_model = !self.assembly.parts.is_empty();
+                if ui
+                    .add_enabled(has_model, egui::Button::new("Export STL..."))
+                    .clicked()
+                {
                     self.show_dialog(FileDialogState::Export {
                         format: ExportFormat::Stl,
                         path: format!("{}.stl", safe_stem(&self.assembly.name)),
@@ -126,7 +135,10 @@ impl AnvilApp {
                     });
                     ui.close();
                 }
-                if ui.button("Export 3MF...").clicked() {
+                if ui
+                    .add_enabled(has_model, egui::Button::new("Export 3MF..."))
+                    .clicked()
+                {
                     self.show_dialog(FileDialogState::Export {
                         format: ExportFormat::ThreeMf,
                         path: format!("{}.3mf", safe_stem(&self.assembly.name)),
@@ -162,7 +174,9 @@ impl AnvilApp {
             let current_label = self
                 .active_example_id
                 .and_then(|id| self.built_in_examples().iter().find(|e| e.id == id))
-                .map_or_else(|| self.assembly.name.as_str(), |e| e.label);
+                .map(|e| e.label)
+                .or((!self.assembly.parts.is_empty()).then_some(self.assembly.name.as_str()))
+                .unwrap_or("No model");
             egui::ComboBox::from_id_salt("example_switcher")
                 .selected_text(RichText::new(current_label).size(12.5))
                 .width(if narrow { 112.0 } else { 168.0 })
@@ -369,6 +383,11 @@ impl AnvilApp {
     }
 
     fn draw_parameters_tab(&mut self, ui: &mut egui::Ui) {
+        if self.is_waiting_for_design() {
+            ui.label(RichText::new("No model loaded.").italics().color(TEXT_MUTED));
+            return;
+        }
+
         ui.horizontal(|ui| {
             section_label(ui, &self.assembly.name);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
