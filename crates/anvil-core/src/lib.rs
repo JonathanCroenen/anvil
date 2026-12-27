@@ -1,7 +1,10 @@
+pub mod build_steps;
 pub mod export;
 pub mod ipc;
 pub mod mesh;
 pub mod types;
+
+pub use build_steps::{BuildStepFrame, INSTALLED_STEP_OPACITY, choreographed_pose};
 
 pub use export::{
     DEFAULT_PRINT_SPACING_MM, ExportFormat, ExportLayout, compute_print_layout_poses,
@@ -165,6 +168,7 @@ mod tests {
                 initial_pose: Pose::from_pos_euler_deg([0.0, 0.0, z], [0.0; 3]),
                 collider_hint: ColliderHint::AutoVhacd,
                 explode_dir: None,
+                print_up: None,
                 stats: PartStats::default(),
             };
             part.recompute_stats();
@@ -214,6 +218,7 @@ mod tests {
             initial_pose: Pose::default(),
             collider_hint: ColliderHint::AutoVhacd,
             explode_dir: None,
+            print_up: None,
             stats: PartStats::default(),
         };
         base.recompute_stats();
@@ -251,5 +256,117 @@ mod tests {
         assert!(pla.layer_yield_strength_mpa() < pla.yield_strength_mpa());
         let steel = Material::preset("steel");
         assert_eq!(steel.layer_yield_strength_mpa(), steel.yield_strength_mpa());
+    }
+
+    #[test]
+    fn build_step_frame_interpolates_part_motion_and_guides() {
+        let mut base = Part {
+            name: "base".into(),
+            mesh: unit_cube(),
+            color: [0.4, 0.4, 0.4, 1.0],
+            material: Material::preset("PLA"),
+            infill: 0.2,
+            mass_override_g: None,
+            is_payload: false,
+            fixed: true,
+            initial_pose: Pose::default(),
+            collider_hint: ColliderHint::AutoVhacd,
+            explode_dir: None,
+            print_up: None,
+            stats: PartStats::default(),
+        };
+        base.recompute_stats();
+        let mut pin = Part {
+            name: "pin".into(),
+            is_payload: true,
+            fixed: false,
+            ..base.clone()
+        };
+        pin.recompute_stats();
+        let mut motion = std::collections::BTreeMap::new();
+        motion.insert(
+            "pin".into(),
+            StepPartMotion {
+                from_offset_mm: Some([20.0, 0.0, 0.0]),
+                to_offset_mm: Some([0.0, 0.0, 0.0]),
+                ..Default::default()
+            },
+        );
+        let asm = Assembly {
+            name: "pin_demo".into(),
+            parts: vec![base, pin],
+            build_steps: vec![
+                AssemblyStep {
+                    title: "Place base".into(),
+                    instruction: "Put base down".into(),
+                    parts: vec!["base".into()],
+                    hardware: Vec::new(),
+                    slide_dir: None,
+                    slide_mm: None,
+                    rot_start_deg: None,
+                    view: None,
+                    part_motion: Default::default(),
+                },
+                AssemblyStep {
+                    title: "Insert pin".into(),
+                    instruction: "Slide pin in".into(),
+                    parts: vec!["pin".into()],
+                    hardware: Vec::new(),
+                    slide_dir: None,
+                    slide_mm: None,
+                    rot_start_deg: None,
+                    view: None,
+                    part_motion: motion,
+                },
+            ],
+            ..Default::default()
+        };
+        let steps = asm.effective_build_steps();
+        let mid = asm.build_step_frame(&steps, 1, 0.5);
+        assert!(mid.show_payloads);
+        assert_eq!(mid.highlight_part.as_deref(), Some("pin"));
+        assert!((mid.opacities["base"] - INSTALLED_STEP_OPACITY).abs() < 1e-6);
+        assert!((mid.opacities["pin"] - 1.0).abs() < 1e-6);
+        assert!((mid.poses["pin"].position[0] - 10.0).abs() < 1e-4);
+        assert_eq!(mid.guides.len(), 1);
+
+        let end = asm.build_step_frame(&steps, 1, 1.0);
+        assert!(end.poses["pin"].position[0].abs() < 1e-4);
+        assert!(end.guides.is_empty());
+    }
+
+    #[test]
+    fn params_match_checks_clamped_subset() {
+        let asm = Assembly {
+            params: vec![
+                ParamDef {
+                    name: "pose".into(),
+                    default: 0.0,
+                    value: 1.0,
+                    min: Some(0.0),
+                    max: Some(2.0),
+                    step: Some(1.0),
+                    unit: None,
+                    description: None,
+                },
+                ParamDef {
+                    name: "angle".into(),
+                    default: 0.0,
+                    value: 48.0,
+                    min: Some(0.0),
+                    max: Some(60.0),
+                    step: None,
+                    unit: None,
+                    description: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let matching = ParamOverrides::from([("pose".into(), 1.0)]);
+        assert!(asm.params_match(&matching));
+        let differing = ParamOverrides::from([("pose".into(), 2.0)]);
+        assert!(!asm.params_match(&differing));
+        let unknown = ParamOverrides::from([("missing".into(), 1.0)]);
+        assert!(!asm.params_match(&unknown));
     }
 }

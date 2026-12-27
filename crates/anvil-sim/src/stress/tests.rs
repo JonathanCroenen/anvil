@@ -29,6 +29,7 @@ fn load(part: &str, force_n: [f32; 3], support: SupportMode) -> LoadCase {
         force_n,
         point_mm: None,
         support,
+        layer_normal: None,
         resolution: Default::default(),
     }
 }

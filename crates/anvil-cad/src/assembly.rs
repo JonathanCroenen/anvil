@@ -69,7 +69,7 @@ pub const ASSEMBLY_METHODS: &[Entry] = &[
         add_step,
     ),
     (
-        "stress(name, { part, force_n, point_mm?, support?, description?, ghost_parts?, hide_parts? })",
+        "stress(name, { part, force_n, point_mm?, support?, layer_normal?, resolution?, description?, ghost_parts?, hide_parts?, params? })",
         add_stress,
     ),
 ];
@@ -252,6 +252,7 @@ fn add_part<'js>(a: &Args<'js>, method: &str, is_payload: bool) -> Result<Value<
         "at",
         "rot",
         "explode_dir",
+        "print_up",
         "collider",
     ];
     let o = a.opts(2, &format!("{method}({name:?})"), keys)?;
@@ -287,6 +288,7 @@ fn add_part<'js>(a: &Args<'js>, method: &str, is_payload: bool) -> Result<Value<
     let mass_override_g = f32_positive(&o, "mass_g")?;
     let position = f32_vec(&o, "at")?.unwrap_or_default();
     let explode_dir = f32_vec(&o, "explode_dir")?;
+    let print_up = o.direction("print_up")?;
     let part_color = color(&o)?.unwrap_or_else(|| default_color(a, is_payload));
     let fixed = o.boolean("fixed")?.unwrap_or(false);
     let hint = collider_hint(&o, &solid)?;
@@ -319,6 +321,7 @@ fn add_part<'js>(a: &Args<'js>, method: &str, is_payload: bool) -> Result<Value<
         },
         collider_hint: hint,
         explode_dir,
+        print_up,
         stats: PartStats {
             gear: solid.gear.clone(),
             ..PartStats::default()
@@ -446,6 +449,27 @@ fn add_expectation(o: &Opts<'_>) -> Result<MotionExpectation> {
     })
 }
 
+fn parse_param_overrides<'js>(o: &Opts<'js>) -> Result<ParamOverrides> {
+    let Some(val) = o.get("params")? else {
+        return Ok(ParamOverrides::new());
+    };
+    let Some(obj) = val.into_object() else {
+        return Err(o.error("`params` must be an object mapping parameter names to numbers"));
+    };
+    let mut map = ParamOverrides::new();
+    for entry in obj.props::<String, Value>() {
+        let (param_name, raw) = entry?;
+        if param_name.trim().is_empty() {
+            return Err(o.error("`params` keys must be non-empty parameter names"));
+        }
+        let Some(num) = raw.as_number().filter(|v| v.is_finite()) else {
+            return Err(o.error(format!("`params[{param_name:?}]` must be a finite number")));
+        };
+        map.insert(param_name, num);
+    }
+    Ok(map)
+}
+
 fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
     let name = a.string(0, "name")?;
     let keys = &[
@@ -462,6 +486,7 @@ fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         "contact_mode",
         "fixed_parts",
         "motors",
+        "params",
         "expect",
     ];
     let o = a.opts(1, &format!("test({name:?})"), keys)?;
@@ -476,6 +501,7 @@ fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         "max_tilt_deg",
     ];
     let expect = o.list("expect", expect_keys)?;
+    let params = parse_param_overrides(&o)?;
     let d = SimTestDef::default();
     let test = SimTestDef {
         duration_s: f32_positive(&o, "duration_s")?.unwrap_or(d.duration_s),
@@ -493,6 +519,7 @@ fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         contact_mode: o.choice("contact_mode")?.unwrap_or(d.contact_mode),
         fixed_parts: o.strings("fixed_parts")?.unwrap_or_default(),
         motors: o.boolean("motors")?,
+        params,
         expect: expect.iter().map(add_expectation).collect::<Result<_>>()?,
         name,
     };
@@ -662,10 +689,12 @@ fn add_stress<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         "force_n",
         "point_mm",
         "support",
+        "layer_normal",
         "resolution",
         "description",
         "ghost_parts",
         "hide_parts",
+        "params",
     ];
     let o = a.opts(1, &format!("stress({name:?})"), keys)?;
     if name.trim().is_empty() {
@@ -681,10 +710,12 @@ fn add_stress<'js>(a: &Args<'js>) -> Result<Value<'js>> {
     }
     let point_mm = f32_vec(&o, "point_mm")?;
     let support: SupportMode = o.choice("support")?.unwrap_or_default();
+    let layer_normal = o.direction("layer_normal")?;
     let resolution = o.choice::<StressResolution>("resolution")?.unwrap_or_default();
     let description = o.string("description")?;
     let ghost_parts = o.strings("ghost_parts")?.unwrap_or_default();
     let hide_parts = o.strings("hide_parts")?.unwrap_or_default();
+    let params = parse_param_overrides(&o)?;
     let case = StressCaseDef {
         name,
         description,
@@ -693,10 +724,12 @@ fn add_stress<'js>(a: &Args<'js>) -> Result<Value<'js>> {
             force_n,
             point_mm,
             support,
+            layer_normal,
             resolution,
         },
         ghost_parts,
         hide_parts,
+        params,
     };
     let mut assembly = a.host.assembly.borrow_mut();
     if assembly.stress_cases.iter().any(|c| c.name == case.name) {
@@ -739,6 +772,15 @@ pub fn finish(mut assembly: Assembly, overrides: &ParamOverrides) -> AnyResult<A
             joint.child
         );
     }
+    let param_names: Vec<&str> = assembly.params.iter().map(|p| p.name.as_str()).collect();
+    let require_param = |user: String, name: &str| {
+        ensure!(
+            param_names.contains(&name),
+            "{user}: params key {name:?} is not a declared param(); params: {}",
+            param_names.join(", ")
+        );
+        Ok(())
+    };
     for test in &assembly.tests {
         for push in &test.pushes {
             require_part(
@@ -752,6 +794,9 @@ pub fn finish(mut assembly: Assembly, overrides: &ParamOverrides) -> AnyResult<A
         }
         for exp in &test.expect {
             require_part(format!("test({:?})", test.name), "expect part", &exp.part)?;
+        }
+        for param_name in test.params.keys() {
+            require_param(format!("test({:?})", test.name), param_name)?;
         }
     }
     for step in &assembly.build_steps {
@@ -769,6 +814,9 @@ pub fn finish(mut assembly: Assembly, overrides: &ParamOverrides) -> AnyResult<A
         }
         for p in &case.hide_parts {
             require_part(format!("stress({:?})", case.name), "hide_parts", p)?;
+        }
+        for param_name in case.params.keys() {
+            require_param(format!("stress({:?})", case.name), param_name)?;
         }
     }
 

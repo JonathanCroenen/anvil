@@ -162,6 +162,7 @@ pub fn analyze_stress(assembly: &Assembly, load: &LoadCase) -> Result<StressAnal
         force_n: load.force_n,
         load_point_mm: loaded.center.to_array().map(single),
         support_point_mm: support.region.center.to_array().map(single),
+        layer_normal: [0.0, 0.0, 1.0],
         max_stress_mpa: single(peak.stress),
         max_layer_peel_mpa: single(peak.layer_peel),
         effective_yield_mpa: strength.in_plane,

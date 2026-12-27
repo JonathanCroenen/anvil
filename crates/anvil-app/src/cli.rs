@@ -670,6 +670,7 @@ pub fn run_stress(args: &StressArgs) -> Result<StressOutput> {
         force_n: args.force,
         point_mm: args.point,
         support: args.support.into(),
+        layer_normal: None,
         resolution: args.resolution.into(),
     };
     let analysis = anvil_sim::analyze_stress(&assembly, &load)?;

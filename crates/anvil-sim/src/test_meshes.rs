@@ -161,6 +161,7 @@ pub(crate) fn part_at(name: &str, mesh: MeshData, position: [f32; 3]) -> Part {
         },
         collider_hint: ColliderHint::AutoVhacd,
         explode_dir: None,
+        print_up: None,
         stats: PartStats::default(),
     };
     part.recompute_stats();

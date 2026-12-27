@@ -154,6 +154,10 @@ is simulated but not printed, such as a phone. Options:
   the assembly diagonal, **not millimeters**: at full explode (`explode_factor` 1) a
   vector of length 1 moves the part by half the diagonal. Typical lengths are 0.3 to 1.0, e.g.
   `[0, 0, 0.6]`; a value like `[0, 0, 40]` throws the part far out of view
+- `print_up: [x, y, z]`: optional unit vector (world coordinates at the initial pose) pointing
+  along this part's FDM print-bed +Z axis (defaults to `[0, 0, 1]`). Set this when a part is
+  staged tilted or upright in its assembled pose so structural stress analysis evaluates layer
+  delamination against the actual printed layers rather than world Z
 - `collider`: `"auto"` (default; exact where known, otherwise a convex decomposition), `"convex"`,
   `"compound"` or `"trimesh"`
 
@@ -188,6 +192,8 @@ is simulated but not printed, such as a phone. Options:
   free in every other test
 - `motors`: `false` disables the non-zero drive motors for this test, while the real joints, their
   limits and their friction detents stay active. Leave it out to run joints as declared
+- `params: { name: value, ... }`: optional parameter overrides applied automatically when running
+  this test (e.g. staging a folding stand in its open pose without changing the script's defaults)
 - `expect: [{ part, min_travel_mm?, max_travel_mm?, min_rotation_deg?, max_rotation_deg?, max_tilt_deg? }]`:
   motion assertions checked against each named part (bounds must be non-negative, at least one
   bound is required, and `min <= max`). Any failed assertion fails the test, e.g.
@@ -204,6 +210,10 @@ stops under gravity:
 - Do not set `fixed: true` on a free-standing object just for one swing test. It pins the part in
   every test, so tipping and stability tests pass without testing anything. List the part in that
   test's `fixed_parts` instead.
+- Interactive Physics mode in the Anvil GUI defaults to the first grounded gravity scenario without
+  pinned parts (falling back to the first gravity test, then the first test); `run_simulation()`
+  with no `test_name` runs the first `.test()`. Keeping a grounded gravity test as a primary test
+  gives clean behavior everywhere.
 
 ```text
 .joint({ name: "hinge", kind: "revolute", parent: "base", child: "lid", anchor: [0, 20, 10],
@@ -227,14 +237,17 @@ rotates the camera to the best viewing angle for the step, and optional
 choreographs relative rotations/positions of multiple parts (e.g. angling a hinge into a slot or
 laying a housing flat to expose the back).
 
-`.stress(name, { part, force_n, point_mm?, support?, resolution?, description?, ghost_parts?, hide_parts? })`
-declares a curated structural stress load case for the Stress view and returns the assembly for
-chaining. `force_n` is a non-zero `[fx, fy, fz]` vector in Newtons, optional `point_mm` overrides
-the load point in world mm, `support` defaults to `"auto"` (`"bed_contact"`, `"min_x"`, `"max_x"`,
-`"min_y"`, `"max_y"`, `"min_z"`, `"max_z"`), and optional `ghost_parts` / `hide_parts` make
-surrounding parts translucent or hidden so internal stress hotspots stay visible. `resolution`
-trades speed for detail: `"fast"` (quick coarse check), `"standard"` (default) or `"fine"` (dense
-cross-sections and a fine heatmap mesh).
+`.stress(name, { part, force_n, point_mm?, support?, layer_normal?, resolution?, description?, ghost_parts?, hide_parts?, params? })`
+declares a curated structural stress load case for the Stress view and MCP `analyze_stress({ stress_name })`
+and returns the assembly for chaining. `force_n` is a non-zero `[fx, fy, fz]` vector in Newtons,
+optional `point_mm` overrides the load point in world mm, `support` defaults to `"auto"`
+(`"bed_contact"`, `"min_x"`, `"max_x"`, `"min_y"`, `"max_y"`, `"min_z"`, `"max_z"`), optional
+`layer_normal: [x, y, z]` overrides the part's `print_up` FDM layer-stack normal in world
+coordinates, optional `ghost_parts` / `hide_parts` make surrounding parts translucent or hidden so
+internal stress hotspots stay visible, and optional `params: { name: value }` stages the assembly
+in the loaded pose automatically when this stress case is evaluated. `resolution` trades speed for
+detail: `"fast"` (quick coarse check), `"standard"` (default) or `"fine"` (dense cross-sections and
+a fine heatmap mesh).
 
 ## Example
 

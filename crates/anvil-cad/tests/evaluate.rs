@@ -1586,3 +1586,63 @@ fn staging_props_dimensions_placement_immutability_and_readonly() {
     assert!(eval_err("props.m3Bolt(0);").contains("`length_mm`"));
     assert!(eval_err("props.m3Bolt(-5);").contains("`length_mm`"));
 }
+
+#[test]
+fn print_up_layer_normal_and_case_params_are_parsed_and_validated() {
+    let a = eval(
+        r#"
+        const open = param("open", 0, { min: 0, max: 1, step: 1 });
+        assembly("case_params")
+          .part("leg", box(10, 50, 4).centerXY(), { print_up: [0, 3, 4] })
+          .test("standing", {
+            params: { open: 1 },
+            motors: false,
+            expect: [{ part: "leg", max_tilt_deg: 2 }],
+          })
+          .stress("loaded", {
+            part: "leg",
+            force_n: [0, 0, -5],
+            layer_normal: [0, -3, 4],
+            params: { open: 1 },
+          });
+        "#,
+    );
+    let leg = part(&a, "leg");
+    let pu = leg.print_up.expect("print_up should be set");
+    assert_close(pu[0], 0.0, 1e-5);
+    assert_close(pu[1], 0.6, 1e-5);
+    assert_close(pu[2], 0.8, 1e-5);
+
+    assert_eq!(a.tests[0].params.get("open"), Some(&1.0));
+    let sc = a.stress_case_by_name("loaded").expect("stress case");
+    assert_eq!(sc.params.get("open"), Some(&1.0));
+    let ln = sc.load.layer_normal.expect("layer_normal");
+    assert_close(ln[0], 0.0, 1e-5);
+    assert_close(ln[1], -0.6, 1e-5);
+    assert_close(ln[2], 0.8, 1e-5);
+
+    // Reject zero vectors and unknown/invalid params keys.
+    assert!(eval_err("assembly().part('a', cube(5), { print_up: [0, 0, 0] });").contains("print_up"));
+    assert!(
+        eval_err(
+            "assembly().part('a', cube(5)).stress('s', { part: 'a', force_n: [1,0,0], layer_normal: [0,0,0] });"
+        )
+        .contains("layer_normal")
+    );
+    assert!(
+        eval_err("assembly().part('a', cube(5)).test('t', { params: { nope: 1 } });")
+            .contains("is not a declared param()")
+    );
+    assert!(
+        eval_err(
+            "assembly().part('a', cube(5)).stress('s', { part: 'a', force_n: [1,0,0], params: { nope: 1 } });"
+        )
+        .contains("is not a declared param()")
+    );
+    assert!(
+        eval_err(
+            "const x = param('x', 1); assembly().part('a', cube(5)).test('t', { params: { x: 'hi' } });"
+        )
+        .contains("finite number")
+    );
+}

@@ -131,6 +131,7 @@ impl AnvilApp {
                     force_n: [0.0, -10.0, 0.0],
                     point_mm: None,
                     support: SupportMode::Auto,
+                    layer_normal: None,
                     resolution: self.stress_resolution,
                 },
                 precomputed: None,
@@ -252,6 +253,7 @@ impl AnvilApp {
             force_n: inputs.force_n,
             point_mm: inputs.point_mm,
             support: inputs.support,
+            layer_normal: None,
             resolution: inputs.resolution,
         };
         match anvil_sim::analyze_stress(&self.assembly, &load) {

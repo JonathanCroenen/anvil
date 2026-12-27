@@ -383,6 +383,7 @@ pub(crate) mod test_support {
             initial_pose: Pose::default(),
             collider_hint: ColliderHint::default(),
             explode_dir: None,
+            print_up: None,
             stats: PartStats::default(),
         };
         part.recompute_stats();

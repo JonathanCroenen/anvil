@@ -766,6 +766,7 @@ impl AnvilMcpServer {
             force_n: request.force_n,
             point_mm: request.point_mm,
             support: request.support.unwrap_or(SupportMode::Auto),
+            layer_normal: None,
             resolution: request.resolution.unwrap_or_default(),
         };
         let bridge_load = load.clone();

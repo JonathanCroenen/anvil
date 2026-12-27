@@ -266,6 +266,11 @@ pub struct Part {
     pub initial_pose: Pose,
     pub collider_hint: ColliderHint,
     pub explode_dir: Option<[f32; 3]>,
+    /// Optional FDM print-bed up vector `[x, y, z]` in world coordinates at the initial pose.
+    /// Defaults to `[0, 0, 1]` when omitted. Used by stress analysis so parts staged off their
+    /// print orientation still evaluate layer delamination along their actual print layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print_up: Option<[f32; 3]>,
     pub stats: PartStats,
 }
 
@@ -441,6 +446,10 @@ pub struct SimTestDef {
     /// keeping real revolute/prismatic joints and friction detents active).
     #[serde(default)]
     pub motors: Option<bool>,
+    /// Optional parameter overrides applied when running this test (e.g., staging a stand in its
+    /// deployed pose without changing the script's default parameters).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: ParamOverrides,
     /// Optional motion assertions checked against part summaries; any failure fails the test.
     #[serde(default)]
     pub expect: Vec<MotionExpectation>,
@@ -479,6 +488,7 @@ impl Default for SimTestDef {
             contact_mode: ContactMode::Hybrid,
             fixed_parts: Vec::new(),
             motors: None,
+            params: ParamOverrides::new(),
             expect: Vec::new(),
         }
     }
@@ -575,6 +585,10 @@ pub struct StressCaseDef {
     /// Optional parts to hide completely (`0.0` opacity) during this stress view.
     #[serde(default)]
     pub hide_parts: Vec<String>,
+    /// Optional parameter overrides applied when evaluating this stress case (e.g., staging a
+    /// mechanism in its loaded pose).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: ParamOverrides,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -616,6 +630,28 @@ impl Assembly {
 
     pub fn part_by_name(&self, name: &str) -> Option<&Part> {
         self.parts.iter().find(|p| p.name == name)
+    }
+
+    pub fn test_by_name(&self, name: &str) -> Option<&SimTestDef> {
+        self.tests.iter().find(|t| t.name == name)
+    }
+
+    pub fn stress_case_by_name(&self, name: &str) -> Option<&StressCaseDef> {
+        self.stress_cases.iter().find(|c| c.name == name)
+    }
+
+    /// Whether every parameter in `overrides` exists in this assembly and matches its evaluated
+    /// value (after clamping to the parameter's declared bounds).
+    pub fn params_match(&self, overrides: &ParamOverrides) -> bool {
+        overrides.iter().all(|(name, requested)| {
+            let Some(param) = self.params.iter().find(|p| &p.name == name) else {
+                return false;
+            };
+            let clamped = requested
+                .max(param.min.unwrap_or(f64::NEG_INFINITY))
+                .min(param.max.unwrap_or(f64::INFINITY));
+            (clamped - param.value).abs() <= 1e-9 * param.value.abs().max(1.0)
+        })
     }
 
     /// Returns explicit `build_steps` if authored, or auto-generates ordered steps from part
@@ -899,7 +935,7 @@ pub enum StressResolution {
 }
 
 /// Single-part static load case for approximate bending/shear + FDM layer-line stress analysis.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LoadCase {
     /// Name of the part to analyze.
@@ -912,9 +948,17 @@ pub struct LoadCase {
     /// Fixed support region (defaults to `auto`: joint anchor or lowest Z face).
     #[serde(default)]
     pub support: SupportMode,
+    /// Optional FDM print-bed up vector `[x, y, z]` in world coordinates. Overrides the part's
+    /// `print_up` (which defaults to `[0, 0, 1]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_normal: Option<[f32; 3]>,
     /// Solver & display mesh resolution (`fast`, `standard`, or `fine`).
     #[serde(default)]
     pub resolution: StressResolution,
+}
+
+fn default_layer_normal() -> [f32; 3] {
+    [0.0, 0.0, 1.0]
 }
 
 /// Approximate structural and FDM layer-line stress report for a single part under load.
@@ -926,6 +970,9 @@ pub struct StressReport {
     pub force_n: [f32; 3],
     pub load_point_mm: [f32; 3],
     pub support_point_mm: [f32; 3],
+    /// World-space unit vector perpendicular to the FDM print layers used for delamination checks.
+    #[serde(default = "default_layer_normal")]
+    pub layer_normal: [f32; 3],
     /// Peak equivalent von Mises stress estimate (MPa).
     pub max_stress_mpa: f32,
     /// Peak tensile stress pulling across FDM Z layer lines (MPa).
