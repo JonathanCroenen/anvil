@@ -1646,3 +1646,57 @@ fn print_up_layer_normal_and_case_params_are_parsed_and_validated() {
         .contains("finite number")
     );
 }
+
+#[test]
+fn physics_scenes_are_parsed_and_validated() {
+    let a = eval(
+        r#"
+        const open = param("open", 0, { min: 0, max: 1, step: 1 });
+        assembly("scene_demo")
+          .part("frame", cube(20))
+          .part("crank", box(4, 20, 4).translate(20, 0, 0))
+          .scene("Motorized Kinematics", {
+            description: "Watch the mechanism spin smoothly",
+            gravity: false,
+            ground_plane: false,
+            contact_mode: "kinematic_coupled",
+            fixed_parts: ["frame"],
+            motors: true,
+            params: { open: 1 },
+            view: "front",
+          })
+          .scene("Hand Crank", {
+            contact_mode: "full_contact",
+            fixed_parts: ["frame"],
+          });
+        "#,
+    );
+    assert_eq!(a.physics_scenes.len(), 2);
+    let s0 = a.scene_by_name("Motorized Kinematics").unwrap();
+    assert_eq!(s0.description.as_deref(), Some("Watch the mechanism spin smoothly"));
+    assert!(!s0.gravity);
+    assert!(!s0.ground_plane);
+    assert!(s0.motors);
+    assert_eq!(s0.fixed_parts, vec!["frame"]);
+    assert_eq!(s0.params.get("open"), Some(&1.0));
+    assert!(s0.view.is_some());
+
+    let s1 = a.scene_by_name("Hand Crank").unwrap();
+    assert!(s1.gravity);
+    assert!(s1.ground_plane);
+    assert!(!s1.motors);
+
+    assert!(eval_err("assembly().part('a', cube(5)).scene('', {});").contains("must not be empty"));
+    assert!(
+        eval_err("assembly().part('a', cube(5)).scene('s', { fixed_parts: ['missing'] });")
+            .contains("is not a part")
+    );
+    assert!(
+        eval_err("assembly().part('a', cube(5)).scene('s', { params: { missing: 1 } });")
+            .contains("is not a declared param()")
+    );
+    assert!(
+        eval_err("assembly().part('a', cube(5)).scene('s', {}).scene('s', {});")
+            .contains("already exists")
+    );
+}

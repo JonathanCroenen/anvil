@@ -6,8 +6,8 @@ use crate::geom::{Solid, rotation_xyz_deg};
 use crate::runtime::HostRef;
 use anvil_core::{
     Assembly, AssemblyStep, BomItem, ColliderHint, JointDef, JointKind, LoadCase, Material,
-    MotionExpectation, ParamDef, ParamOverrides, Part, PartStats, Pose, PushDef, SimTestDef,
-    StepCameraView, StepPartMotion, StressCaseDef, StressResolution, SupportMode,
+    MotionExpectation, ParamDef, ParamOverrides, Part, PartStats, PhysicsSceneDef, Pose, PushDef,
+    SimTestDef, StepCameraView, StepPartMotion, StressCaseDef, StressResolution, SupportMode,
 };
 use std::collections::BTreeMap;
 use anyhow::{Result as AnyResult, bail, ensure};
@@ -63,6 +63,10 @@ pub const ASSEMBLY_METHODS: &[Entry] = &[
         add_joint,
     ),
     ("test(name, opts?)", add_test),
+    (
+        "scene(name, { description?, gravity?, ground_plane?, ground_z_mm?, ground_friction?, contact_mode?, fixed_parts?, motors?, params?, view? }?)",
+        add_scene,
+    ),
     ("bom(name, qty, { spec?, notes? }?)", add_bom),
     (
         "step(title, { parts, instruction, hardware?, slide_dir?, slide_mm?, rot_start_deg?, view?, part_motion? })",
@@ -531,6 +535,46 @@ fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
     Ok(a.this.clone())
 }
 
+fn add_scene<'js>(a: &Args<'js>) -> Result<Value<'js>> {
+    let name = a.string(0, "name")?;
+    let keys = &[
+        "description",
+        "gravity",
+        "ground_plane",
+        "ground_z_mm",
+        "ground_friction",
+        "contact_mode",
+        "fixed_parts",
+        "motors",
+        "params",
+        "view",
+    ];
+    let o = a.opts(1, &format!("scene({name:?})"), keys)?;
+    if name.trim().is_empty() {
+        return Err(o.error("`name` must not be empty"));
+    }
+    let d = PhysicsSceneDef::default();
+    let scene = PhysicsSceneDef {
+        description: o.string("description")?,
+        gravity: o.boolean("gravity")?.unwrap_or(d.gravity),
+        ground_plane: o.boolean("ground_plane")?.unwrap_or(d.ground_plane),
+        ground_z_mm: f32_opt(&o, "ground_z_mm")?,
+        ground_friction: f32_non_neg(&o, "ground_friction")?.unwrap_or(d.ground_friction),
+        contact_mode: o.choice("contact_mode")?.unwrap_or(d.contact_mode),
+        fixed_parts: o.strings("fixed_parts")?.unwrap_or_default(),
+        motors: o.boolean("motors")?.unwrap_or(d.motors),
+        params: parse_param_overrides(&o)?,
+        view: parse_step_view(a, &o)?,
+        name,
+    };
+    let mut assembly = a.host.assembly.borrow_mut();
+    if assembly.physics_scenes.iter().any(|s| s.name == scene.name) {
+        return Err(o.error("a scene with this name already exists"));
+    }
+    assembly.physics_scenes.push(scene);
+    Ok(a.this.clone())
+}
+
 fn add_bom<'js>(a: &Args<'js>) -> Result<Value<'js>> {
     let name = a.string(0, "name")?;
     let qty = a.count(1, "qty")?;
@@ -797,6 +841,14 @@ pub fn finish(mut assembly: Assembly, overrides: &ParamOverrides) -> AnyResult<A
         }
         for param_name in test.params.keys() {
             require_param(format!("test({:?})", test.name), param_name)?;
+        }
+    }
+    for scene in &assembly.physics_scenes {
+        for part_name in &scene.fixed_parts {
+            require_part(format!("scene({:?})", scene.name), "fixed_parts", part_name)?;
+        }
+        for param_name in scene.params.keys() {
+            require_param(format!("scene({:?})", scene.name), param_name)?;
         }
     }
     for step in &assembly.build_steps {

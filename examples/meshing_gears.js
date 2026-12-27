@@ -93,6 +93,22 @@ assembly("meshing_gears")
     axis: [0, 0, 1],
     gear_ratio: -Math.round(teethA) / Math.round(teethB),
   })
+  .scene("Motorized Kinematics", {
+    description: "Watch the 16:24 gear train spin smoothly under motor drive",
+    gravity: false,
+    ground_plane: false,
+    contact_mode: "kinematic_coupled",
+    motors: true,
+    view: "iso",
+  })
+  .scene("Hand Crank (Full Contact)", {
+    description: "Grab either gear by hand to test real tooth-to-tooth meshing",
+    gravity: false,
+    ground_plane: false,
+    contact_mode: "full_contact",
+    motors: false,
+    view: "top",
+  })
   .test("gear_drive_test", {
     duration_s: 2.0,
     gravity: false,

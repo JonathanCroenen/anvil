@@ -19,6 +19,12 @@ pub fn assembly(assembly: &Assembly) -> Map<String, Value> {
         "bom_count": assembly.bom.len(),
         "build_step_count": assembly.build_steps.len(),
     })));
+    if !assembly.physics_scenes.is_empty() {
+        map.insert(
+            "scenes".into(),
+            without_nulls(json!(assembly.physics_scenes)),
+        );
+    }
     if !assembly.bom.is_empty() {
         map.insert("bom".into(), without_nulls(json!(assembly.bom)));
     }

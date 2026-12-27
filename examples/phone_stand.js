@@ -78,6 +78,14 @@ assembly("phone_stand")
     color: "#1e293b",
     material: "aluminum",
   })
+  .scene("Desk Stability", {
+    description: "Phone resting on the stand — poke or drag the phone to test tipping balance",
+    gravity: true,
+    ground_plane: true,
+    ground_friction: 0.65,
+    motors: false,
+    view: "iso",
+  })
   .test("tip_stability", {
     duration_s: 2.0,
     gravity: true,

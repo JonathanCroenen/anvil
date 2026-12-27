@@ -31,7 +31,7 @@ use rapier3d::prelude::{
     ActiveHooks, ColliderBuilder, ColliderHandle, ColliderSet, FrictionModel, GenericJoint,
     GenericJointBuilder, ImpulseJointHandle, IntegrationParameters, JointAxesMask, JointAxis,
     NarrowPhase, PairFilterContext, PhysicsHooks, PhysicsWorld, RigidBodyBuilder, RigidBodyHandle,
-    SharedShape, SolverFlags, SpringCoefficients,
+    RigidBodyType, SharedShape, SolverFlags, SpringCoefficients,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -512,6 +512,8 @@ pub struct LiveSim {
     motors: Vec<MotorTracker>,
     /// Pose of every part in meters after the last step that kept all of them finite.
     poses: Vec<RPose>,
+    /// Parts temporarily pinned in place by the user during live interaction (cleared on reset).
+    pinned_bodies: BTreeSet<usize>,
     /// Whether any part was poked or dragged since the start or the last reset.
     poked: bool,
     diverged: bool,
@@ -544,6 +546,7 @@ impl LiveSim {
             diverged: false,
             pokes: Vec::new(),
             drags: Vec::new(),
+            pinned_bodies: BTreeSet::new(),
             time_s: 0.0,
             plan,
             pushes,
@@ -563,6 +566,7 @@ impl LiveSim {
         self.lasting_loads.fill(Load::default());
         self.pokes.clear();
         self.drags.clear();
+        self.pinned_bodies.clear();
         self.poked = false;
         self.diverged = false;
         self.time_s = 0.0;
@@ -672,11 +676,61 @@ impl LiveSim {
         Some(RPose::from_parts(pose.translation / SCALE, pose.rotation))
     }
 
-    /// Index of a part that forces can move.
-    fn movable(&self, part_name: &str) -> Option<usize> {
+    /// Temporarily pins or unpins a movable part in place during interactive stepping, like
+    /// holding a housing steady with one hand while manipulating a hinged part with the other.
+    ///
+    /// Returns `false` if the part is unknown or permanently fixed by the script/test.
+    pub fn set_pinned(&mut self, part_name: &str, pinned: bool) -> bool {
+        let Some(idx) = self.plan.part_index(part_name) else {
+            return false;
+        };
+        if self.plan.parts[idx].fixed || self.diverged {
+            return false;
+        }
+        let body = &mut self.world.bodies[self.bodies[idx]];
+        if pinned {
+            body.set_body_type(RigidBodyType::Fixed, true);
+            body.set_linvel(Vector::ZERO, true);
+            body.set_angvel(Vector::ZERO, true);
+            self.pinned_bodies.insert(idx);
+        } else {
+            body.set_body_type(RigidBodyType::Dynamic, true);
+            body.wake_up(true);
+            self.pinned_bodies.remove(&idx);
+        }
+        true
+    }
+
+    /// Whether `part_name` is currently temporarily pinned by the user in this live session.
+    pub fn is_user_pinned(&self, part_name: &str) -> bool {
         self.plan
             .part_index(part_name)
-            .filter(|&body| !self.plan.parts[body].fixed && !self.diverged)
+            .is_some_and(|idx| self.pinned_bodies.contains(&idx))
+    }
+
+    /// Names of all parts currently temporarily pinned by the user.
+    pub fn user_pinned_parts(&self) -> Vec<&str> {
+        self.pinned_bodies
+            .iter()
+            .map(|&idx| self.plan.parts[idx].name.as_str())
+            .collect()
+    }
+
+    /// Releases every temporary user pin, making those parts dynamic again.
+    pub fn unpin_all(&mut self) {
+        let pinned: Vec<usize> = std::mem::take(&mut self.pinned_bodies).into_iter().collect();
+        for idx in pinned {
+            let body = &mut self.world.bodies[self.bodies[idx]];
+            body.set_body_type(RigidBodyType::Dynamic, true);
+            body.wake_up(true);
+        }
+    }
+
+    /// Index of a part that forces can move.
+    fn movable(&self, part_name: &str) -> Option<usize> {
+        self.plan.part_index(part_name).filter(|&body| {
+            !self.plan.parts[body].fixed && !self.pinned_bodies.contains(&body) && !self.diverged
+        })
     }
 
     /// World pose (mm) of every part, keyed by part name.
@@ -752,12 +806,31 @@ impl LiveSim {
                 None => body.add_force(push.force, true),
             }
         }
+        let mut temp_drag_anchors: Vec<(RigidBodyHandle, ImpulseJointHandle)> =
+            Vec::with_capacity(self.drags.len());
         for drag in &self.drags {
-            let body = &mut bodies[self.bodies[drag.body]];
+            let handle = self.bodies[drag.body];
             let mass = &self.plan.parts[drag.body].mass;
-            let load = drag.load(body, mass, self.plan.test.gravity, dt);
-            body.add_force(from_dvec(load.force), true);
-            body.add_torque(from_dvec(load.torque), true);
+            let jointed = self
+                .plan
+                .topology
+                .links
+                .iter()
+                .any(|link| link.child == drag.body || link.parent == Some(drag.body));
+            let (anchor_body, joint, ang_damp) = {
+                let body = &mut self.world.bodies[handle];
+                body.wake_up(true);
+                let (anchor_body, joint) = drag.build_constraint(body, mass, jointed);
+                let ang_damp = drag.angular_damping(body, mass, dt);
+                (anchor_body, joint, ang_damp)
+            };
+            self.world.bodies[handle].add_torque(ang_damp, true);
+            let anchor_handle = self.world.bodies.insert(anchor_body);
+            let joint_handle = self
+                .world
+                .impulse_joints
+                .insert(anchor_handle, handle, joint, true);
+            temp_drag_anchors.push((anchor_handle, joint_handle));
         }
         let stiff = self.plan.stiff_contacts;
         if let Some(train) = &mut self.train {
@@ -770,6 +843,10 @@ impl LiveSim {
             parameters.contact_softness = stiffest_contact(parameters);
         }
         self.world.step_with_events(&self.filter, &());
+        for (anchor_handle, joint_handle) in temp_drag_anchors {
+            self.world.impulse_joints.remove(joint_handle, false);
+            self.world.remove_body(anchor_handle);
+        }
         if let Some(train) = &mut self.train {
             if !stiff {
                 let colliders = &self.world.colliders;

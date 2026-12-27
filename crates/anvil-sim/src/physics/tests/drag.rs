@@ -224,3 +224,53 @@ fn unusable_drags_are_refused() {
     let speed = sim.world.bodies[sim.bodies[1]].linvel().length();
     assert!(speed < 1000.0 * FRAME_S + 1.0, "{speed}");
 }
+
+#[test]
+fn light_detented_hinge_opens_with_short_drag_and_live_pin_holds_housing() {
+    let mut housing = part("housing", box_mesh([-40.0, -80.0, 0.0], [40.0, 80.0, 12.0]));
+    housing.stats.mass_g = 260.0;
+    let mut flap = part("flap", box_mesh([-30.0, -78.0, -4.0], [30.0, 0.0, 0.0]));
+    flap.stats.mass_g = 4.16;
+
+    let mut hinge = joint("hinge", JointKind::Revolute, "housing", "flap");
+    hinge.anchor = [0.0, 0.0, -2.0];
+    hinge.axis = [1.0, 0.0, 0.0];
+    hinge.limits = Some([0.0, 48.0_f32.to_radians()]);
+    // Passive friction detent: 0.15 N*m (~1.92 N at the 78 mm foot).
+    hinge.motor_velocity = Some(0.0);
+    hinge.motor_max_force = Some(0.15);
+
+    let scene = assembly(vec![housing, flap], vec![hinge]);
+    let mut sim = LiveSim::new(
+        &scene,
+        SimTestDef {
+            gravity: false,
+            ground_plane: false,
+            ..SimTestDef::default()
+        },
+    )
+    .unwrap();
+
+    // Anchor the housing in space, then drag the flap tip just 30 mm along -Z at 140 N/m.
+    assert!(sim.set_pinned("housing", true));
+    assert!(sim.is_user_pinned("housing"));
+    assert!(!sim.apply_spring_drag("housing", [0.0; 3], [0.0, 0.0, 50.0], 140.0, 1.0));
+
+    let foot = [0.0, -78.0, -2.0];
+    let target = [0.0, -78.0, -32.0];
+    drag(&mut sim, "flap", foot, target, 140.0, 40);
+
+    let summaries = sim.motion_summaries();
+    let housing_s = summaries.iter().find(|s| s.name == "housing").unwrap();
+    let flap_s = summaries.iter().find(|s| s.name == "flap").unwrap();
+    assert!(housing_s.max_displacement_mm < 0.01, "{housing_s:?}");
+    assert!(
+        flap_s.max_tilt_deg > 15.0,
+        "4 g detented flap should open smoothly on a 30 mm drag, got {flap_s:?}"
+    );
+
+    // Releasing the anchor lets the housing move again.
+    sim.unpin_all();
+    assert!(!sim.is_user_pinned("housing"));
+    assert!(sim.apply_spring_drag("housing", [0.0; 3], [0.0, 0.0, 50.0], 140.0, 1.0));
+}

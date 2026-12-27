@@ -211,10 +211,8 @@ stops under gravity:
 - Do not set `fixed: true` on a free-standing object just for one swing test. It pins the part in
   every test, so tipping and stability tests pass without testing anything. List the part in that
   test's `fixed_parts` instead.
-- Interactive Physics mode in the Anvil GUI defaults to the first grounded gravity scenario without
-  pinned parts (falling back to the first gravity test, then the first test); `run_simulation()`
-  with no `test_name` runs the first `.test()`. Keeping a grounded gravity test as a primary test
-  gives clean behavior everywhere.
+- Use `.test()` for automated verification checks (pushes, tipping sweeps, `expect` assertions)
+  and `.scene()` to curate interactive Physics mode playgrounds for the user.
 
 ```text
 .joint({ name: "hinge", kind: "revolute", parent: "base", child: "lid", anchor: [0, 20, 10],
@@ -222,6 +220,28 @@ stops under gravity:
 .test("lid_swings", { fixed_parts: ["base"], expect: [{ part: "lid", min_rotation_deg: 60 }] })
 .test("stands_open", { motors: false, expect: [{ part: "base", max_tilt_deg: 2 }] })
 ```
+
+`.scene(name, opts?)` declares a curated interactive playground shown as a one-click pill in
+Physics mode (separate from automated `.test()` verification checks) and returns the assembly for
+chaining. Options:
+
+- `description`: short human-readable hint explaining what to grab, poke, or watch
+- `gravity` (true), `ground_plane` (true), `ground_z_mm`, `ground_friction` (0.6)
+- `contact_mode`: `"hybrid"` (default), `"kinematic_coupled"`, or `"full_contact"`
+- `fixed_parts: ["frame", ...]`: parts held stationary for this scene (e.g. holding a phone case
+  or gearbox frame steady so the user can grab a kickstand or crank by hand)
+- `motors`: `true` to engage drive motors automatically (e.g. a motorized kinematic gearbox demo),
+  or `false` (default) for freehand grabbing and cranking
+- `params: { name: value, ... }`: optional parameter overrides staged cleanly for this scene
+- `view`: optional camera framing (`"iso"`, `"front"`, `"bottom"`, `{ yaw_deg, pitch_deg }`, or
+  `{ eye, target }`)
+
+Author complementary `.scene()` presets whenever a design has multiple ways a user wants to play
+with it — for example, `"Motorized Kinematics"` (`contact_mode: "kinematic_coupled"`, `motors: true`)
+alongside `"Hand Crank"` (`contact_mode: "full_contact"`, `motors: false`) for a gearbox, or
+`"Fold Kickstand"` (`fixed_parts: ["case_body"]`, `gravity: false`, `ground_plane: false`) alongside
+`"Standing on Desk"` (`params: { pose_mode: 1 }`, `gravity: true`, `ground_plane: true`) for a phone
+case.
 
 `.bom(name, qty, { spec?, notes? }?)` adds an off-the-shelf hardware item to the assembly bill of
 materials and returns the assembly for chaining. `name` must be non-empty and `qty` must be a

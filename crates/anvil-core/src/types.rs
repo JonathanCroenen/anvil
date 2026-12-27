@@ -592,6 +592,80 @@ pub struct StressCaseDef {
     pub params: ParamOverrides,
 }
 
+/// Curated interactive Physics playground scenario authored for the user in Physics mode.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PhysicsSceneDef {
+    /// Human-readable scene name shown as a pill in Physics mode.
+    pub name: String,
+    /// Optional short prompt explaining what to grab, poke, or watch in this scene.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Whether gravity (-9.81 m/s^2 along Z) is enabled.
+    #[serde(default = "default_true")]
+    pub gravity: bool,
+    /// Whether a horizontal build/ground plane is present.
+    #[serde(default = "default_true")]
+    pub ground_plane: bool,
+    /// Ground plane Z height in mm (None => auto min-Z of non-payload parts).
+    #[serde(default)]
+    pub ground_z_mm: Option<f32>,
+    /// Ground friction coefficient.
+    #[serde(default = "default_ground_friction")]
+    pub ground_friction: f32,
+    /// Contact resolution mode (`hybrid`, `kinematic_coupled`, or `full_contact`).
+    #[serde(default)]
+    pub contact_mode: ContactMode,
+    /// Optional part names anchored in space for this scene (e.g. holding a housing steady).
+    #[serde(default)]
+    pub fixed_parts: Vec<String>,
+    /// Whether joint drive motors start engaged in this scene (default `false` for freehand play).
+    #[serde(default)]
+    pub motors: bool,
+    /// Optional parameter overrides staged when entering this scene.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: ParamOverrides,
+    /// Optional camera view framing for this scene.
+    #[serde(default)]
+    pub view: Option<StepCameraView>,
+}
+
+impl Default for PhysicsSceneDef {
+    fn default() -> Self {
+        Self {
+            name: "Free Physics".into(),
+            description: None,
+            gravity: true,
+            ground_plane: true,
+            ground_z_mm: None,
+            ground_friction: default_ground_friction(),
+            contact_mode: ContactMode::Hybrid,
+            fixed_parts: Vec::new(),
+            motors: false,
+            params: ParamOverrides::new(),
+            view: None,
+        }
+    }
+}
+
+impl PhysicsSceneDef {
+    /// Converts this interactive scene into a [`SimTestDef`] for [`LiveSim`].
+    pub fn to_sim_test(&self) -> SimTestDef {
+        SimTestDef {
+            name: self.name.clone(),
+            gravity: self.gravity,
+            ground_plane: self.ground_plane,
+            ground_z_mm: self.ground_z_mm,
+            ground_friction: self.ground_friction,
+            contact_mode: self.contact_mode,
+            fixed_parts: self.fixed_parts.clone(),
+            motors: Some(self.motors),
+            params: self.params.clone(),
+            ..SimTestDef::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Assembly {
     pub name: String,
@@ -599,6 +673,8 @@ pub struct Assembly {
     pub parts: Vec<Part>,
     pub joints: Vec<JointDef>,
     pub tests: Vec<SimTestDef>,
+    #[serde(default)]
+    pub physics_scenes: Vec<PhysicsSceneDef>,
     pub annotations: Vec<Annotation>,
     #[serde(default)]
     pub bom: Vec<BomItem>,
@@ -635,6 +711,10 @@ impl Assembly {
 
     pub fn test_by_name(&self, name: &str) -> Option<&SimTestDef> {
         self.tests.iter().find(|t| t.name == name)
+    }
+
+    pub fn scene_by_name(&self, name: &str) -> Option<&PhysicsSceneDef> {
+        self.physics_scenes.iter().find(|s| s.name == name)
     }
 
     pub fn stress_case_by_name(&self, name: &str) -> Option<&StressCaseDef> {

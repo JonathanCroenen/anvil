@@ -9,8 +9,9 @@ guides and export them. The server holds one design at a time, and every tool wo
    Scripts can also import existing `.stl`/`.3mf` meshes via `importStl(path)` / `import3mf(path)`
    and stage realistic reference objects via `props.phone()`, `props.bearing608()`, etc. Part
    summaries include `collider_kind` — check that gears and racks keep `"compound_convex"` rather
-   than falling back to `"auto_vhacd"` when testing tooth contact. `tests` and `stress_cases` list
-   what the script declares for `run_simulation` and `analyze_stress`.
+   than falling back to `"auto_vhacd"` when testing tooth contact. `tests`, `scenes`, and
+   `stress_cases` list what the script declares for verification, interactive Physics mode, and
+   `analyze_stress`.
 2. `render_views` shows the design. Look at every new shape before you rely on it. Use
    `orthographic: true` for distortion-free alignment checks, `section_plane` for internal features,
    `hidden_parts` and `part_opacity` (e.g. `{"outer_shell": 0.25}`) to see through surrounding
@@ -37,7 +38,10 @@ guides and export them. The server holds one design at a time, and every tool wo
    Tests and stress cases with `params` run on a copy of the design rebuilt with those values, and
    the result lists the values in effect as `params_applied`, with a warning for each one that was
    limited to the range of its parameter. The current design keeps its parameters, so when they
-   differ the result is not shown in the Anvil window (`"bridge_synced": false`).
+   differ the result is not shown in the Anvil window (`"bridge_synced": false`). Also declare
+   curated `.scene()` presets (e.g., motorized kinematics vs. freehand full-contact cranking, or
+   held-housing hinge play vs. desk balance) so the user gets dedicated one-click playgrounds in
+   Physics mode separate from automated `.test()` checks.
 6. `get_build_guide` builds the printed parts list, hardware BOM (`asm.bom()`), ordered assembly
    steps (`asm.step()`, or auto-generated from topology), printable Markdown and a step-by-step
    visual assembly sheet. Set `step_progress` (0 to 1, e.g. 0.5) to see the parts on their way in,
