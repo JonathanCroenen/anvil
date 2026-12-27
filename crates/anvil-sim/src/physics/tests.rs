@@ -1058,14 +1058,115 @@ fn freehand_gears_stay_still_until_grabbed_and_turn_in_sync() {
 fn simulation_respects_wall_clock_timeout() {
     let cube = part("cube", box_mesh([0.0; 3], [20.0; 3]));
     let scene = assembly(vec![cube], vec![]);
-    let long = SimTestDef {
-        name: "long_run".into(),
-        duration_s: 30.0,
+    for (duration_s, dt_s) in [(30.0, 1.0 / 240.0), (3.0, 0.1)] {
+        let long = SimTestDef {
+            name: "long_run".into(),
+            duration_s,
+            dt_s,
+            ..SimTestDef::default()
+        };
+        let err = run_simulation_with_timeout(&scene, None, Some(long), Some(Duration::ZERO))
+            .expect_err("zero timeout must abort cleanly even with few outer steps");
+        let message = format!("{err:#}");
+        assert!(message.contains("timed out"), "{message}");
+        assert!(message.contains("long_run"), "{message}");
+    }
+}
+
+#[test]
+fn fast_motor_bar_stops_against_thin_fixed_post() {
+    // 50 mm motorized bar rotating at 10 rad/s hits a fixed 1 mm post at 90° and must not tunnel.
+    let bar = part("bar", box_mesh([-5.0, -3.0, 0.0], [50.0, 3.0, 6.0]));
+    let mut post = part("post", box_mesh([-0.5, 29.5, -2.0], [0.5, 30.5, 10.0]));
+    post.fixed = true;
+
+    let mut hinge = joint("hinge", JointKind::Revolute, "ground", "bar");
+    hinge.anchor = [0.0, 0.0, 3.0];
+    hinge.axis = [0.0, 0.0, 1.0];
+    hinge.motor_velocity = Some(10.0);
+    hinge.motor_max_force = Some(0.5);
+
+    let scene = assembly(vec![bar, post], vec![hinge]);
+    let test = SimTestDef {
+        name: "bar_hits_post".into(),
+        duration_s: 1.5,
+        gravity: false,
+        ground_plane: false,
+        contact_mode: ContactMode::FullContact,
+        check_interference: false,
         ..SimTestDef::default()
     };
-    let err = run_simulation_with_timeout(&scene, None, Some(long), Some(Duration::ZERO))
-        .expect_err("zero timeout must abort cleanly");
-    let message = format!("{err:#}");
-    assert!(message.contains("timed out"), "{message}");
-    assert!(message.contains("long_run"), "{message}");
+    let result = run_simulation(&scene, None, Some(test)).unwrap();
+    let bar_rot = result.part_summaries[0].total_rotation_deg;
+    assert!(
+        bar_rot < 120.0,
+        "bar tunneled through 1 mm post: rotated {bar_rot:.1}°"
+    );
+}
+
+#[test]
+fn thin_blade_dropped_onto_plate_does_not_tunnel() {
+    let mut plate = part("plate", box_mesh([-30.0, -30.0, 0.0], [30.0, 30.0, 3.0]));
+    plate.fixed = true;
+    // Drop a 0.4 mm thin blade from multiple heights (20..60 mm) onto the 3 mm plate.
+    for drop_z in [20.0_f32, 35.0, 50.0, 65.0] {
+        let mut blade = part(
+            "blade",
+            box_mesh([-0.2, -10.0, drop_z], [0.2, 10.0, drop_z + 15.0]),
+        );
+        blade.stats.mass_g = 2.0;
+        let scene = assembly(vec![plate.clone(), blade], vec![]);
+        let test = SimTestDef {
+            name: "blade_drop".into(),
+            duration_s: 0.6,
+            ground_plane: false,
+            check_interference: false,
+            ..SimTestDef::default()
+        };
+        let result = run_simulation(&scene, None, Some(test)).unwrap();
+        let final_z = result.part_summaries[1].final_pose.position[2];
+        assert!(
+            final_z > -drop_z + 2.0,
+            "0.4 mm blade tunneled through 3 mm plate from z={drop_z}: dz={final_z:.2} mm"
+        );
+    }
+}
+
+#[test]
+fn fast_full_contact_gears_stay_meshed_without_skipping() {
+    let mut base = part("base", box_mesh([-30.0, -30.0, -4.0], [70.0, 30.0, 0.0]));
+    base.fixed = true;
+    let drive = gear("drive", 16, 2.0, 8.0, 0.0, 1.0);
+    let mut driven = gear("driven", 24, 2.0, 8.0, 180.0 + 180.0 / 24.0, 1.0);
+    driven.initial_pose.position = [40.05, 0.0, 0.0];
+
+    let mut shaft_a = joint("shaft_a", JointKind::Revolute, "base", "drive");
+    shaft_a.anchor = [0.0, 0.0, 5.0];
+    shaft_a.axis = [0.0, 0.0, 1.0];
+    shaft_a.motor_velocity = Some(25.0);
+    shaft_a.motor_max_force = Some(0.5);
+
+    let mut shaft_b = joint("shaft_b", JointKind::Revolute, "base", "driven");
+    shaft_b.anchor = [40.05, 0.0, 5.0];
+    shaft_b.axis = [0.0, 0.0, 1.0];
+
+    let scene = assembly(vec![base, drive, driven], vec![shaft_a, shaft_b]);
+    let test = SimTestDef {
+        name: "fast_gears".into(),
+        duration_s: 0.6,
+        contact_mode: ContactMode::FullContact,
+        check_interference: true,
+        ..SimTestDef::default()
+    };
+    let result = run_simulation(&scene, None, Some(test)).unwrap();
+    assert!(
+        result.passed,
+        "25 rad/s full-contact gears failed: {} (min_clearance={:?})",
+        result.summary, result.min_observed_clearance_mm
+    );
+    assert!(
+        result.min_observed_clearance_mm.unwrap_or(0.0) > -0.3,
+        "excessive tooth overlap: {:?}",
+        result.min_observed_clearance_mm
+    );
 }

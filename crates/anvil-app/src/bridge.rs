@@ -278,6 +278,7 @@ pub fn handle_command(
                     script: state.script.clone(),
                     params: state.params.clone(),
                     annotations: annotations.clone(),
+                    window_id: None,
                 }),
                 annotations,
             };

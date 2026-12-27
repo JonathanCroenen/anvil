@@ -26,6 +26,8 @@ pub(crate) struct PartShape {
     pub millimeters: SharedShape,
     /// Tight local-frame bounding box of `millimeters`, used for fast triangle-vs-OBB culling.
     pub local_aabb_mm: Aabb,
+    /// Farthest distance (mm) from the local origin/COM bounding box corner, for angular reach.
+    pub bounding_radius_mm: f32,
 }
 
 impl PartShape {
@@ -33,11 +35,13 @@ impl PartShape {
     pub fn of(part: &Part) -> Option<Self> {
         let millimeters = build_shape(part)?;
         let local_aabb_mm = millimeters.compute_local_aabb();
+        let bounding_radius_mm = local_aabb_mm.half_extents().length();
         let meters = millimeters.scale_dyn(Vector::splat(SCALE), 32)?;
         Some(Self {
             meters: SharedShape(meters.into()),
             millimeters,
             local_aabb_mm,
+            bounding_radius_mm,
         })
     }
 }

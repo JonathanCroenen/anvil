@@ -10,7 +10,7 @@ mod report;
 #[cfg(test)]
 mod tests;
 
-use self::contacts::MillimeterContacts;
+use self::contacts::{BodyReach, MillimeterContacts};
 use self::drag::SpringDrag;
 use self::interference::{ClearanceMonitor, PENETRATION_MM};
 use self::loads::contact_loads;
@@ -75,7 +75,7 @@ pub fn run_simulation_with_timeout(
 ) -> Result<SimResult> {
     let deadline = timeout.map(|limit| (limit, Instant::now() + limit));
     let test = select_test(assembly, test_name, override_test)?;
-    let plan = Arc::new(Plan::new(assembly, test)?);
+    let plan = Arc::new(Plan::new_with_deadline(assembly, test, deadline)?);
     let test = &plan.test;
     let (steps, dt) = plan.schedule();
 
@@ -95,22 +95,7 @@ pub fn run_simulation_with_timeout(
     let mut keyframes = Vec::with_capacity(keyframe_steps.len());
     for step in 0..=steps {
         if step > 0 {
-            if step % 32 == 0
-                && let Some((limit, end)) = deadline
-                && Instant::now() >= end
-            {
-                bail!(
-                    "simulation '{}' timed out after {:.1} s ({:.2}/{:.2} s simulated, step {}/{}); \
-                     raise timeout_s, shorten duration_s, or simplify dense colliders",
-                    test.name,
-                    limit.as_secs_f32(),
-                    sim.time_s(),
-                    test.duration_s,
-                    step,
-                    steps
-                );
-            }
-            sim.advance(dt);
+            sim.advance_with_deadline(dt, deadline, step, steps)?;
         }
         if sim.has_diverged() {
             break;
@@ -125,6 +110,18 @@ pub fn run_simulation_with_timeout(
             && clearance_steps.contains(&step)
         {
             monitor.sample(sim.time_s(), &sim.part_poses());
+            if let Some((limit, end)) = deadline
+                && Instant::now() >= end
+            {
+                bail!(
+                    "simulation '{}' timed out after {:.1} s during clearance check ({:.2}/{:.2} s simulated); \
+                     raise timeout_s, shorten duration_s, or disable check_interference",
+                    test.name,
+                    limit.as_secs_f32(),
+                    sim.time_s(),
+                    test.duration_s
+                );
+            }
         }
     }
     if profile {
@@ -314,6 +311,14 @@ struct Plan {
 
 impl Plan {
     fn new(assembly: &Assembly, test: SimTestDef) -> Result<Self> {
+        Self::new_with_deadline(assembly, test, None)
+    }
+
+    fn new_with_deadline(
+        assembly: &Assembly,
+        test: SimTestDef,
+        deadline: Option<(Duration, Instant)>,
+    ) -> Result<Self> {
         if assembly.parts.is_empty() {
             bail!("the assembly has no parts to simulate");
         }
@@ -335,31 +340,40 @@ impl Plan {
         let assembly = &*with_test_overrides(assembly, &test)?;
 
         let topology = Topology::new(assembly)?;
-        let parts: Vec<PartPlan> = assembly
-            .parts
-            .iter()
-            .enumerate()
-            .map(|(i, part)| {
-                let shape = PartShape::of(part);
-                if shape.is_none() {
-                    tracing::warn!(part = %part.name, "part has no usable collision geometry");
-                }
-                let solid = shape
-                    .as_ref()
-                    .map_or_else(|| SharedShape::ball(SCALE), |s| s.meters.clone());
-                PartPlan {
-                    name: part.name.clone(),
-                    fixed: part.fixed,
-                    start: pose_to_meters(&part.initial_pose),
-                    mass: BodyMass::of(part, &solid),
-                    shape,
-                    friction: part.material.friction,
-                    restitution: part.material.restitution,
-                    can_tip: !part.fixed && topology.can_tip(i),
-                    is_payload: part.is_payload,
-                }
-            })
-            .collect();
+        let mut parts = Vec::with_capacity(assembly.parts.len());
+        for (i, part) in assembly.parts.iter().enumerate() {
+            if let Some((limit, end)) = deadline
+                && Instant::now() >= end
+            {
+                bail!(
+                    "simulation '{}' timed out after {:.1} s while building colliders (part {}/{}: '{}'); \
+                     raise timeout_s or simplify dense colliders",
+                    test.name,
+                    limit.as_secs_f32(),
+                    i + 1,
+                    assembly.parts.len(),
+                    part.name
+                );
+            }
+            let shape = PartShape::of(part);
+            if shape.is_none() {
+                tracing::warn!(part = %part.name, "part has no usable collision geometry");
+            }
+            let solid = shape
+                .as_ref()
+                .map_or_else(|| SharedShape::ball(SCALE), |s| s.meters.clone());
+            parts.push(PartPlan {
+                name: part.name.clone(),
+                fixed: part.fixed,
+                start: pose_to_meters(&part.initial_pose),
+                mass: BodyMass::of(part, &solid),
+                shape,
+                friction: part.material.friction,
+                restitution: part.material.restitution,
+                can_tip: !part.fixed && topology.can_tip(i),
+                is_payload: part.is_payload,
+            });
+        }
 
         let masses: Vec<BodyMass> = parts.iter().map(|p| p.mass).collect();
         let starts: Vec<RPose> = parts.iter().map(|p| p.start).collect();
@@ -561,6 +575,7 @@ pub struct LiveSim {
     filter: ContactFilter,
     world: PhysicsWorld,
     bodies: Vec<RigidBodyHandle>,
+    reach: BodyReach,
     /// Joint of every link of the topology; `None` for couplings.
     links: Vec<Option<ImpulseJointHandle>>,
     train: Option<Drivetrain>,
@@ -594,7 +609,7 @@ impl LiveSim {
             .iter()
             .map(|p| plan.resolve_push(p))
             .collect::<Result<Vec<_>>>()?;
-        let (world, bodies, links) = build_world(&plan);
+        let (world, bodies, links, reach) = build_world(&plan);
         let mut sim = Self {
             filter: ContactFilter(plan.clone()),
             train: plan.train.clone(),
@@ -613,6 +628,7 @@ impl LiveSim {
             pushes,
             world,
             bodies,
+            reach,
             links,
         };
         sim.start_tracking();
@@ -621,7 +637,7 @@ impl LiveSim {
 
     /// Returns every part to its initial pose at rest and restarts the clock.
     pub fn reset(&mut self) {
-        (self.world, self.bodies, self.links) = build_world(&self.plan);
+        (self.world, self.bodies, self.links, self.reach) = build_world(&self.plan);
         self.train = self.plan.train.clone();
         self.loads.fill(Load::default());
         self.lasting_loads.fill(Load::default());
@@ -847,6 +863,73 @@ impl LiveSim {
         }
     }
 
+    fn advance_with_deadline(
+        &mut self,
+        dt: f64,
+        deadline: Option<(Duration, Instant)>,
+        step: usize,
+        total_steps: usize,
+    ) -> Result<()> {
+        let substeps = (dt / MAX_SUBSTEP_S - 1e-3).ceil().max(1.0);
+        for _ in 0..substeps as usize {
+            if let Some((limit, end)) = deadline
+                && Instant::now() >= end
+            {
+                bail!(
+                    "simulation '{}' timed out after {:.1} s ({:.2}/{:.2} s simulated, step {}/{}); \
+                     raise timeout_s, shorten duration_s, or simplify dense colliders",
+                    self.plan.test.name,
+                    limit.as_secs_f32(),
+                    self.time_s(),
+                    self.plan.test.duration_s,
+                    step,
+                    total_steps
+                );
+            }
+            if self.diverged {
+                break;
+            }
+            self.substep(dt / substeps);
+        }
+        Ok(())
+    }
+
+    /// Updates each body's per-step speculative contact reach (mm) from its linear + angular
+    /// velocity and active drives, so stationary bodies keep a tight contact margin while moving
+    /// or driven bodies receive Rapier's full prediction distance.
+    fn update_body_reach(&self, dt: f64) {
+        let dt_f = dt as f32;
+        let full_all = self.plan.stiff_contacts;
+        let mid = self.time_s + 0.5 * dt;
+        for (i, part) in self.plan.parts.iter().enumerate() {
+            if part.fixed || self.pinned_bodies.contains(&i) {
+                self.reach.set(i, 0.0);
+                continue;
+            }
+            let driven = full_all
+                || self.drags.iter().any(|d| d.body == i)
+                || self
+                    .pushes
+                    .iter()
+                    .chain(&self.pokes)
+                    .any(|p| p.body == i && (p.start_s..p.end_s).contains(&mid))
+                || self.plan.topology.links.iter().any(|l| {
+                    (l.child == i || l.parent == Some(i))
+                        && Motor::of(&self.plan.joints[l.joint]).is_some()
+                });
+            if driven {
+                self.reach.set(i, f32::INFINITY);
+                continue;
+            }
+            let body = &self.world.bodies[self.bodies[i]];
+            let radius_mm = part.shape.as_ref().map_or(0.0, |s| s.bounding_radius_mm);
+            let lin_mm_s = body.linvel().length() / SCALE;
+            let ang_mm_s = body.angvel().length() * radius_mm;
+            let reach_mm = 2.5 * (lin_mm_s + ang_mm_s) * dt_f;
+            self.reach.set(i, reach_mm);
+        }
+    }
+
     fn substep(&mut self, dt: f64) {
         let bodies = &mut self.world.bodies;
         for &handle in &self.bodies {
@@ -903,6 +986,7 @@ impl LiveSim {
         if stiff {
             parameters.contact_softness = stiffest_contact(parameters);
         }
+        self.update_body_reach(dt);
         self.world.step_with_events(&self.filter, &());
         for (anchor_handle, joint_handle) in temp_drag_anchors {
             self.world.impulse_joints.remove(joint_handle, false);
@@ -972,10 +1056,12 @@ type World = (
     PhysicsWorld,
     Vec<RigidBodyHandle>,
     Vec<Option<ImpulseJointHandle>>,
+    BodyReach,
 );
 
 /// Creates the bodies in part order and the joints in link order.
 fn build_world(plan: &Plan) -> World {
+    let reach = BodyReach::new(plan.parts.len());
     let mut world = PhysicsWorld {
         gravity: if plan.test.gravity {
             GRAVITY
@@ -984,7 +1070,11 @@ fn build_world(plan: &Plan) -> World {
         },
         integration_parameters: integration_parameters(plan.stiff_contacts, plan.articulated),
         narrow_phase: NarrowPhase::with_query_dispatcher(MillimeterContacts::new(
-            plan.parts.iter().filter_map(|part| part.shape.as_ref()),
+            plan.parts
+                .iter()
+                .enumerate()
+                .filter_map(|(i, part)| part.shape.as_ref().map(|shape| (i, shape))),
+            reach.clone(),
         )),
         ..PhysicsWorld::default()
     };
@@ -1052,7 +1142,7 @@ fn build_world(plan: &Plan) -> World {
             Some(world.insert_impulse_joint(parent, bodies[link.child], joint))
         })
         .collect();
-    (world, bodies, links)
+    (world, bodies, links, reach)
 }
 
 /// Damping ratio of contacts. Far above critical, so that overlap is pushed out without a bounce.
@@ -1080,10 +1170,6 @@ fn integration_parameters(stiff_contacts: bool, articulated: bool) -> Integratio
         num_internal_pgs_iterations: 2,
         contact_softness: compliant,
         static_contact_softness: compliant,
-        // 0.1 mm static speculative margin (Rapier's default 0.02 * length_unit = 1.0 mm drags
-        // hundreds of non-touching fillet triangles into active contact manifolds on CAD meshes;
-        // Rapier still widens prediction dynamically by dt * relative_velocity for fast motion).
-        normalized_prediction_distance: 0.002,
         // Reused contacts would hide the small drifts that decide whether a stand tips.
         contact_recycling: false,
         warmstart_joints: true,
@@ -1192,9 +1278,8 @@ fn run_tip_sweep(
                 None => pushes.push(scaled),
             }
             let mut sim = LiveSim::with_pushes(plan.clone(), &pushes)?;
-            for step in 0..steps {
-                if step % 32 == 0
-                    && let Some((limit, end)) = deadline
+            for _ in 0..steps {
+                if let Some((limit, end)) = deadline
                     && Instant::now() >= end
                 {
                     bail!(

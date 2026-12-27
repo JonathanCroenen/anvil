@@ -41,6 +41,7 @@ impl MockGui {
                 script: String::new(),
                 params: ParamOverrides::new(),
                 annotations: Vec::new(),
+                window_id: None,
             },
             refusal: None,
             closed: false,

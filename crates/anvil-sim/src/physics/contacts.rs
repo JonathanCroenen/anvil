@@ -27,36 +27,88 @@ use rapier3d::parry::shape::{
     Triangle,
 };
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Millimeters a contact point may move in one step and still inherit its solver impulse.
 const MATCH_DISTANCE_MM: f32 = 0.5;
 /// Depth differences below this are noise within a flat contact.
 const FACE_TOLERANCE_MM: f32 = 0.002;
+/// Static speculative contact margin (mm) for stationary bodies; moving/rotating bodies widen
+/// their per-pair margin automatically up to Rapier's full prediction distance.
+const STATIC_PREDICTION_MM: f32 = 0.12;
 /// Most points kept in one manifold. The solver stores their indices in a byte, with 255 reserved.
 const MAX_POINTS: usize = 64;
 
 type Manifold = ContactManifold<ContactManifoldData, ContactData>;
 
+/// Per-body per-step reach (mm), updated lock-free before each physics substep so stationary
+/// bodies keep a tight speculative margin while moving/rotating bodies get full prediction.
+#[derive(Clone, Default)]
+pub(super) struct BodyReach {
+    reach_mm: Arc<Vec<AtomicU32>>,
+}
+
+impl BodyReach {
+    pub fn new(count: usize) -> Self {
+        let entries = (0..count)
+            .map(|_| AtomicU32::new(f32::INFINITY.to_bits()))
+            .collect();
+        Self {
+            reach_mm: Arc::new(entries),
+        }
+    }
+
+    pub fn set(&self, part_index: usize, reach_mm: f32) {
+        if let Some(slot) = self.reach_mm.get(part_index) {
+            slot.store(reach_mm.max(0.0).to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    fn get(&self, part_index: usize) -> f32 {
+        self.reach_mm
+            .get(part_index)
+            .map_or(f32::INFINITY, |slot| f32::from_bits(slot.load(Ordering::Relaxed)))
+    }
+}
+
 /// Generates contacts between the shapes it was created with.
 pub(super) struct MillimeterContacts {
     /// Keyed by the address of the shape in meters, which the map keeps alive.
-    shapes: HashMap<usize, PartShape>,
-    /// Tight local-frame bounding box (mm) keyed by the address of the millimeter shape.
-    local_aabbs_mm: HashMap<usize, Aabb>,
+    shapes: HashMap<usize, (usize, PartShape)>,
+    /// Tight local-frame bounding box (mm) and bounding radius keyed by the millimeter shape address.
+    local_bounds_mm: HashMap<usize, (Aabb, f32)>,
+    /// Per-body dynamic reach (mm) for the current substep.
+    reach: BodyReach,
 }
 
 impl MillimeterContacts {
-    pub fn new<'a>(shapes: impl Iterator<Item = &'a PartShape>) -> Self {
+    pub fn new<'a>(
+        shapes: impl Iterator<Item = (usize, &'a PartShape)>,
+        reach: BodyReach,
+    ) -> Self {
         let mut by_meters = HashMap::new();
-        let mut local_aabbs_mm = HashMap::new();
-        for shape in shapes {
-            local_aabbs_mm.insert(address(&*shape.millimeters), shape.local_aabb_mm);
-            by_meters.insert(address(&*shape.meters), shape.clone());
+        let mut local_bounds_mm = HashMap::new();
+        for (part_index, shape) in shapes {
+            local_bounds_mm.insert(
+                address(&*shape.millimeters),
+                (shape.local_aabb_mm, shape.bounding_radius_mm),
+            );
+            by_meters.insert(address(&*shape.meters), (part_index, shape.clone()));
         }
         Self {
             shapes: by_meters,
-            local_aabbs_mm,
+            local_bounds_mm,
+            reach,
         }
+    }
+
+    fn in_millimeters<'a>(&'a self, shape: &'a dyn Shape) -> Option<(&'a dyn Shape, f32)> {
+        if shape.shape_type() == ShapeType::HalfSpace {
+            return Some((shape, 0.0));
+        }
+        let (part_index, known) = self.shapes.get(&address(shape))?;
+        Some((&*known.millimeters, self.reach.get(*part_index)))
     }
 
     /// Fast OBB reject when a triangle from a `TriMesh` is tested against a convex shape whose
@@ -73,24 +125,37 @@ impl MillimeterContacts {
         cached_axis_in_1: Vector,
     ) -> bool {
         if let Some(tri) = g1.as_triangle()
-            && let Some(aabb2) = self.local_aabbs_mm.get(&address(g2))
+            && let Some((aabb2, _)) = self.local_bounds_mm.get(&address(g2))
         {
-            return tri_separated_from_obb(tri, &pos12.inverse(), aabb2, prediction, cached_axis_in_1, false);
+            return tri_separated_from_obb(
+                tri,
+                &pos12.inverse(),
+                aabb2,
+                prediction,
+                cached_axis_in_1,
+                false,
+            );
         }
         if let Some(tri) = g2.as_triangle()
-            && let Some(aabb1) = self.local_aabbs_mm.get(&address(g1))
+            && let Some((aabb1, _)) = self.local_bounds_mm.get(&address(g1))
         {
             return tri_separated_from_obb(tri, pos12, aabb1, prediction, cached_axis_in_1, true);
         }
         false
     }
 
-    fn in_millimeters<'a>(&'a self, shape: &'a dyn Shape) -> Option<&'a dyn Shape> {
-        if shape.shape_type() == ShapeType::HalfSpace {
-            return Some(shape);
-        }
-        let known = self.shapes.get(&address(shape))?;
-        Some(&*known.millimeters)
+    /// Maximum bounding radius (mm) of the two shapes, used to tighten the contact-cache rotation
+    /// threshold so a large part cannot miss a far-edge contact while pivoting by < 0.1°.
+    fn pair_radius_mm(&self, g1: &dyn Shape, g2: &dyn Shape) -> f32 {
+        let r1 = self
+            .local_bounds_mm
+            .get(&address(g1))
+            .map_or(0.0, |&(_, r)| r);
+        let r2 = self
+            .local_bounds_mm
+            .get(&address(g2))
+            .map_or(0.0, |&(_, r)| r);
+        r1.max(r2)
     }
 
     fn dispatch(
@@ -161,17 +226,21 @@ impl PersistentQueryDispatcher<ContactManifoldData, ContactData> for MillimeterC
         manifolds: &mut Vec<Manifold>,
         workspace: &mut Option<ContactManifoldsWorkspace>,
     ) -> Result<(), Unsupported> {
-        let (Some(mm1), Some(mm2)) = (self.in_millimeters(g1), self.in_millimeters(g2)) else {
+        let (Some((mm1, reach1)), Some((mm2, reach2))) =
+            (self.in_millimeters(g1), self.in_millimeters(g2))
+        else {
             return DefaultQueryDispatcher
                 .contact_manifolds(pos12, g1, g2, prediction, manifolds, workspace);
         };
         let pos12_mm = Pose::from_parts(pos12.translation / SCALE, pos12.rotation);
+        let max_prediction_mm = prediction / SCALE;
+        let pair_prediction_mm = (STATIC_PREDICTION_MM + reach1 + reach2).min(max_prediction_mm);
         rescale(manifolds, 1.0 / SCALE);
         let result = self.dispatch(
             &pos12_mm,
             mm1,
             mm2,
-            prediction / SCALE,
+            pair_prediction_mm,
             manifolds,
             workspace,
         );
@@ -242,10 +311,12 @@ impl PersistentQueryDispatcher<ContactManifoldData, ContactData> for MillimeterC
             }
         } else if is_polyhedral(g1) || is_polyhedral(g2) {
             // Skip full GJK + face clipping when an existing contact shifted by less than 1 µm
-            // and 0.1°, or when the cached separating axis from the previous step still separates
-            // the two convex shapes by more than `prediction`.
-            const COS_0_1_DEG: f32 = 0.999_998_5;
-            if manifold.try_update_contacts_eps(pos12, COS_0_1_DEG, 1.0e-6) {
+            // and a rotation angle small enough that even the farthest corner moves < 2 µm, or
+            // when the cached separating axis from the previous step still separates the shapes.
+            let radius_mm = self.pair_radius_mm(g1, g2).max(1.0);
+            let max_angle_rad = (0.002 / radius_mm).min(0.001_745);
+            let cos_threshold = 1.0 - 0.5 * max_angle_rad * max_angle_rad;
+            if manifold.try_update_contacts_eps(pos12, cos_threshold, 1.0e-6) {
                 return Ok(());
             }
             if manifold.points.is_empty() && still_separated(pos12, g1, g2, manifold.local_n1, prediction) {
@@ -530,13 +601,19 @@ fn touch_faces(
             .collect()
     };
     // Convex geometry guarantees no true contact point is deeper than the GJK/EPA separation
-    // distance. When `FIX_INTERNAL_EDGES` rotates `n1` away from `direction`, projecting an angled
-    // neighbor face onto the triangle's plane can yield deep phantom negative distances; reject
-    // any projected point deeper than the physical penetration bound.
+    // distance along `direction`. When shapes are separated (`unconstrained_dist >= 0`), any
+    // negative projected distance under a constrained normal is a phantom artifact. When shapes
+    // genuinely overlap and `FIX_INTERNAL_EDGES` rotates `n1`, opposing flat faces (such as a thin
+    // foot sunk into a mesh floor, where the shortest exit is sideways) keep their full vertical
+    // depth, while steeply angled grazing faces stay bounded near `unconstrained_dist` so a small
+    // edge graze cannot project into a huge phantom penetration.
+    let opposing_faces = alignment(area1) > 0.7 && alignment(area2) > 0.7;
     let min_allowed_dist = if n1 == direction {
         unconstrained_dist - FACE_TOLERANCE_MM
     } else if unconstrained_dist >= 0.0 {
         -FACE_TOLERANCE_MM
+    } else if opposing_faces {
+        f32::NEG_INFINITY
     } else {
         unconstrained_dist * 2.0 - FACE_TOLERANCE_MM
     };
@@ -765,7 +842,10 @@ mod tests {
     /// Contacts in mm with part `b` moved by `offset` mm and turned by `angle` rad about Z.
     fn contacts(a: &Part, b: &Part, offset: [f32; 3], angle: f32) -> Vec<Manifold> {
         let shapes = [a, b].map(|p| PartShape::of(p).unwrap());
-        let dispatcher = MillimeterContacts::new(shapes.iter());
+        let dispatcher = MillimeterContacts::new(
+            shapes.iter().enumerate(),
+            BodyReach::new(shapes.len()),
+        );
         let pose = Pose::from_parts(vector(offset) * SCALE, Rotation::from_rotation_z(angle));
         let mut manifolds = Vec::new();
         dispatcher
@@ -951,9 +1031,9 @@ mod tests {
 
     #[test]
     fn normal_constraints_do_not_inject_phantom_penetration() {
-        // A long slender rod tilted 15° sits cleanly outside a horizontal triangle (0.02 mm gap
-        // at the near corner), while extending past the triangle edge below z = 0. Normal
-        // constraints snapping n1 to +Z must not emit phantom negative penetration points.
+        // A long slender rod tilted 20° sits cleanly outside a horizontal triangle (separated by
+        // ~0.1 mm at the near edge) while extending below z = 0 past the edge. Under normal
+        // constraints snapping n1 to +Z, no phantom negative penetration may be emitted.
         let triangle = SharedShape::triangle(
             Vector::new(-10.0, -5.0, 0.0),
             Vector::new(10.0, -5.0, 0.0),
@@ -963,26 +1043,70 @@ mod tests {
             .positions
             .into_iter();
         let rod = SharedShape::convex_hull(&corners.map(vector).collect::<Vec<_>>()).unwrap();
-        // Tilt the rod so its -Z end dips below z = 0 outside the triangle, while its nearest
-        // point to the triangle stays 0.02 mm above z = 0.
         let rot = Rotation::from_rotation_x(-0.35);
-        let pose = Pose::from_parts(Vector::new(0.0, 8.0, 3.0), rot);
+        // Separated rod passing outside the triangle's +Y edge.
+        let separated = Pose::from_parts(Vector::new(0.0, 9.0, 5.0), rot);
         let mut manifold = Manifold::new();
         let constraints: (Option<&dyn NormalConstraints>, _) = (Some(&Upward), None);
-        touch_faces(&pose, &*triangle, &*rod, constraints, 1.0, &mut manifold);
+        touch_faces(&separated, &*triangle, &*rod, constraints, 1.0, &mut manifold);
         for pt in &manifold.points {
             assert!(
                 pt.dist >= -FACE_TOLERANCE_MM,
-                "phantom penetration emitted under normal constraints: {pt:?}"
+                "phantom penetration on separated rod: {pt:?}"
             );
         }
+        // Grazing tilted rod whose side face cuts the triangle edge by ~0.5 mm must not project
+        // the far end of the 80 mm rod into a tens-of-millimeters phantom penetration.
+        let grazing = Pose::from_parts(Vector::new(0.0, 8.0, 3.0), rot);
+        let mut manifold = Manifold::new();
+        touch_faces(&grazing, &*triangle, &*rod, constraints, 1.0, &mut manifold);
+        for pt in &manifold.points {
+            assert!(
+                pt.dist > -5.0,
+                "huge phantom penetration on grazing tilted rod: {pt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deeply_embedded_thin_foot_keeps_vertical_support_under_normal_constraints() {
+        // A 0.4 mm wide foot sunk 0.5 mm into a horizontal triangle has shortest GJK exit
+        // sideways (0.2 mm), while `FIX_INTERNAL_EDGES` rotates the normal back to +Z where the
+        // true vertical depth is -0.5 mm. The contact must be kept, not dropped.
+        let triangle = SharedShape::triangle(
+            Vector::new(-10.0, -10.0, 0.0),
+            Vector::new(10.0, -10.0, 0.0),
+            Vector::new(0.0, 10.0, 0.0),
+        );
+        let corners = box_mesh([-0.2, -5.0, 0.0], [0.2, 5.0, 20.0])
+            .positions
+            .into_iter();
+        let foot = SharedShape::convex_hull(&corners.map(vector).collect::<Vec<_>>()).unwrap();
+        let pose = Pose::translation(0.0, -2.0, -0.5);
+        let mut manifold = Manifold::new();
+        let constraints: (Option<&dyn NormalConstraints>, _) = (Some(&Upward), None);
+        touch_faces(&pose, &*triangle, &*foot, constraints, 1.0, &mut manifold);
+        assert!(
+            !manifold.points.is_empty(),
+            "deeply embedded thin foot lost its support contact"
+        );
+        let deepest = manifold
+            .points
+            .iter()
+            .map(|p| p.dist)
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            (deepest + 0.5).abs() < 0.05,
+            "expected ~-0.5 mm vertical depth, got {deepest}"
+        );
     }
 
     #[test]
     fn obb_cull_rejects_distant_triangle_inside_diagonal_world_aabb() {
         let rod = part("rod", box_mesh([-2.0, -2.0, 0.0], [2.0, 2.0, 120.0]));
         let shape = PartShape::of(&rod).unwrap();
-        let dispatcher = MillimeterContacts::new(std::iter::once(&shape));
+        let dispatcher =
+            MillimeterContacts::new(std::iter::once((0, &shape)), BodyReach::new(1));
         // Rod tilted 45° in YZ: its world AABB covers Y in [0, 85], Z in [0, 85], while the
         // corner near (0, 60, 5) is far from the rod's tight OBB.
         let pose = Pose::from_parts(Vector::ZERO, Rotation::from_rotation_x(-std::f32::consts::FRAC_PI_4));

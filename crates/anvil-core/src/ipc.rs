@@ -135,6 +135,9 @@ pub struct BridgeStateSnapshot {
     pub script: String,
     pub params: ParamOverrides,
     pub annotations: Vec<Annotation>,
+    /// Unique identifier of the running GUI window instance serving this bridge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
