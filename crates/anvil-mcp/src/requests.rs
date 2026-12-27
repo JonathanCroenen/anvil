@@ -125,6 +125,10 @@ pub struct AnalyzePrintabilityRequest {
     pub bed_size_mm: Option<[f32; 3]>,
     /// Smallest acceptable gap between printed parts in mm (default 0.2).
     pub min_clearance_mm: Option<f32>,
+    /// Turn every part onto its best print face and pack the parts on the bed before checking them,
+    /// like `export_model` does with `layout: "print"` (default false, which checks the parts as
+    /// designed). The heatmap shows the same poses. Clearances between parts are then left out.
+    pub auto_orient: Option<bool>,
     /// Attach an image of the overhangs seen from below (default true).
     pub render_heatmap: Option<bool>,
 }
@@ -133,7 +137,7 @@ pub struct AnalyzePrintabilityRequest {
 #[serde(deny_unknown_fields)]
 pub struct RunSimulationRequest {
     /// Name of a `.test()` of the script. Defaults to its first test, or to a plain gravity drop
-    /// when it has none.
+    /// when it has none. A test with `params` runs on the design rebuilt with them.
     pub test_name: Option<String>,
     /// Test to run in place of the script's tests.
     pub override_test: Option<SimTestDef>,
@@ -176,16 +180,24 @@ pub struct ExportModelRequest {
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AnalyzeStressRequest {
-    /// Name of the part to analyze.
-    pub part: String,
-    /// Static force vector `[fx, fy, fz]` in Newtons (world coordinates, must be non-zero).
-    pub force_n: [f32; 3],
+    /// Name of a `.stress()` case of the script. The other load fields given here replace those of
+    /// the case. Without `stress_name`, `part` and `force_n`, the script's first case is used.
+    pub stress_name: Option<String>,
+    /// Name of the part to analyze. Required together with `force_n` unless a `.stress()` case is
+    /// used.
+    pub part: Option<String>,
+    /// Static force vector `[fx, fy, fz]` in Newtons (world coordinates, must be non-zero). Required
+    /// together with `part` unless a `.stress()` case is used.
+    pub force_n: Option<[f32; 3]>,
     /// Optional load application point `[x, y, z]` in world mm. Defaults to the end opposite the
     /// support.
     pub point_mm: Option<[f32; 3]>,
     /// Fixed support region: `auto` (default, joint anchor or bed contact), `bed_contact`,
     /// `min_x`, `max_x`, `min_y`, `max_y`, `min_z`, or `max_z`.
     pub support: Option<SupportMode>,
+    /// Direction `[x, y, z]` in world coordinates in which the FDM layers of the part are stacked,
+    /// for the layer-line check. Defaults to the part's `print_up`, which is +Z unless declared.
+    pub layer_normal: Option<[f32; 3]>,
     /// Solver and display mesh resolution: `fast`, `standard` (default), or `fine`.
     pub resolution: Option<StressResolution>,
     /// Optional parts to render translucent in the stress heatmap PNG and live GUI Stress view so
@@ -193,7 +205,8 @@ pub struct AnalyzeStressRequest {
     pub ghost_parts: Option<Vec<String>>,
     /// Optional parts to hide in the stress heatmap PNG and live GUI Stress view.
     pub hide_parts: Option<Vec<String>>,
-    /// Attach a 2-view FEA stress heatmap PNG (default true).
+    /// Attach a 2-view FEA stress heatmap PNG (default true). A red arrow marks the load, a green pin
+    /// the support and an amber ring the most stressed point.
     pub render_heatmap: Option<bool>,
     /// Primary view for the stress heatmap: `iso` (default), `front`, `back`, `left`, `right`,
     /// `top` or `bottom`.
@@ -214,6 +227,9 @@ pub struct GetBuildGuideRequest {
     /// Attach a multi-step visual assembly sheet PNG showing parts installed step-by-step
     /// (default true).
     pub render_steps: Option<bool>,
+    /// Moment of every step to show, from 0 (parts at the start of their approach) to 1 (parts
+    /// seated, default). Below 1, dashed cyan lines lead to where the moving parts end up.
+    pub step_progress: Option<f32>,
     /// Camera preset for the step-by-step assembly sheet: `iso` (default), `front`, `back`,
     /// `left`, `right`, `top` or `bottom`.
     pub view: Option<String>,

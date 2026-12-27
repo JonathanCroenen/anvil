@@ -1004,8 +1004,8 @@ async fn analyze_stress_returns_report_and_heatmap_png() {
     let (report, images) = unpack(
         server
             .analyze_stress(Parameters(AnalyzeStressRequest {
-                part: "stand".into(),
-                force_n: [0.0, 10.0, 0.0],
+                part: Some("stand".into()),
+                force_n: Some([0.0, 10.0, 0.0]),
                 width: Some(640),
                 height: Some(320),
                 save_to_path: Some(saved.to_string_lossy().into_owned()),
@@ -1028,8 +1028,8 @@ async fn analyze_stress_returns_report_and_heatmap_png() {
     let err = error(
         server
             .analyze_stress(Parameters(AnalyzeStressRequest {
-                part: "missing".into(),
-                force_n: [1.0, 0.0, 0.0],
+                part: Some("missing".into()),
+                force_n: Some([1.0, 0.0, 0.0]),
                 render_heatmap: Some(false),
                 ..Default::default()
             }))
@@ -1040,8 +1040,8 @@ async fn analyze_stress_returns_report_and_heatmap_png() {
     let err = error(
         server
             .analyze_stress(Parameters(AnalyzeStressRequest {
-                part: "stand".into(),
-                force_n: [0.0, 0.0, 0.0],
+                part: Some("stand".into()),
+                force_n: Some([0.0, 0.0, 0.0]),
                 render_heatmap: Some(false),
                 ..Default::default()
             }))
@@ -1224,8 +1224,8 @@ assembly("shrouded_bracket")
     let (fast_report, fast_images) = unpack(
         server
             .analyze_stress(Parameters(AnalyzeStressRequest {
-                part: "bracket".into(),
-                force_n: [0.0, 0.0, -15.0],
+                part: Some("bracket".into()),
+                force_n: Some([0.0, 0.0, -15.0]),
                 support: Some(anvil_core::SupportMode::MinY),
                 resolution: Some(StressResolution::Fast),
                 width: Some(640),
@@ -1260,8 +1260,8 @@ assembly("shrouded_bracket")
     let (fine_report, ghost_images) = unpack(
         server
             .analyze_stress(Parameters(AnalyzeStressRequest {
-                part: "bracket".into(),
-                force_n: [0.0, 0.0, -15.0],
+                part: Some("bracket".into()),
+                force_n: Some([0.0, 0.0, -15.0]),
                 support: Some(anvil_core::SupportMode::MinY),
                 resolution: Some(StressResolution::Fine),
                 ghost_parts: Some(vec!["cover".into()]),
@@ -1277,8 +1277,8 @@ assembly("shrouded_bracket")
     let (_, hide_images) = unpack(
         server
             .analyze_stress(Parameters(AnalyzeStressRequest {
-                part: "bracket".into(),
-                force_n: [0.0, 0.0, -15.0],
+                part: Some("bracket".into()),
+                force_n: Some([0.0, 0.0, -15.0]),
                 support: Some(anvil_core::SupportMode::MinY),
                 resolution: Some(StressResolution::Fast),
                 hide_parts: Some(vec!["cover".into()]),
@@ -1411,4 +1411,304 @@ assembly("motion_check")
         still_body, moved_body,
         "part_motion offset/rotation must visibly change the rendered step cell"
     );
+}
+
+/// A cantilever whose `lift` param moves it up, with cases and tests that stage it.
+const STAGED: &str = r##"
+const lift = param("lift", 0, { min: 0, max: 40 });
+const design = assembly("staged")
+  .part("beam", box(60, 10, 10).translate(0, 0, lift), { color: "#808080" })
+  .part("cover", box(10, 10, 10).translate(0, 30, 0))
+  .stress("press", { part: "beam", force_n: [0, 0, -10], support: "min_x", resolution: "fast" })
+  .stress("lifted", {
+    part: "beam", force_n: [0, 0, -20], support: "min_x", resolution: "fast",
+    hide_parts: ["cover"], params: { lift: 30 },
+  })
+  .test("lifted_rest", { duration_s: 0.1, ground_plane: false, gravity: false, params: { lift: 30 } })
+  .test("rest", { duration_s: 0.1, ground_plane: false, gravity: false });
+if (lift < 35) {
+  design
+    .stress("vanishing", { part: "beam", force_n: [0, 0, -1], params: { lift: 40 } })
+    .test("vanishing", { duration_s: 0.1, params: { lift: 40 } });
+}
+"##;
+
+fn number(value: &Value) -> f64 {
+    value
+        .as_f64()
+        .unwrap_or_else(|| panic!("{value} is not a number"))
+}
+
+async fn stress(server: &AnvilMcpServer, request: AnalyzeStressRequest) -> Value {
+    let request = AnalyzeStressRequest {
+        render_heatmap: Some(false),
+        ..request
+    };
+    json(server.analyze_stress(Parameters(request)).await)
+}
+
+#[tokio::test]
+async fn design_summaries_list_the_stress_cases() {
+    let server = server(None);
+    let expected = ["press", "lifted", "vanishing"];
+    let design = set_script(&server, STAGED).await;
+    assert_eq!(names(&design["stress_cases"]), expected);
+    let case = &design["stress_cases"][1];
+    assert_eq!(case["load"]["part"], "beam");
+    assert_eq!(case["load"]["force_n"], json!([0.0, 0.0, -20.0]));
+    assert_eq!(case["params"], json!({ "lift": 30.0 }));
+    let state = json(server.get_state(defaults()).await);
+    assert_eq!(names(&state["assembly"]["stress_cases"]), expected);
+
+    let request = UpdateParamsRequest {
+        params: [("lift".to_string(), 38.0)].into(),
+        reset_others: None,
+    };
+    let lifted = json(server.update_params(Parameters(request)).await);
+    assert_eq!(names(&lifted["stress_cases"]), ["press", "lifted"]);
+}
+
+#[tokio::test]
+async fn analyze_stress_runs_declared_cases_with_overrides() {
+    let server = loaded(STAGED).await;
+    let first = stress(&server, Default::default()).await;
+    assert_eq!(first["stress_name"], "press");
+    assert_eq!(first["part"], "beam");
+    assert_eq!(first["force_n"], json!([0.0, 0.0, -10.0]));
+    assert!(first.get("params_applied").is_none());
+    let named = AnalyzeStressRequest {
+        stress_name: Some("press".into()),
+        ..Default::default()
+    };
+    assert_eq!(stress(&server, named.clone()).await, first);
+
+    // Given fields replace those of the case, and the others stay.
+    let stronger = AnalyzeStressRequest {
+        force_n: Some([0.0, 0.0, -20.0]),
+        ..named.clone()
+    };
+    let stronger = stress(&server, stronger).await;
+    assert_eq!(stronger["stress_name"], "press");
+    assert_eq!(stronger["support_point_mm"], first["support_point_mm"]);
+    let ratio = number(&stronger["max_stress_mpa"]) / number(&first["max_stress_mpa"]);
+    assert!((ratio - 2.0).abs() < 0.01, "{ratio}");
+    let other_part = AnalyzeStressRequest {
+        part: Some("cover".into()),
+        ..named.clone()
+    };
+    assert_eq!(stress(&server, other_part).await["part"], "cover");
+    let moved = AnalyzeStressRequest {
+        point_mm: Some([30.0, 5.0, 10.0]),
+        layer_normal: Some([1.0, 0.0, 0.0]),
+        ..Default::default()
+    };
+    let moved = stress(&server, moved).await;
+    assert_eq!(moved["stress_name"], "press");
+    assert_eq!(moved["load_point_mm"], json!([30.0, 5.0, 10.0]));
+
+    // A load of its own ignores the cases.
+    let own = AnalyzeStressRequest {
+        part: Some("beam".into()),
+        force_n: Some([0.0, 5.0, 0.0]),
+        ..Default::default()
+    };
+    assert!(stress(&server, own).await.get("stress_name").is_none());
+
+    let failure = async |request| error(server.analyze_stress(Parameters(request)).await);
+    let unknown = failure(AnalyzeStressRequest {
+        stress_name: Some("pull".into()),
+        ..Default::default()
+    });
+    let unknown = unknown.await;
+    assert!(
+        unknown.contains("pull") && unknown.contains("lifted"),
+        "{unknown}"
+    );
+    let half = failure(AnalyzeStressRequest {
+        part: Some("beam".into()),
+        ..Default::default()
+    });
+    let half = half.await;
+    assert!(
+        half.contains("force_n") && half.contains("stress_name"),
+        "{half}"
+    );
+    let flat = failure(AnalyzeStressRequest {
+        layer_normal: Some([0.0; 3]),
+        ..Default::default()
+    });
+    assert!(flat.await.contains("layer_normal"));
+
+    set_script(&server, PLATE).await;
+    let none = error(server.analyze_stress(defaults()).await);
+    assert!(
+        none.contains("force_n") && none.contains("stress_name"),
+        "{none}"
+    );
+}
+
+#[tokio::test]
+async fn case_params_stage_the_design_without_changing_it() {
+    let server = loaded(STAGED).await;
+    let request = AnalyzeStressRequest {
+        stress_name: Some("lifted".into()),
+        width: Some(400),
+        ..Default::default()
+    };
+    let (lifted, images) = unpack(server.analyze_stress(Parameters(request)).await);
+    assert_eq!(lifted["params_applied"], json!({ "lift": 30.0 }));
+    assert_eq!(lifted["bridge_synced"], false);
+    assert!(lifted.get("heatmap_error").is_none(), "{lifted}");
+    assert_eq!(images.len(), 1);
+    let base = stress(&server, Default::default()).await;
+    let height = |report: &Value| number(&report["support_point_mm"][2]);
+    assert!((height(&lifted) - height(&base) - 30.0).abs() < 0.1);
+
+    // The first test is staged as well, and its motion starts from the staged pose.
+    let request = RunSimulationRequest {
+        width: Some(400),
+        ..Default::default()
+    };
+    let (sim, images) = unpack(server.run_simulation(Parameters(request.clone())).await);
+    assert_eq!(sim["test_name"], "lifted_rest");
+    assert_eq!(sim["params_applied"], json!({ "lift": 30.0 }));
+    assert_eq!(sim["bridge_synced"], false);
+    assert!(sim.get("keyframe_error").is_none(), "{sim}");
+    let plain = RunSimulationRequest {
+        test_name: Some("rest".into()),
+        ..request
+    };
+    let (plain, plain_images) = unpack(server.run_simulation(Parameters(plain)).await);
+    assert!(plain.get("params_applied").is_none());
+    assert_ne!(images[0].pixels, plain_images[0].pixels);
+
+    let state = json(server.get_state(defaults()).await);
+    assert_eq!(state["params"], json!({}));
+    assert_eq!(number(&param(&state["assembly"], "lift")["value"]), 0.0);
+    assert_eq!(state["last_simulation"]["test_name"], "rest");
+
+    let request = RunSimulationRequest {
+        test_name: Some("vanishing".into()),
+        ..Default::default()
+    };
+    let message = error(server.run_simulation(Parameters(request)).await);
+    assert!(
+        message.contains("no longer declares test 'vanishing'"),
+        "{message}"
+    );
+    let request = AnalyzeStressRequest {
+        stress_name: Some("vanishing".into()),
+        ..Default::default()
+    };
+    let message = error(server.analyze_stress(Parameters(request)).await);
+    assert!(
+        message.contains("no longer declares stress case 'vanishing'"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn override_tests_apply_their_own_params() {
+    let server = loaded(STAGED).await;
+    let simulate = async |name: &str, value: f64| {
+        let request = RunSimulationRequest {
+            override_test: Some(SimTestDef {
+                name: "own".into(),
+                duration_s: 0.1,
+                params: [(name.to_string(), value)].into(),
+                ..Default::default()
+            }),
+            render_keyframes: Some(false),
+            ..Default::default()
+        };
+        server.run_simulation(Parameters(request)).await
+    };
+    let sim = json(simulate("lift", 10.0).await);
+    assert_eq!(sim["params_applied"], json!({ "lift": 10.0 }));
+    assert!(error(simulate("lfit", 10.0).await).contains("lfit"));
+}
+
+#[tokio::test]
+async fn printability_auto_orient_checks_the_best_print_pose() {
+    let script = r#"
+const tilted = box(40, 20, 4, { centered: true }).rotate(35, 0, 0).translate(0, 0, 25);
+assembly("tilted_plate").part("plate", tilted);
+"#;
+    let server = loaded(script).await;
+    let analyze = async |auto_orient| {
+        let request = AnalyzePrintabilityRequest {
+            auto_orient,
+            ..Default::default()
+        };
+        unpack(server.analyze_printability(Parameters(request)).await)
+    };
+    let (designed, designed_images) = analyze(None).await;
+    let (oriented, oriented_images) = analyze(Some(true)).await;
+    assert_eq!(designed["auto_orient"], false);
+    assert_eq!(oriented["auto_orient"], true);
+    let part = |report: &Value, key: &str| number(&report["parts"][0][key]);
+    assert!(part(&designed, "overhang_area_mm2") > 500.0, "{designed}");
+    assert!(part(&oriented, "overhang_area_mm2") < 1.0, "{oriented}");
+    assert!((number(&oriented["parts"][0]["size_mm"][2]) - 4.0).abs() < 0.1);
+    // The image is colored for the analyzed pose, so nothing is marked once the plate lies flat.
+    let hot = |images: &[Png]| images[0].count(|r, _, b| r > 150 && r > b + 100);
+    let (before, after) = (hot(&designed_images), hot(&oriented_images));
+    assert!(
+        before > 2000 && after < 200,
+        "{before} and {after} marked pixels"
+    );
+}
+
+#[tokio::test]
+async fn build_guide_shows_steps_in_progress() {
+    let script = r##"
+assembly("moving")
+  .part("base", box(40, 40, 6, { centered: true }).translate(0, 0, 3), { color: "#808080" })
+  .part("lid", box(40, 40, 6, { centered: true }).translate(0, 0, 9), { color: "#ff0000" })
+  .step("Base", { parts: ["base"], instruction: "Place it.", part_motion: { base: {} } })
+  .step("Lid", {
+    parts: ["lid"],
+    instruction: "Lower it.",
+    part_motion: { lid: { from_offset_mm: [0, 0, 60], from_rot_deg: [0, 40, 0] } },
+  });
+"##;
+    let server = loaded(script).await;
+    let guide = async |step_progress, render_steps| {
+        let request = GetBuildGuideRequest {
+            step_progress,
+            render_steps: Some(render_steps),
+            width: Some(640),
+            height: Some(320),
+            view: Some("front".into()),
+            ..Default::default()
+        };
+        server.get_build_guide(Parameters(request)).await
+    };
+    let (seated, seated_images) = unpack(guide(None, true).await);
+    let (moving, moving_images) = unpack(guide(Some(0.5), true).await);
+    assert_eq!(seated["steps_image"]["step_progress"], 1.0);
+    assert_eq!(moving["steps_image"]["step_progress"], 0.5);
+    assert_eq!(moving_images[0].size, [640, 320]);
+    assert_ne!(seated_images[0].pixels, moving_images[0].pixels);
+    let (_, explicit) = unpack(guide(Some(1.0), true).await);
+    assert_eq!(explicit[0].pixels, seated_images[0].pixels);
+
+    // Only the lid still travels halfway through, so only its cell has a guide.
+    let guides = |png: &Png, x: u32| {
+        let cell = png.crop([x, 30], [319, 290]);
+        cell.iter().filter(|p| **p == [56, 189, 248]).count()
+    };
+    assert_eq!(
+        guides(&seated_images[0], 0) + guides(&seated_images[0], 321),
+        0
+    );
+    assert_eq!(guides(&moving_images[0], 0), 0);
+    assert!(guides(&moving_images[0], 321) > 30);
+
+    for bad in [-0.1, 1.5, f32::NAN] {
+        for render_steps in [true, false] {
+            let message = error(guide(Some(bad), render_steps).await);
+            assert!(message.contains("step_progress"), "{message}");
+        }
+    }
 }

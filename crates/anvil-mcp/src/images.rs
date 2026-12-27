@@ -4,15 +4,15 @@ use crate::requests::{
     AnalyzeStressRequest, CustomCamera, GetBuildGuideRequest, RenderViewsRequest,
     RunSimulationRequest,
 };
-use crate::sheet::{Frame, Grid, STRESS_LEGEND_HEIGHT, append_stress_colorbar, stitch};
+use crate::sheet::{Frame, Grid, Image, STRESS_LEGEND_HEIGHT, append_stress_colorbar, stitch};
 use anvil_core::ipc::BridgeViewSync;
 use anvil_core::{
-    Aabb3, Assembly, AssemblyStep, DEFAULT_PRINT_SPACING_MM, Part, Pose, SimKeyframe,
-    StepCameraView, StepPartMotion, StressField,
+    Aabb3, Assembly, AssemblyStep, BuildStepFrame, DEFAULT_PRINT_SPACING_MM, Pose, SimKeyframe,
+    StepCameraView, StressAnalysis, StressReport,
 };
 use anvil_render::{OffscreenRenderer, OrbitCamera, RenderOptions, ViewPreset, visible_bounds};
 use anyhow::{Context, Result, bail, ensure};
-use glam::{EulerRot, Quat, Vec3};
+use glam::{Mat4, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,13 @@ const KEYFRAME_RANGE: RangeInclusive<usize> = 1..=8;
 const MAX_SHARED_CAMERA_GROWTH: f32 = 5.0;
 /// Elevation of the heatmap camera, below the horizon because overhangs face down.
 const HEATMAP_PITCH: f32 = -0.45;
+
+const MARKER_OUTLINE: [u8; 3] = [15, 23, 42];
+const LOAD_COLOR: [u8; 3] = [239, 68, 68];
+const SUPPORT_COLOR: [u8; 3] = [34, 197, 94];
+const SUPPORT_CORE: [u8; 3] = [255; 3];
+const CRITICAL_COLOR: [u8; 3] = [245, 158, 11];
+const GUIDE_COLOR: [u8; 3] = [56, 189, 248];
 
 /// A finished PNG and the views it shows, in reading order.
 pub struct RenderedImage {
@@ -225,19 +232,40 @@ impl ViewPlan {
     }
 }
 
-/// Overhangs of the printed parts from diagonally below and from straight below.
+/// `assembly` with the parts named in `poses` designed there instead.
 ///
-/// Multi-part assemblies are laid out flat on `Z = 0` spaced apart so lower parts do not hide
-/// upper parts' undersides.
+/// The renderer judges overhangs in the designed pose, so a print orientation has to be part of the
+/// design for its heatmap to be right.
+pub fn posed(assembly: &Assembly, poses: &BTreeMap<String, Pose>) -> Assembly {
+    let mut posed = assembly.clone();
+    for part in &mut posed.parts {
+        if let Some(pose) = poses.get(&part.name) {
+            part.initial_pose = *pose;
+        }
+    }
+    posed
+}
+
+/// Overhangs of the printed parts from diagonally below and from straight below, with the parts at
+/// `print_poses`.
+///
+/// By default the parts of a multi-part assembly keep their designed orientation and are laid out
+/// on `Z = 0` spaced apart, so lower parts do not hide upper parts' undersides.
 pub fn overhang_heatmap(
     renderer: &OffscreenRenderer,
     assembly: &Assembly,
     overhang_angle_deg: f32,
+    print_poses: Option<&BTreeMap<String, Pose>>,
 ) -> Result<Vec<u8>> {
     let grid = Grid::for_count(2);
-    let pose_overrides = (assembly.printable_parts().count() > 1).then(|| {
-        anvil_core::compute_print_layout_poses(assembly, false, DEFAULT_PRINT_SPACING_MM)
-    });
+    let assembly = &match print_poses {
+        Some(poses) => posed(assembly, poses),
+        None if assembly.printable_parts().count() > 1 => posed(
+            assembly,
+            &anvil_core::compute_print_layout_poses(assembly, false, DEFAULT_PRINT_SPACING_MM),
+        ),
+        None => assembly.clone(),
+    };
     let options = RenderOptions {
         width: DEFAULT_WIDTH,
         height: grid.default_height(DEFAULT_WIDTH),
@@ -245,7 +273,6 @@ pub fn overhang_heatmap(
         overhang_angle_deg,
         show_payloads: false,
         show_grid: false,
-        pose_overrides,
         ..RenderOptions::default()
     };
     let [width, height] = grid.cell_size([options.width, options.height]);
@@ -291,17 +318,18 @@ impl StressHeatmapPlan {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Renders the severity on the analyzed part with markers for the load, the support and the most
+    /// stressed point.
     pub fn render(
         &self,
         renderer: &OffscreenRenderer,
         assembly: &Assembly,
-        part_name: &str,
-        severity_per_triangle: Vec<f32>,
-        stress_field: Option<StressField>,
+        analysis: &StressAnalysis,
         ghost_parts: &[String],
         hide_parts: &[String],
     ) -> Result<RenderedImage> {
+        let report = &analysis.report;
+        let part_name = report.part.as_str();
         let is_payload = |name: &str| {
             assembly
                 .part_by_name(name)
@@ -326,37 +354,167 @@ impl StressHeatmapPlan {
             opacities.insert(part.name.clone(), alpha);
         }
         let legend_height = STRESS_LEGEND_HEIGHT.min(self.size[1].saturating_sub(32));
-        let views_height = self.size[1] - legend_height;
+        let sheet_size = [self.size[0], self.size[1] - legend_height];
+        let field = analysis.stress_field.clone();
         let options = RenderOptions {
-            width: self.size[0],
-            height: views_height,
             orthographic: self.orthographic,
             show_payloads,
             part_opacity_overrides: Some(opacities),
             stress_heatmap: Some(BTreeMap::from([(
                 part_name.to_string(),
-                severity_per_triangle,
+                analysis.severity_per_triangle.clone(),
             )])),
-            stress_fields: stress_field
-                .map(|field| BTreeMap::from([(part_name.to_string(), field)])),
+            stress_fields: field.map(|field| BTreeMap::from([(part_name.to_string(), field)])),
             ..RenderOptions::default()
         };
-        let primary_label = self.primary.name().to_ascii_uppercase();
-        let secondary_label = self.secondary.name().to_ascii_uppercase();
-        let views = [
-            (self.primary, primary_label.as_str()),
-            (self.secondary, secondary_label.as_str()),
-        ];
-        let views_png = renderer.render_labeled_contact_sheet(assembly, &views, &options)?;
-        let png = append_stress_colorbar(&views_png, legend_height)?;
+        let bounds = visible_bounds(assembly, &options);
+
+        let views = [self.primary, self.secondary];
+        let grid = Grid::for_count(views.len());
+        let mut frames = Vec::with_capacity(views.len());
+        for (i, view) in views.iter().enumerate() {
+            let (_, [width, height]) = grid.cell_rect(sheet_size, i as u32)?;
+            let aspect = width as f32 / height as f32;
+            let camera = stress_camera(view, &bounds, aspect, self.orthographic, report);
+            let options = RenderOptions {
+                width,
+                height,
+                ..options.clone()
+            };
+            let (mut image, view_proj) = render_cell(renderer, assembly, &camera, options)?;
+            draw_stress_markers(&mut image, &view_proj, &camera, report);
+            frames.push(Frame {
+                label: view.name().to_ascii_uppercase(),
+                image,
+            });
+        }
+        let views_image = stitch(frames, grid, sheet_size)?;
+        let png = append_stress_colorbar(&views_image, legend_height)?.to_png()?;
         let saved_to = write_png(self.save_to.as_deref(), &png)?;
         Ok(RenderedImage {
-            views: vec![self.primary.name(), self.secondary.name()],
+            views: views.iter().map(ViewPreset::name).collect(),
             size: self.size,
             png,
             saved_to,
         })
     }
+}
+
+/// Camera for `view` that frames `bounds` together with the markers of `report`.
+fn stress_camera(
+    view: &ViewPreset,
+    bounds: &Aabb3,
+    aspect: f32,
+    orthographic: bool,
+    report: &StressReport,
+) -> OrbitCamera {
+    let framed = |points: &[[f32; 3]]| {
+        let bounds = points.iter().fold(*bounds, |all, &point| {
+            all.union(&Aabb3 {
+                min: point,
+                max: point,
+            })
+        });
+        OrbitCamera::from_preset_ortho(view, &bounds, aspect, orthographic)
+    };
+    let mut points = vec![
+        report.load_point_mm,
+        report.support_point_mm,
+        report.critical_point_mm,
+    ];
+    points.push(force_arrow_tail(&framed(&points), report).to_array());
+    framed(&points)
+}
+
+/// World point where the arrow that ends at the load point starts. Its length follows the zoom.
+fn force_arrow_tail(camera: &OrbitCamera, report: &StressReport) -> Vec3 {
+    let length = (camera.distance * 0.14).clamp(12.0, 55.0);
+    let dir = Vec3::from(report.force_n).normalize_or_zero();
+    Vec3::from(report.load_point_mm) - dir * length
+}
+
+/// Marks where the force acts (red arrow), where the part is held (green pin) and where the stress
+/// peaks (amber ring).
+fn draw_stress_markers(
+    image: &mut Image,
+    view_proj: &Mat4,
+    camera: &OrbitCamera,
+    report: &StressReport,
+) {
+    let scale = marker_scale(image);
+    let project = |image: &Image, point: Vec3| image.project(view_proj, point);
+
+    if let Some(point) = project(image, report.critical_point_mm.into()) {
+        image.draw_ring(point, 10.0 * scale, 5.0 * scale, MARKER_OUTLINE);
+        image.draw_ring(point, 10.0 * scale, 2.5 * scale, CRITICAL_COLOR);
+    }
+    if let Some(point) = project(image, report.support_point_mm.into()) {
+        image.draw_disc(point, 7.0 * scale, MARKER_OUTLINE);
+        image.draw_disc(point, 5.5 * scale, SUPPORT_COLOR);
+        image.draw_disc(point, 2.0 * scale, SUPPORT_CORE);
+    }
+    let Some(tip) = project(image, report.load_point_mm.into()) else {
+        return;
+    };
+    let shaft = project(image, force_arrow_tail(camera, report)).map(|tail| tip - tail);
+    let head = 13.0 * scale;
+    match shaft {
+        Some(shaft) if shaft.length() > head => {
+            let dir = shaft.normalize();
+            // The shaft ends inside the head so that the tip stays sharp.
+            let line = [tip - shaft, tip - dir * (0.8 * head)];
+            image.draw_line(line, 6.0 * scale, MARKER_OUTLINE);
+            image.draw_arrowhead(tip, dir, head, 1.5 * scale, MARKER_OUTLINE);
+            image.draw_line(line, 3.0 * scale, LOAD_COLOR);
+            image.draw_arrowhead(tip, dir, head, 0.0, LOAD_COLOR);
+        }
+        // Seen along the force, the arrow is only a dot.
+        _ => {
+            image.draw_disc(tip, 6.0 * scale, MARKER_OUTLINE);
+            image.draw_disc(tip, 4.5 * scale, LOAD_COLOR);
+        }
+    }
+}
+
+/// Draws the paths that the parts of `frame` still have to travel, with a dot where each ends.
+fn draw_step_guides(image: &mut Image, view_proj: &Mat4, frame: &BuildStepFrame) {
+    let scale = marker_scale(image);
+    for guide in &frame.guides {
+        let [from, to] = guide.map(|point| image.project(view_proj, point.into()));
+        if let (Some(from), Some(to)) = (from, to) {
+            let dashes = [7.0 * scale, 4.0 * scale];
+            image.draw_dashed_line([from, to], 2.5 * scale, dashes, GUIDE_COLOR);
+            image.draw_disc(to, 4.0 * scale, GUIDE_COLOR);
+        }
+    }
+}
+
+/// Size of drawn markers relative to that in a cell about 360 pixels high.
+fn marker_scale(image: &Image) -> f32 {
+    let [width, height] = image.size();
+    (width.min(height) as f32 / 360.0).clamp(0.6, 4.0)
+}
+
+/// Renders the scene through `camera` at the size in `options`. Also returns the matrix that maps
+/// world points to where they appear in the image.
+fn render_cell(
+    renderer: &OffscreenRenderer,
+    assembly: &Assembly,
+    camera: &OrbitCamera,
+    options: RenderOptions,
+) -> Result<(Image, Mat4)> {
+    let options = RenderOptions {
+        view: fixed_view(camera),
+        orthographic: camera.orthographic,
+        ..options
+    };
+    let png = renderer.render_png(assembly, &options)?;
+    // Straight up or down, a fixed view has a yaw of its own, so the matrix comes from the camera
+    // that the renderer derives from it. The bounds do not matter for such a view.
+    let aspect = options.width as f32 / options.height as f32;
+    let bounds = Aabb3::empty();
+    let seen = OrbitCamera::from_preset_ortho(&options.view, &bounds, aspect, camera.orthographic);
+    Ok((Image::from_png(&png)?, seen.view_proj(aspect)))
 }
 
 /// Validated rendering plan for [`GetBuildGuideRequest`].
@@ -365,6 +523,8 @@ pub struct BuildStepsPlan {
     orthographic: bool,
     width: Option<u32>,
     height: Option<u32>,
+    /// How far each step has progressed, from the start of its motion at 0 to its end at 1.
+    pub step_progress: f32,
     save_to: Option<PathBuf>,
 }
 
@@ -387,6 +547,7 @@ impl BuildStepsPlan {
             orthographic: request.orthographic.unwrap_or(false),
             width: request.width,
             height: request.height,
+            step_progress: step_progress(request.step_progress)?,
             save_to,
         })
     }
@@ -402,90 +563,61 @@ impl BuildStepsPlan {
         let grid = Grid::for_count(chosen_indices.len());
         let sheet_size = image_size(self.width, self.height, grid)?;
 
-        // Compute one shared camera over all printable parts so the assembly stays locked in frame.
-        let [base_w, base_h] = grid.cell_size(sheet_size);
-        let base_opts = RenderOptions {
-            view: self.view,
-            orthographic: self.orthographic,
-            show_payloads: false,
-            ..RenderOptions::default()
-        };
-        let bounds = {
-            let printable = visible_bounds(assembly, &base_opts);
-            if printable.is_valid() {
-                printable
-            } else {
-                assembly.bounds()
-            }
-        };
-        let camera_view = if bounds.is_valid() {
-            fixed_view(&OrbitCamera::from_preset_ortho(
-                &self.view,
-                &bounds,
-                base_w as f32 / base_h as f32,
-                self.orthographic,
-            ))
-        } else {
-            self.view
-        };
+        let scenes: Vec<(BuildStepFrame, RenderOptions)> = chosen_indices
+            .iter()
+            .map(|&index| {
+                let frame = assembly.build_step_frame(steps, index, self.step_progress);
+                let options = step_options(&frame);
+                (frame, options)
+            })
+            .collect();
 
-        let mut frames = Vec::with_capacity(chosen_indices.len());
-        for (cell_idx, &step_idx) in chosen_indices.iter().enumerate() {
-            let step = &steps[step_idx];
-            let mut installed = BTreeSet::new();
-            for prev in &steps[..step_idx] {
-                installed.extend(prev.parts.iter().map(String::as_str));
-            }
-            let active: BTreeSet<&str> = step.parts.iter().map(String::as_str).collect();
-            let mut opacities = BTreeMap::new();
-            let mut poses = BTreeMap::new();
-            let has_motion = !step.part_motion.is_empty();
-            for part in &assembly.parts {
-                let mut alpha = if active.contains(part.name.as_str()) {
-                    1.0
-                } else if installed.contains(part.name.as_str()) {
-                    0.30
-                } else {
-                    0.0
-                };
-                if let Some(motion) = step.part_motion.get(&part.name) {
-                    if let Some(op) = motion.opacity.filter(|v| v.is_finite()) {
-                        alpha = op.clamp(0.0, 1.0);
-                    }
-                    poses.insert(part.name.clone(), step_motion_end_pose(part, motion));
-                } else if has_motion {
-                    poses.insert(part.name.clone(), part.initial_pose);
-                }
-                opacities.insert(part.name.clone(), alpha);
-            }
-            let highlight_part = (step.parts.len() == 1)
-                .then(|| step.parts[0].clone())
-                .filter(|name| assembly.part_by_name(name).is_some());
-            let (_, [width, height]) = grid.cell_rect(sheet_size, cell_idx as u32)?;
-            let step_view = resolve_step_camera_view(
-                step.view.as_ref(),
-                camera_view,
+        // One camera over the assembled parts and all of their positions along the way keeps the
+        // assembly steady from cell to cell.
+        let printed_bounds = |options: &RenderOptions| {
+            let options = RenderOptions {
+                show_payloads: false,
+                ..options.clone()
+            };
+            visible_bounds(assembly, &options)
+        };
+        let mut bounds = printed_bounds(&RenderOptions::default());
+        for (_, options) in &scenes {
+            bounds = bounds.union(&printed_bounds(options));
+        }
+        if !bounds.is_valid() {
+            bounds = assembly.bounds();
+        }
+        let [base_w, base_h] = grid.cell_size(sheet_size);
+        let shared_camera = OrbitCamera::from_preset_ortho(
+            &self.view,
+            &bounds,
+            base_w as f32 / base_h as f32,
+            self.orthographic,
+        );
+
+        let mut frames = Vec::with_capacity(scenes.len());
+        for (cell, (&index, (frame, options))) in chosen_indices.iter().zip(scenes).enumerate() {
+            let (_, [width, height]) = grid.cell_rect(sheet_size, cell as u32)?;
+            let camera = step_camera(
+                steps[index].view.as_ref(),
+                shared_camera,
                 &bounds,
                 width as f32 / height as f32,
-                self.orthographic,
             );
             let options = RenderOptions {
-                view: step_view,
                 width,
                 height,
-                orthographic: self.orthographic,
-                show_payloads: true,
-                pose_overrides: has_motion.then_some(poses),
-                part_opacity_overrides: Some(opacities),
-                highlight_part,
-                ..RenderOptions::default()
+                ..options
             };
+            let (mut image, view_proj) = render_cell(renderer, assembly, &camera, options)?;
+            draw_step_guides(&mut image, &view_proj, &frame);
             frames.push(Frame {
-                label: format!("STEP {}", step_idx + 1),
-                png: renderer.render_png(assembly, &options)?,
+                label: format!("STEP {}", index + 1),
+                image,
             });
         }
-        let png = stitch(&frames, grid, sheet_size)?;
+        let png = stitch(frames, grid, sheet_size)?.to_png()?;
         let saved_to = write_png(self.save_to.as_deref(), &png)?;
         Ok(BuildStepsSheet {
             png,
@@ -496,79 +628,52 @@ impl BuildStepsPlan {
     }
 }
 
-fn resolve_step_camera_view(
-    step_view: Option<&StepCameraView>,
-    fallback: ViewPreset,
+/// How `frame` is drawn, apart from its camera and size. Parts that are not there yet are hidden, so
+/// they do not count for the framing either.
+fn step_options(frame: &BuildStepFrame) -> RenderOptions {
+    let hidden = frame
+        .opacities
+        .iter()
+        .filter(|(_, opacity)| **opacity <= 0.0);
+    RenderOptions {
+        show_payloads: frame.show_payloads,
+        hidden_parts: hidden.map(|(name, _)| name.clone()).collect(),
+        pose_overrides: Some(frame.poses.clone()),
+        part_opacity_overrides: Some(frame.opacities.clone()),
+        highlight_part: frame.highlight_part.clone(),
+        ..RenderOptions::default()
+    }
+}
+
+/// Camera of the view that a step asks for, or `shared` when it has none or an unusable one.
+fn step_camera(
+    view: Option<&StepCameraView>,
+    shared: OrbitCamera,
     bounds: &Aabb3,
     aspect: f32,
-    orthographic: bool,
-) -> ViewPreset {
-    let Some(view) = step_view else {
-        return fallback;
-    };
+) -> OrbitCamera {
+    let orthographic = shared.orthographic;
     match view {
-        StepCameraView::Preset { name } => match name.parse::<ViewPreset>() {
-            Ok(preset) => {
-                if bounds.is_valid() {
-                    fixed_view(&OrbitCamera::from_preset_ortho(
-                        &preset,
-                        bounds,
-                        aspect,
-                        orthographic,
-                    ))
-                } else {
-                    preset
-                }
-            }
-            Err(_) => fallback,
-        },
-        StepCameraView::Angles { yaw_deg, pitch_deg } => {
-            if !yaw_deg.is_finite() || !pitch_deg.is_finite() {
-                return fallback;
-            }
+        Some(StepCameraView::Preset { name }) => name.parse().map_or(shared, |preset| {
+            OrbitCamera::from_preset_ortho(&preset, bounds, aspect, orthographic)
+        }),
+        Some(StepCameraView::Angles { yaw_deg, pitch_deg })
+            if yaw_deg.is_finite() && pitch_deg.is_finite() =>
+        {
             let mut camera = OrbitCamera {
                 yaw: yaw_deg.to_radians(),
                 pitch: pitch_deg.to_radians(),
                 orthographic,
                 ..OrbitCamera::default()
             };
-            if bounds.is_valid() {
-                camera.fit_bounds_to_aspect(bounds, aspect);
-            }
-            fixed_view(&camera)
+            camera.fit_bounds_to_aspect(bounds, aspect);
+            camera
         }
-        StepCameraView::LookAt { eye, target } => {
-            let camera = OrbitCamera::from_eye_target(Vec3::from(*eye), Vec3::from(*target));
-            fixed_view(&camera)
-        }
-    }
-}
-
-fn step_motion_end_pose(part: &Part, motion: &StepPartMotion) -> Pose {
-    let to_off = Vec3::from(motion.to_offset_mm.unwrap_or([0.0; 3]));
-    let rot_deg = motion.to_rot_deg.unwrap_or([0.0; 3]);
-    let delta_q = Quat::from_euler(
-        EulerRot::XYZEx,
-        rot_deg[0].to_radians(),
-        rot_deg[1].to_radians(),
-        rot_deg[2].to_radians(),
-    )
-    .normalize();
-    let base_pos = Vec3::from(part.initial_pose.position);
-    let base_q = {
-        let q = Quat::from_array(part.initial_pose.rotation);
-        if q.is_finite() && q.length() > 1e-6 {
-            q.normalize()
-        } else {
-            Quat::IDENTITY
-        }
-    };
-    let pivot = Vec3::from(motion.pivot_mm.unwrap_or(part.stats.bounds_mm.center()));
-    let rotated_pos = pivot + delta_q * (base_pos - pivot) + to_off;
-    let final_q = (delta_q * base_q).normalize();
-    Pose {
-        position: rotated_pos.to_array(),
-        rotation: final_q.to_array(),
+        Some(StepCameraView::LookAt { eye, target }) => OrbitCamera {
+            orthographic,
+            ..OrbitCamera::from_eye_target(Vec3::from(*eye), Vec3::from(*target))
+        },
+        _ => shared,
     }
 }
 
@@ -682,11 +787,11 @@ impl KeyframePlan {
             options.pose_overrides = Some(keyframe.poses.clone());
             frames.push(Frame {
                 label: format!("t={:.2}s", keyframe.time_s),
-                png: renderer.render_png(assembly, &options)?,
+                image: Image::from_png(&renderer.render_png(assembly, &options)?)?,
             });
         }
         Ok(KeyframeSheet {
-            png: stitch(&frames, grid, sheet_size)?,
+            png: stitch(frames, grid, sheet_size)?.to_png()?,
             times_s: chosen.iter().map(|k| k.time_s).collect(),
         })
     }
@@ -700,6 +805,16 @@ pub fn validate_keyframe_count(count: usize) -> Result<usize> {
         KEYFRAME_RANGE.end()
     );
     Ok(count)
+}
+
+/// The progress of build steps to show, at the end of their motion unless given.
+pub fn step_progress(value: Option<f32>) -> Result<f32> {
+    let value = value.unwrap_or(1.0);
+    ensure!(
+        (0.0..=1.0).contains(&value),
+        "step_progress must be a number from 0 to 1, got {value}"
+    );
+    Ok(value)
 }
 
 /// `count` evenly spaced indices below `len` with both ends included. A single one is the last.
@@ -848,6 +963,7 @@ pub fn absolute_path(path: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anvil_core::LoadCase;
 
     #[test]
     fn keyframes_are_spread_from_first_to_last() {
@@ -972,5 +1088,109 @@ mod tests {
         std::fs::create_dir_all(&png_dir).unwrap();
         assert!(png_path(png_dir.to_str().unwrap()).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn near(actual: [u8; 3], expected: [u8; 3]) -> bool {
+        actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) < 12)
+    }
+
+    #[test]
+    fn stress_markers_sit_on_the_reported_points_in_both_cells() {
+        // A post off to one side, loaded sideways, so no two markers share a place.
+        let script = r#"assembly("post").part("post", box(10, 14, 60).translate(20, -8, 0));"#;
+        let assembly = anvil_cad::evaluate_script(script, &Default::default()).unwrap();
+        let load = LoadCase {
+            part: "post".into(),
+            force_n: [0.0, 12.0, 0.0],
+            ..Default::default()
+        };
+        let mut analysis = anvil_sim::analyze_stress(&assembly, &load).unwrap();
+        analysis.report.critical_point_mm = [25.0, 6.0, 30.0];
+        let report = &analysis.report;
+        for orthographic in [false, true] {
+            let plan = StressHeatmapPlan::new(&AnalyzeStressRequest {
+                orthographic: Some(orthographic),
+                width: Some(900),
+                height: Some(500),
+                ..Default::default()
+            })
+            .unwrap();
+            let image = plan
+                .render(&OffscreenRenderer::new(), &assembly, &analysis, &[], &[])
+                .unwrap();
+            assert_eq!(
+                (image.size, &image.views[..]),
+                ([900, 500], &["iso", "right"][..])
+            );
+            let sheet = Image::from_png(&image.png).unwrap();
+            assert_eq!(sheet.size(), [900, 500]);
+
+            let views_size = [900, 500 - STRESS_LEGEND_HEIGHT];
+            let bounds = assembly.bounds();
+            for (i, view) in [ViewPreset::Iso, ViewPreset::Right].iter().enumerate() {
+                let (origin, [w, h]) = Grid::for_count(2).cell_rect(views_size, i as u32).unwrap();
+                let aspect = w as f32 / h as f32;
+                let camera = stress_camera(view, &bounds, aspect, orthographic, report);
+                let view_proj = camera.view_proj(aspect);
+                // Color `offset` pixels to the right of a world point.
+                let at = |point: Vec3, offset: f32| {
+                    let ndc = view_proj.project_point3(point);
+                    let x = (0.5 + 0.5 * ndc.x) * w as f32 + offset;
+                    let y = (0.5 - 0.5 * ndc.y) * h as f32;
+                    assert!((0.0..w as f32).contains(&x) && (0.0..h as f32).contains(&y));
+                    sheet.at(origin[0] + x as u32, origin[1] + y as u32)
+                };
+                let scale = w.min(h) as f32 / 360.0;
+                let support = report.support_point_mm.into();
+                assert!(near(at(support, 0.0), SUPPORT_CORE), "{view:?}");
+                assert!(near(at(support, 4.0 * scale), SUPPORT_COLOR), "{view:?}");
+                let critical = report.critical_point_mm.into();
+                assert!(near(at(critical, 10.0 * scale), CRITICAL_COLOR), "{view:?}");
+                let tail = force_arrow_tail(&camera, report);
+                let shaft = tail.lerp(report.load_point_mm.into(), 0.4);
+                assert!(near(at(shaft, 0.0), LOAD_COLOR), "{view:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_force_along_the_view_is_marked_with_a_dot() {
+        let script = r#"assembly("post").part("post", box(10, 14, 60));"#;
+        let assembly = anvil_cad::evaluate_script(script, &Default::default()).unwrap();
+        let load = LoadCase {
+            part: "post".into(),
+            force_n: [-12.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        let report = anvil_sim::analyze_stress(&assembly, &load).unwrap().report;
+        let options = RenderOptions {
+            width: 360,
+            height: 360,
+            ..RenderOptions::default()
+        };
+        let bounds = assembly.bounds();
+        let camera = stress_camera(&ViewPreset::Right, &bounds, 1.0, true, &report);
+        let renderer = OffscreenRenderer::new();
+        let (mut image, view_proj) = render_cell(&renderer, &assembly, &camera, options).unwrap();
+        let center = image
+            .project(&view_proj, report.load_point_mm.into())
+            .unwrap();
+        let [x, y] = center.to_array().map(|v| v as u32);
+        let above = image.at(x, y - 9);
+        draw_stress_markers(&mut image, &view_proj, &camera, &report);
+        assert!(near(image.at(x, y), LOAD_COLOR));
+        assert_eq!(image.at(x, y - 9), above);
+    }
+
+    #[test]
+    fn step_progress_must_be_a_share() {
+        assert_eq!(step_progress(None).unwrap(), 1.0);
+        for ok in [0.0, 0.5, 1.0] {
+            assert_eq!(step_progress(Some(ok)).unwrap(), ok);
+        }
+        for bad in [-0.1, 1.5, f32::NAN, f32::INFINITY] {
+            let error = step_progress(Some(bad)).unwrap_err().to_string();
+            assert!(error.contains("step_progress"), "{error}");
+        }
     }
 }

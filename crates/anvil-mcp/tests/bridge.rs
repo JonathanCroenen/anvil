@@ -490,3 +490,81 @@ async fn render_views_syncs_hide_opacity_and_surfaces_gui_annotations() {
         other => panic!("expected SetView, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn declared_stress_cases_reach_the_gui_unless_their_params_differ() {
+    let script = r#"
+const lift = param("lift", 0);
+assembly("beam")
+  .part("beam", box(60, 10, 10).translate(0, 0, lift))
+  .part("cover", box(5, 5, 5).translate(0, 30, 0))
+  .stress("press", { part: "beam", force_n: [0, 0, -10], hide_parts: ["cover"] })
+  .stress("lifted", { part: "beam", force_n: [0, 0, -10], params: { lift: 30 } })
+  .test("lifted_rest", { duration_s: 0.1, params: { lift: 30 } });
+"#;
+    let gui = MockGui::start();
+    let server = gui.server();
+    set_script(&server, script, &[]).await;
+    gui.take_changes();
+    let request = AnalyzeStressRequest {
+        render_heatmap: Some(false),
+        ..Default::default()
+    };
+    let normal = AnalyzeStressRequest {
+        layer_normal: Some([3.0, 0.0, 4.0]),
+        ..request.clone()
+    };
+    for (request, expected_label, layer_normal) in [
+        (request.clone(), "press", None),
+        (normal, "press: beam", Some([0.6, 0.0, 0.8])),
+    ] {
+        let report = json(server.analyze_stress(Parameters(request)).await);
+        assert_eq!(report["bridge_synced"], true);
+        let changes = gui.take_changes();
+        let [
+            BridgeCommand::SetStressResult {
+                label,
+                load,
+                hide_parts,
+                ..
+            },
+        ] = &changes[..]
+        else {
+            panic!("{changes:?}");
+        };
+        assert!(
+            label.as_ref().unwrap().starts_with(expected_label),
+            "{label:?}"
+        );
+        assert_eq!(load.part, "beam");
+        assert_eq!(load.layer_normal, layer_normal);
+        assert_eq!(hide_parts, &["cover"]);
+    }
+
+    let lifted = AnalyzeStressRequest {
+        stress_name: Some("lifted".into()),
+        ..request
+    };
+    let simulation = RunSimulationRequest {
+        render_keyframes: Some(false),
+        ..Default::default()
+    };
+    let report = json(server.analyze_stress(Parameters(lifted.clone())).await);
+    let sim = json(server.run_simulation(Parameters(simulation.clone())).await);
+    for result in [report, sim] {
+        assert_eq!(result["bridge_synced"], false);
+        assert_eq!(result["params_applied"], json!({ "lift": 30.0 }));
+    }
+    assert!(gui.take_changes().is_empty());
+
+    // With the same values set already, the GUI shows the design that was analyzed.
+    update_params(&server, &[("lift", 30.0)], false).await;
+    gui.take_changes();
+    let report = json(server.analyze_stress(Parameters(lifted)).await);
+    let sim = json(server.run_simulation(Parameters(simulation)).await);
+    for result in [report, sim] {
+        assert_eq!(result["bridge_synced"], true);
+        assert_eq!(result["params_applied"], json!({ "lift": 30.0 }));
+    }
+    assert_eq!(gui.take_changes().len(), 2);
+}

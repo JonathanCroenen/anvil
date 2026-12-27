@@ -15,6 +15,7 @@ pub fn assembly(assembly: &Assembly) -> Map<String, Value> {
         "parts": parts,
         "joints": assembly.joints,
         "tests": assembly.tests,
+        "stress_cases": assembly.stress_cases,
         "bom_count": assembly.bom.len(),
         "build_step_count": assembly.build_steps.len(),
     })));

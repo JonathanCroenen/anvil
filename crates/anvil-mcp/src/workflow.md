@@ -9,7 +9,8 @@ guides and export them. The server holds one design at a time, and every tool wo
    Scripts can also import existing `.stl`/`.3mf` meshes via `importStl(path)` / `import3mf(path)`
    and stage realistic reference objects via `props.phone()`, `props.bearing608()`, etc. Part
    summaries include `collider_kind` — check that gears and racks keep `"compound_convex"` rather
-   than falling back to `"auto_vhacd"` when testing tooth contact.
+   than falling back to `"auto_vhacd"` when testing tooth contact. `tests` and `stress_cases` list
+   what the script declares for `run_simulation` and `analyze_stress`.
 2. `render_views` shows the design. Look at every new shape before you rely on it. Use
    `orthographic: true` for distortion-free alignment checks, `section_plane` for internal features,
    `hidden_parts` and `part_opacity` (e.g. `{"outer_shell": 0.25}`) to see through surrounding
@@ -18,18 +19,27 @@ guides and export them. The server holds one design at a time, and every tool wo
    `closest_point_b_mm` on each clearance pair. `analyze_printability` checks overhangs, wall
    thickness (including `min_wall_point_mm` for the thinnest spot), bed fit and clearances, and
    shows the overhangs from below (multi-part assemblies are laid out flat so lower parts do not
-   hide upper undersides).
-4. `analyze_stress` estimates static bending/shear von Mises stress and FDM Z-layer-line peel risk
+   hide upper undersides). Parts are checked in their designed orientation; `auto_orient: true`
+   turns each onto its best print face first, as `export_model` does for `layout: "print"`.
+4. `analyze_stress` estimates static bending/shear von Mises stress and FDM layer-line peel risk
    on a single part under a force vector, returning safety factors and a 2-view FEA stress heatmap
-   with a colorbar legend. Use `resolution` (`"fast"`, `"standard"`, or `"fine"`) to control
+   with a colorbar legend, a red force arrow, a green support pin and an amber ring at the peak.
+   `stress_name` runs a `.stress()` case of the script, and any other field given with it replaces
+   that of the case. Without arguments the first case runs. For a load of your own, give `part` and
+   `force_n`. Set `layer_normal` when the part is not printed in its assembled orientation (or
+   declare `print_up` on the part). Use `resolution` (`"fast"`, `"standard"`, or `"fine"`) to control
    cross-section and display mesh density, and `ghost_parts` / `hide_parts` to manage surrounding
    part visibility.
 5. `run_simulation` runs a `.test()` of the script, or an `override_test`, and reports tipping,
    motion, `warnings` (such as stalled motors), `expectation_failures` and collisions with images of
    key moments. Add `expect` motion assertions in `.test()` to verify mechanisms move as intended.
+   Tests and stress cases with `params` run on a copy of the design rebuilt with those values, and
+   the result lists them as `params_applied`. The current design keeps its parameters, so when they
+   differ the result is not shown in the Anvil window (`"bridge_synced": false`).
 6. `get_build_guide` builds the printed parts list, hardware BOM (`asm.bom()`), ordered assembly
    steps (`asm.step()`, or auto-generated from topology), printable Markdown and a step-by-step
-   visual assembly sheet.
+   visual assembly sheet. Set `step_progress` (0 to 1, e.g. 0.5) to see the parts on their way in,
+   with dashed lines to where they seat.
 7. `export_model` writes `.3mf` (separate named, colored parts) or `.stl` (one merged mesh). Pass
    `layout: "print"` (with optional `part_spacing_mm` and `auto_orient`, default `true`) to
    auto-orient printable parts flat onto `Z = 0` and pack them side-by-side for direct slicing.

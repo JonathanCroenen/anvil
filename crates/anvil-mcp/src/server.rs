@@ -11,12 +11,13 @@ use crate::summary;
 use anvil_core::ipc::BridgeViewSync;
 use anvil_core::{
     Annotation, Assembly, BridgeCommand, DEFAULT_PRINT_SPACING_MM, ExportFormat, ExportLayout,
-    LoadCase, ParamOverrides, SimResult, SimTestDef, SupportMode,
+    LoadCase, ParamOverrides, SimTestDef, StressCaseDef, SupportMode,
 };
 use anvil_render::OffscreenRenderer;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
+use glam::Vec3;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
@@ -78,6 +79,7 @@ impl IntoContents for ToolError {
 pub type ToolResult = Result<CallToolResult, ToolError>;
 
 /// A script with the assembly it evaluates to.
+#[derive(Clone)]
 struct Design {
     script: String,
     params: ParamOverrides,
@@ -105,6 +107,30 @@ impl Design {
         .await
     }
 
+    /// The assembly with the `params` of a declared test or stress case applied on top of the
+    /// current values, and whether it differs from the current one. The script only runs again if
+    /// it does.
+    async fn evaluate_for_case_params(
+        &self,
+        case_params: &ParamOverrides,
+    ) -> Result<(Arc<Assembly>, bool)> {
+        if case_params.is_empty() || self.assembly.params_match(case_params) {
+            return Ok((self.assembly.clone(), false));
+        }
+        ensure_known_params(&self.assembly, case_params)?;
+        let mut params = self.params.clone();
+        params.extend(case_params.clone());
+        let (staged, _) = Self::evaluate(self.script.clone(), params)
+            .await
+            .with_context(|| format!("the design fails with the params {}", json!(case_params)))?;
+        Ok((staged.assembly, true))
+    }
+
+    /// Identifies the script and parameters towards the GUI.
+    fn fingerprint(&self) -> String {
+        anvil_core::design_fingerprint(&self.script, &self.params)
+    }
+
     fn set_script_command(&self) -> BridgeCommand {
         BridgeCommand::SetScript {
             script: self.script.clone(),
@@ -118,8 +144,8 @@ struct State {
     design: Option<Design>,
     /// Pins last seen in the GUI.
     annotations: Vec<Annotation>,
-    /// Latest simulation of the current design.
-    last_sim: Option<Arc<SimResult>>,
+    /// Summary of the latest simulation of the current design.
+    last_sim: Option<Map<String, Value>>,
 }
 
 impl State {
@@ -166,19 +192,13 @@ impl AnvilMcpServer {
         Ok(())
     }
 
-    async fn assembly(&self) -> Result<Arc<Assembly>> {
+    async fn design(&self) -> Result<Design> {
         let state = self.state.read().await;
-        let design = state.design.as_ref().context(NO_DESIGN)?;
-        Ok(design.assembly.clone())
+        state.design.clone().context(NO_DESIGN)
     }
 
-    async fn assembly_and_hash(&self) -> Result<(Arc<Assembly>, String)> {
-        let state = self.state.read().await;
-        let design = state.design.as_ref().context(NO_DESIGN)?;
-        Ok((
-            design.assembly.clone(),
-            anvil_core::design_fingerprint(&design.script, &design.params),
-        ))
+    async fn assembly(&self) -> Result<Arc<Assembly>> {
+        Ok(self.design().await?.assembly)
     }
 
     async fn sync_fields(
@@ -246,9 +266,10 @@ impl AnvilMcpServer {
     /// Evaluates a script and makes it the current design.
     #[tool(
         description = "Evaluate a complete CAD script and make it the current design. Returns its \
-                       parameters, parts with size, mass and watertightness, joints and tests. If \
-                       the script fails, the error names the script line and the previous design \
-                       stays loaded. The design also appears in the Anvil window when one is open \
+                       parameters, parts with size, mass and watertightness, joints, tests and \
+                       `stress_cases` (for run_simulation and analyze_stress). If the script \
+                       fails, the error names the script line and the previous design stays \
+                       loaded. The design also appears in the Anvil window when one is open \
                        (`bridge_synced`).",
         annotations(
             title = "Set script",
@@ -437,14 +458,13 @@ impl AnvilMcpServer {
         let state = self.state.read().await;
         let design = state.design.as_ref();
         let assembly = design.map(|d| summary::assembly(&d.assembly));
-        let last_sim = state.last_sim.as_deref().map(summary::simulation);
         fields.extend([
             ("gui_connected".into(), connected.into()),
             ("script".into(), json!(design.map(|d| &d.script))),
             ("params".into(), json!(design.map(|d| &d.params))),
             ("assembly".into(), json!(assembly)),
             ("annotations".into(), json!(state.annotations)),
-            ("last_simulation".into(), json!(last_sim)),
+            ("last_simulation".into(), json!(state.last_sim)),
         ]);
         Ok(success(fields, []))
     }
@@ -498,8 +518,9 @@ impl AnvilMcpServer {
         Parameters(request): Parameters<RenderViewsRequest>,
     ) -> ToolResult {
         let plan = ViewPlan::new(request)?;
-        let (assembly, design_hash) = self.assembly_and_hash().await?;
-        let view_sync = plan.bridge_view_sync(Some(design_hash));
+        let design = self.design().await?;
+        let view_sync = plan.bridge_view_sync(Some(design.fingerprint()));
+        let assembly = design.assembly;
         let renderer = self.renderer.clone();
         let images = blocking(move || plan.render(&renderer, &assembly)).await?;
         let described: Vec<Value> = images.iter().map(describe_image).collect();
@@ -544,8 +565,10 @@ impl AnvilMcpServer {
     #[tool(
         description = "Check every printed part of the current design for FDM printing: overhangs, \
                        wall thickness, bed contact, floating pieces, bed fit, filament mass and \
-                       clearances between parts, with concrete warnings. Attaches a view from \
-                       below in which faces that need support are colored yellow to red.",
+                       clearances between parts, with concrete warnings. Parts are checked as \
+                       designed, or turned onto their best print face with `auto_orient: true`. \
+                       Attaches a view from below in which faces that need support are colored \
+                       yellow to red.",
         annotations(
             title = "Analyze printability",
             read_only_hint = true,
@@ -564,19 +587,32 @@ impl AnvilMcpServer {
         }
         let min_clearance = min_clearance(request.min_clearance_mm)?;
         let with_heatmap = request.render_heatmap.unwrap_or(true);
+        let auto_orient = request.auto_orient.unwrap_or(false);
 
-        let (assembly, design_hash) = self.assembly_and_hash().await?;
+        let design = self.design().await?;
+        let design_hash = design.fingerprint();
         let renderer = self.renderer.clone();
         let (report, heatmap) = blocking(move || {
-            let report = anvil_sim::analyze_printability(
+            let assembly = design.assembly;
+            let print_poses = auto_orient.then(|| {
+                anvil_sim::compute_optimal_print_layout_for_bed(
+                    &assembly,
+                    overhang_angle,
+                    DEFAULT_PRINT_SPACING_MM,
+                    Some([bed_size[0], bed_size[1]]),
+                )
+            });
+            let report = anvil_sim::analyze_printability_with_poses(
                 &assembly,
+                print_poses.as_ref(),
                 nozzle,
                 overhang_angle,
                 bed_size,
                 min_clearance,
             );
-            let heatmap = with_heatmap
-                .then(|| images::overhang_heatmap(&renderer, &assembly, overhang_angle));
+            let heatmap = with_heatmap.then(|| {
+                images::overhang_heatmap(&renderer, &assembly, overhang_angle, print_poses.as_ref())
+            });
             Ok((report, heatmap))
         })
         .await?;
@@ -584,6 +620,7 @@ impl AnvilMcpServer {
         let Value::Object(mut fields) = serde_json::to_value(report)? else {
             return Err(anyhow!("the report is not a JSON object").into());
         };
+        fields.insert("auto_orient".into(), auto_orient.into());
         let synced = self
             .bridge
             .send_full(BridgeCommand::SetView(BridgeViewSync {
@@ -616,7 +653,9 @@ impl AnvilMcpServer {
                        motors, gears and joints. Reports whether it passed, how far each part \
                        moved, tilted and turned, the force at which it tips over, and collisions \
                        or too small gaps between moving parts. Attaches an image of evenly spaced \
-                       moments. The result also plays in the Anvil window when one is open.",
+                       moments. A test with `params` runs on the design rebuilt with them \
+                       (`params_applied`), which leaves the current design as it is. Other results \
+                       also play in the Anvil window when one is open.",
         annotations(
             title = "Run simulation",
             read_only_hint = false,
@@ -640,37 +679,54 @@ impl AnvilMcpServer {
             .unwrap_or(true)
             .then(|| KeyframePlan::new(&request))
             .transpose()?;
-        let assembly = self.assembly().await?;
-        let (test_name, override_test) = (request.test_name, request.override_test);
+        let design = self.design().await?;
+        let override_test = request.override_test;
+        let declared = match (&override_test, &request.test_name) {
+            (Some(_), _) => None,
+            (None, Some(name)) => Some(find_test(&design.assembly, name)?),
+            (None, None) => design.assembly.tests.first(),
+        };
+        let case_params = override_test
+            .as_ref()
+            .or(declared)
+            .map(|test| test.params.clone())
+            .unwrap_or_default();
+        let test_name = declared.map(|test| test.name.clone());
+        let (assembly, params_changed) = design.evaluate_for_case_params(&case_params).await?;
+        if let (true, Some(name)) = (params_changed, &test_name) {
+            find_test(&assembly, name).with_context(|| under_own_params("test", name))?;
+        }
         let result = {
             let assembly = assembly.clone();
-            blocking(move || simulate(&assembly, test_name.as_deref(), override_test)).await?
+            blocking(move || {
+                anvil_sim::run_simulation(&assembly, test_name.as_deref(), override_test)
+            })
+            .await?
         };
-        let result = Arc::new(result);
         let mut fields = summary::simulation(&result);
+        insert_params_applied(&mut fields, &case_params);
 
         // The design may have been replaced while the simulation ran.
-        let expected_design_hash = {
+        let is_current = {
             let mut state = self.state.write().await;
-            let hash = state
-                .design
-                .as_ref()
-                .filter(|d| Arc::ptr_eq(&d.assembly, &assembly))
-                .map(|d| anvil_core::design_fingerprint(&d.script, &d.params));
-            if hash.is_some() {
-                state.last_sim = Some(result.clone());
+            let current = state.design.as_ref();
+            let is_current = current.is_some_and(|d| Arc::ptr_eq(&d.assembly, &design.assembly));
+            if is_current {
+                state.last_sim = Some(fields.clone());
             }
-            hash
+            is_current
         };
-        if expected_design_hash.is_some() {
+        if is_current && !params_changed {
             let command = BridgeCommand::SetSimResult {
-                result: SimResult::clone(&result),
-                expected_design_hash,
+                result: result.clone(),
+                expected_design_hash: Some(design.fingerprint()),
             };
             self.sync_fields(&mut fields, self.bridge.send_full(command).await)
                 .await;
         } else {
             fields.insert("bridge_synced".into(), false.into());
+        }
+        if !is_current {
             let warning = "the design was replaced during this simulation";
             match fields.get_mut("warnings").and_then(Value::as_array_mut) {
                 Some(warnings) => warnings.push(warning.into()),
@@ -741,9 +797,13 @@ impl AnvilMcpServer {
     /// Estimates structural bending/shear and FDM layer-line stress under a static load.
     #[tool(
         description = "Estimate structural von Mises stress and FDM Z-layer delamination risk on \
-                       one part under a static force vector (in Newtons). Reports peak MPa, XY \
-                       and layer-line safety factors, critical 3D point and warnings, and attaches \
-                       a 2-view FEA stress heatmap PNG.",
+                       one part under a static force vector (in Newtons). Pass the `stress_name` \
+                       of a script `.stress()` case, or `part` and `force_n` for a load of your \
+                       own; without any of these the first case is used. Fields given next to \
+                       `stress_name` replace those of the case. Reports peak MPa, XY and \
+                       layer-line safety factors (for layers stacked along `layer_normal`), \
+                       critical 3D point and warnings, and attaches a 2-view FEA stress heatmap \
+                       PNG that marks the load, the support and the critical point.",
         annotations(
             title = "Analyze stress",
             read_only_hint = false,
@@ -761,61 +821,55 @@ impl AnvilMcpServer {
             .unwrap_or(true)
             .then(|| StressHeatmapPlan::new(&request))
             .transpose()?;
-        let load = LoadCase {
-            part: request.part,
-            force_n: request.force_n,
-            point_mm: request.point_mm,
-            support: request.support.unwrap_or(SupportMode::Auto),
-            layer_normal: None,
-            resolution: request.resolution.unwrap_or_default(),
+        let design = self.design().await?;
+        let declared = stress_case(&design.assembly, &request)?;
+        let stress_name = declared.map(|case| case.name.clone());
+        let case_params = declared.map(|case| case.params.clone()).unwrap_or_default();
+        let (assembly, params_changed) = design.evaluate_for_case_params(&case_params).await?;
+        let declared = match &stress_name {
+            Some(name) if params_changed => Some(
+                find_stress_case(&assembly, name)
+                    .with_context(|| under_own_params("stress case", name))?,
+            ),
+            _ => declared,
         };
-        let bridge_load = load.clone();
-        let ghost_parts = request.ghost_parts.unwrap_or_default();
-        let hide_parts = request.hide_parts.unwrap_or_default();
-        let render_ghost = ghost_parts.clone();
-        let render_hide = hide_parts.clone();
-        let (assembly, design_hash) = {
-            let state = self.state.read().await;
-            let design = state
-                .design
-                .as_ref()
-                .ok_or_else(|| anyhow!("no design loaded yet; call set_script first"))?;
-            (
-                Arc::clone(&design.assembly),
-                anvil_core::design_fingerprint(&design.script, &design.params),
-            )
+        let StressSetup {
+            label,
+            load,
+            ghost_parts,
+            hide_parts,
+        } = StressSetup::new(declared, request)?;
+
+        let command = BridgeCommand::SetStressResult {
+            label: Some(label),
+            load: load.clone(),
+            ghost_parts: ghost_parts.clone(),
+            hide_parts: hide_parts.clone(),
+            expected_design_hash: Some(design.fingerprint()),
         };
         let renderer = self.renderer.clone();
-        let (analysis, heatmap) = blocking(move || {
+        let (report, heatmap) = blocking(move || {
             let analysis = anvil_sim::analyze_stress(&assembly, &load)?;
             let heatmap = render_plan.map(|plan| {
-                plan.render(
-                    &renderer,
-                    &assembly,
-                    &analysis.report.part,
-                    analysis.severity_per_triangle.clone(),
-                    analysis.stress_field.clone(),
-                    &render_ghost,
-                    &render_hide,
-                )
+                plan.render(&renderer, &assembly, &analysis, &ghost_parts, &hide_parts)
             });
-            Ok((analysis, heatmap))
+            Ok((analysis.report, heatmap))
         })
         .await?;
 
-        let Value::Object(mut fields) = serde_json::to_value(&analysis.report)? else {
+        let Value::Object(mut fields) = serde_json::to_value(&report)? else {
             return Err(anyhow!("the stress report is not a JSON object").into());
         };
-        let label = format_stress_label(&bridge_load);
-        let command = BridgeCommand::SetStressResult {
-            label: Some(label),
-            load: bridge_load,
-            ghost_parts,
-            hide_parts,
-            expected_design_hash: Some(design_hash),
-        };
-        self.sync_fields(&mut fields, self.bridge.send_full(command).await)
-            .await;
+        if let Some(name) = stress_name {
+            fields.insert("stress_name".into(), name.into());
+        }
+        insert_params_applied(&mut fields, &case_params);
+        if params_changed {
+            fields.insert("bridge_synced".into(), false.into());
+        } else {
+            self.sync_fields(&mut fields, self.bridge.send_full(command).await)
+                .await;
+        }
         let mut image = None;
         match heatmap {
             Some(Ok(rendered)) => {
@@ -835,7 +889,9 @@ impl AnvilMcpServer {
         description = "Generate a Build It guide for the current design: printed parts table \
                        (material, infill, size, mass), hardware BOM, ordered assembly steps \
                        (using explicit asm.step() entries or auto-generated from topology), \
-                       printable Markdown, and an optional step-by-step visual assembly sheet PNG.",
+                       printable Markdown, and an optional step-by-step visual assembly sheet PNG. \
+                       `step_progress` below 1 shows the parts on their way in, with dashed lines \
+                       to where they go.",
         annotations(
             title = "Get build guide",
             read_only_hint = false,
@@ -848,6 +904,7 @@ impl AnvilMcpServer {
         &self,
         Parameters(request): Parameters<GetBuildGuideRequest>,
     ) -> ToolResult {
+        images::step_progress(request.step_progress)?;
         let render_plan = request
             .render_steps
             .unwrap_or(true)
@@ -858,9 +915,11 @@ impl AnvilMcpServer {
             .as_deref()
             .map(images::markdown_path)
             .transpose()?;
-        let (assembly, design_hash) = self.assembly_and_hash().await?;
+        let design = self.design().await?;
+        let design_hash = design.fingerprint();
         let renderer = self.renderer.clone();
         let (mut fields, image) = blocking(move || {
+            let assembly = design.assembly;
             let steps = assembly.effective_build_steps();
             let markdown = assembly.build_guide_markdown();
             if let Some(path) = &save_md {
@@ -912,6 +971,7 @@ impl AnvilMcpServer {
                             "steps_shown": steps_shown,
                             "width": size[0],
                             "height": size[1],
+                            "step_progress": plan.step_progress,
                         });
                         if let Some(path) = saved_to {
                             sheet_info["saved_to"] = path.display().to_string().into();
@@ -1109,12 +1169,100 @@ fn measure_all(assembly: &Assembly, min_clearance: f32) -> Map<String, Value> {
     ])
 }
 
-fn simulate(
-    assembly: &Assembly,
-    test_name: Option<&str>,
-    override_test: Option<SimTestDef>,
-) -> Result<SimResult> {
-    anvil_sim::run_simulation(assembly, test_name, override_test)
+fn find_test<'a>(assembly: &'a Assembly, name: &str) -> Result<&'a SimTestDef> {
+    assembly.test_by_name(name).with_context(|| {
+        let known: Vec<&str> = assembly.tests.iter().map(|t| t.name.as_str()).collect();
+        format!("no test named '{name}' (available: {known:?})")
+    })
+}
+
+fn find_stress_case<'a>(assembly: &'a Assembly, name: &str) -> Result<&'a StressCaseDef> {
+    assembly.stress_case_by_name(name).with_context(|| {
+        let cases = &assembly.stress_cases;
+        let known: Vec<&str> = cases.iter().map(|c| c.name.as_str()).collect();
+        format!("no stress case named '{name}' (available: {known:?})")
+    })
+}
+
+/// Why a test or stress case that exists cannot be used.
+fn under_own_params(kind: &str, name: &str) -> String {
+    format!("the script no longer declares {kind} '{name}' once the params of that {kind} apply")
+}
+
+/// The declared case a request builds on: the one it names, or the first if it describes no load.
+fn stress_case<'a>(
+    assembly: &'a Assembly,
+    request: &AnalyzeStressRequest,
+) -> Result<Option<&'a StressCaseDef>> {
+    match &request.stress_name {
+        Some(name) => find_stress_case(assembly, name).map(Some),
+        None if request.part.is_none() && request.force_n.is_none() => {
+            Ok(assembly.stress_cases.first())
+        }
+        None => Ok(None),
+    }
+}
+
+/// What [`AnvilMcpServer::analyze_stress`] analyzes and shows.
+struct StressSetup {
+    label: String,
+    load: LoadCase,
+    ghost_parts: Vec<String>,
+    hide_parts: Vec<String>,
+}
+
+impl StressSetup {
+    /// The setup of `case` with the fields given in `request` in place of its own.
+    fn new(case: Option<&StressCaseDef>, request: AnalyzeStressRequest) -> Result<Self> {
+        let layer_normal = request.layer_normal.map(layer_normal).transpose()?;
+        let changes_load = request.part.is_some()
+            || request.force_n.is_some()
+            || request.point_mm.is_some()
+            || request.support.is_some()
+            || layer_normal.is_some();
+        let base = case.map(|case| case.load.clone());
+        let (Some(part), Some(force_n)) = (
+            request.part.or(base.as_ref().map(|load| load.part.clone())),
+            request.force_n.or(base.as_ref().map(|load| load.force_n)),
+        ) else {
+            bail!(
+                "give both part and force_n, or the stress_name of a .stress() case of the script"
+            );
+        };
+        let base = base.unwrap_or_default();
+        let load = LoadCase {
+            part,
+            force_n,
+            point_mm: request.point_mm.or(base.point_mm),
+            support: request.support.unwrap_or(base.support),
+            layer_normal: layer_normal.or(base.layer_normal),
+            resolution: request.resolution.unwrap_or(base.resolution),
+        };
+        // The GUI recognizes a declared case by its name.
+        let label = match case {
+            Some(case) if !changes_load => case.name.clone(),
+            Some(case) => format!("{}: {}", case.name, format_stress_label(&load)),
+            None => format_stress_label(&load),
+        };
+        let parts = |given: Option<Vec<String>>, declared: fn(&StressCaseDef) -> &Vec<String>| {
+            given
+                .or(case.map(|case| declared(case).clone()))
+                .unwrap_or_default()
+        };
+        Ok(Self {
+            label,
+            load,
+            ghost_parts: parts(request.ghost_parts, |case| &case.ghost_parts),
+            hide_parts: parts(request.hide_parts, |case| &case.hide_parts),
+        })
+    }
+}
+
+/// Records which parameter values of a test or stress case are in effect.
+fn insert_params_applied(fields: &mut Map<String, Value>, params: &ParamOverrides) {
+    if !params.is_empty() {
+        fields.insert("params_applied".into(), json!(params));
+    }
 }
 
 fn export(
@@ -1142,8 +1290,8 @@ fn export(
             spacing_mm,
             Some([220.0, 220.0]),
         );
-        let mut copy = assembly.clone();
         if include_payloads {
+            let mut copy = assembly.clone();
             for part in &mut copy.parts {
                 if !part.is_payload
                     && let Some(&pose) = poses.get(&part.name)
@@ -1153,12 +1301,7 @@ fn export(
             }
             Some((copy, ExportLayout::Print))
         } else {
-            for part in &mut copy.parts {
-                if let Some(&pose) = poses.get(&part.name) {
-                    part.initial_pose = pose;
-                }
-            }
-            Some((copy, ExportLayout::Assembled))
+            Some((images::posed(assembly, &poses), ExportLayout::Assembled))
         }
     } else {
         None
@@ -1253,6 +1396,13 @@ fn part_spacing(value: Option<f32>) -> Result<f32> {
         "part_spacing_mm must be a finite number at least 0, got {value}"
     );
     Ok(value)
+}
+
+fn layer_normal(value: [f32; 3]) -> Result<[f32; 3]> {
+    let unit = Vec3::from(value).try_normalize().with_context(|| {
+        format!("layer_normal must be a finite direction other than zero, got {value:?}")
+    })?;
+    Ok(unit.to_array())
 }
 
 fn positive(name: &str, value: f32) -> Result<f32> {

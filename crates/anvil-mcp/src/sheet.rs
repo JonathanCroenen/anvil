@@ -1,6 +1,7 @@
-//! Combines rendered images into one labeled grid.
+//! Draws on rendered images and combines them into one labeled grid.
 
 use anyhow::{Context, Result, ensure};
+use glam::{Mat4, Vec2, Vec3};
 
 const SEPARATOR_PX: u32 = 2;
 const SEPARATOR_COLOR: [u8; 3] = [148, 158, 172];
@@ -147,22 +148,21 @@ fn cell_span(total: u32, count: u32, index: u32) -> Result<(u32, u32)> {
     Ok((start + index * SEPARATOR_PX, end - start))
 }
 
-/// An RGB8 PNG with the label to draw in its top-left corner. Labels support the characters of
-/// `t=0.00s`.
+/// An image with the label to draw in its top-left corner. Labels support capitals, digits and the
+/// characters of `t=0.00s`.
 pub struct Frame {
     pub label: String,
-    pub png: Vec<u8>,
+    pub image: Image,
 }
 
 /// Tightly packed RGB8 pixels, top row first.
-struct Image {
+pub struct Image {
     size: [u32; 2],
     pixels: Vec<u8>,
 }
 
-/// Arranges frames in reading order into a sheet of exact dimensions `sheet_size` and returns it
-/// as a PNG.
-pub fn stitch(frames: &[Frame], grid: Grid, sheet_size: [u32; 2]) -> Result<Vec<u8>> {
+/// Arranges frames in reading order into a sheet of exact dimensions `sheet_size`.
+pub fn stitch(frames: Vec<Frame>, grid: Grid, sheet_size: [u32; 2]) -> Result<Image> {
     ensure!(!frames.is_empty(), "there are no frames to combine");
     ensure!(
         grid.columns > 0 && grid.rows > 0,
@@ -185,16 +185,15 @@ pub fn stitch(frames: &[Frame], grid: Grid, sheet_size: [u32; 2]) -> Result<Vec<
     let _ = grid.cell_rect(sheet_size, 0)?;
 
     let mut sheet = Image::filled(sheet_size, EMPTY_CELL_COLOR);
-    for (i, frame) in frames.iter().enumerate() {
+    for (i, Frame { label, mut image }) in frames.into_iter().enumerate() {
         let (pos, expected_size) = grid.cell_rect(sheet_size, i as u32)?;
-        let mut image = decode(&frame.png)?;
         ensure!(
             image.size == expected_size,
             "frame {i} has size {:?}, expected {:?}",
             image.size,
             expected_size
         );
-        image.draw_label(&frame.label);
+        image.draw_label(&label);
         sheet.paste(&image, pos);
     }
     for column in 1..grid.columns {
@@ -205,18 +204,17 @@ pub fn stitch(frames: &[Frame], grid: Grid, sheet_size: [u32; 2]) -> Result<Vec<
         let y = cell_span(sheet_size[1], grid.rows, row)?.0 - SEPARATOR_PX;
         sheet.fill_rect([0, y], [sheet_size[0], SEPARATOR_PX], SEPARATOR_COLOR);
     }
-    encode(&sheet)
+    Ok(sheet)
 }
 
-/// Appends a horizontal 5-stop stress colorbar legend strip of height `strip_height` beneath a
-/// rendered RGB8 PNG.
-pub fn append_stress_colorbar(png: &[u8], strip_height: u32) -> Result<Vec<u8>> {
+/// Appends a horizontal 5-stop stress colorbar legend strip of height `strip_height` beneath
+/// `views`.
+pub fn append_stress_colorbar(views: &Image, strip_height: u32) -> Result<Image> {
     ensure!(strip_height > 0, "stress legend height must be positive");
-    let views = decode(png)?;
     let width = views.size[0];
     let top_height = views.size[1];
     let mut out = Image::filled([width, top_height + strip_height], LABEL_BACKGROUND);
-    out.paste(&views, [0, 0]);
+    out.paste(views, [0, 0]);
     out.fill_rect([0, top_height], [width, 1], SEPARATOR_COLOR);
 
     let inner_top = top_height + 1;
@@ -265,7 +263,7 @@ pub fn append_stress_colorbar(png: &[u8], strip_height: u32) -> Result<Vec<u8>> 
         }
     }
 
-    encode(&out)
+    Ok(out)
 }
 
 fn sample_stress_color(t: f32) -> [u8; 3] {
@@ -287,6 +285,136 @@ fn text_width(text: &str, scale: u32) -> u32 {
         0
     } else {
         count * (GLYPH_WIDTH + 1) * scale - scale
+    }
+}
+
+/// Distance from `p` to the segment from `a` to `b`.
+fn segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let along = b - a;
+    let t = ((p - a).dot(along) / along.length_squared().max(1e-12)).clamp(0.0, 1.0);
+    p.distance(a + along * t)
+}
+
+/// Vector shapes in pixel coordinates, with the origin in the top-left corner. Whatever lies
+/// outside the image is left out.
+impl Image {
+    pub fn size(&self) -> [u32; 2] {
+        self.size
+    }
+
+    /// Pixel position of world point `point` when the image shows the scene through `view_proj`.
+    /// `None` for points behind the eye.
+    pub fn project(&self, view_proj: &Mat4, point: Vec3) -> Option<Vec2> {
+        let clip = *view_proj * point.extend(1.0);
+        if clip.w <= 1e-6 {
+            return None;
+        }
+        let ndc = clip.truncate().truncate() / clip.w;
+        let size = Vec2::from(self.size.map(|v| v as f32));
+        let pixel = Vec2::new(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y) * size;
+        pixel.is_finite().then_some(pixel)
+    }
+
+    pub fn draw_line(&mut self, [a, b]: [Vec2; 2], width: f32, color: [u8; 3]) {
+        let radius = 0.5 * width;
+        self.fill_shape([a.min(b), a.max(b)], radius, color, |p| {
+            segment_distance(p, a, b)
+        });
+    }
+
+    /// Line of dashes with `[dash, gap]` lengths that starts with a dash at `a`.
+    pub fn draw_dashed_line(
+        &mut self,
+        [a, b]: [Vec2; 2],
+        width: f32,
+        [dash, gap]: [f32; 2],
+        color: [u8; 3],
+    ) {
+        let length = a.distance(b);
+        let period = dash + gap;
+        if length <= 0.0 || period <= 0.0 {
+            return;
+        }
+        let dir = (b - a) / length;
+        self.fill_shape([a.min(b), a.max(b)], 0.5 * width, color, |p| {
+            let along = (p - a).dot(dir).clamp(0.0, length);
+            let previous = (along / period).floor() * period;
+            [previous, previous + period]
+                .into_iter()
+                .filter(|start| *start < length)
+                .map(|start| {
+                    let end = (start + dash).min(length);
+                    segment_distance(p, a + dir * start, a + dir * end)
+                })
+                .fold(f32::INFINITY, f32::min)
+        });
+    }
+
+    pub fn draw_disc(&mut self, center: Vec2, radius: f32, color: [u8; 3]) {
+        self.fill_shape([center; 2], radius, color, |p| p.distance(center));
+    }
+
+    /// Circle outline of `width` pixels centered on `radius`.
+    pub fn draw_ring(&mut self, center: Vec2, radius: f32, width: f32, color: [u8; 3]) {
+        let reach = Vec2::splat(radius);
+        let bounds = [center - reach, center + reach];
+        self.fill_shape(bounds, 0.5 * width, color, |p| {
+            (p.distance(center) - radius).abs()
+        });
+    }
+
+    /// Filled triangle that points along the unit vector `dir`, widened by `outline` pixels on
+    /// every side.
+    pub fn draw_arrowhead(
+        &mut self,
+        tip: Vec2,
+        dir: Vec2,
+        length: f32,
+        outline: f32,
+        color: [u8; 3],
+    ) {
+        let base = tip - dir * length;
+        let side = dir.perp() * (0.45 * length);
+        let corners = [tip, base + side, base - side];
+        let edges = [(0, 1), (1, 2), (2, 0)].map(|(i, j)| (corners[i], corners[j]));
+        let min = corners.into_iter().fold(tip, Vec2::min);
+        let max = corners.into_iter().fold(tip, Vec2::max);
+        self.fill_shape([min, max], outline, color, |p| {
+            let distance = edges
+                .iter()
+                .map(|&(a, b)| segment_distance(p, a, b))
+                .fold(f32::INFINITY, f32::min);
+            let sides = edges.map(|(a, b)| (b - a).perp_dot(p - a));
+            let inside = sides.iter().all(|s| *s >= 0.0) || sides.iter().all(|s| *s <= 0.0);
+            if inside { -distance } else { distance }
+        });
+    }
+
+    /// Blends `color` over all pixels less than `radius` away from a shape, with smooth edges.
+    /// `distance` is measured to the shape, which lies between `min` and `max`.
+    fn fill_shape(
+        &mut self,
+        [min, max]: [Vec2; 2],
+        radius: f32,
+        color: [u8; 3],
+        distance: impl Fn(Vec2) -> f32,
+    ) {
+        let size = Vec2::from(self.size.map(|v| v as f32));
+        let first = (min - radius - 1.0).clamp(Vec2::ZERO, size).as_uvec2();
+        let end = (max + radius + 2.0).clamp(Vec2::ZERO, size).as_uvec2();
+        for y in first.y..end.y {
+            for x in first.x..end.x {
+                let center = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                let coverage = (radius + 0.5 - distance(center)).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    let target = self.row(x, y, 1);
+                    for (value, new) in self.pixels[target].iter_mut().zip(color) {
+                        let old = f32::from(*value);
+                        *value = (old + (f32::from(new) - old) * coverage).round() as u8;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -350,37 +478,38 @@ impl Image {
         self.fill_rect([margin; 2], plate, LABEL_BACKGROUND);
         self.draw_text(text, [2 * margin; 2], scale, LABEL_COLOR);
     }
-}
 
-fn decode(bytes: &[u8]) -> Result<Image> {
-    let mut reader = png::Decoder::new(bytes).read_info()?;
-    let mut pixels = vec![0; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut pixels)?;
-    ensure!(
-        (info.color_type, info.bit_depth) == (png::ColorType::Rgb, png::BitDepth::Eight),
-        "expected an RGB8 image, got {:?} {:?}",
-        info.color_type,
-        info.bit_depth
-    );
-    Ok(Image {
-        size: [info.width, info.height],
-        pixels,
-    })
-}
+    /// Reads an RGB8 PNG.
+    pub fn from_png(bytes: &[u8]) -> Result<Self> {
+        let mut reader = png::Decoder::new(bytes).read_info()?;
+        let mut pixels = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut pixels)?;
+        ensure!(
+            (info.color_type, info.bit_depth) == (png::ColorType::Rgb, png::BitDepth::Eight),
+            "expected an RGB8 image, got {:?} {:?}",
+            info.color_type,
+            info.bit_depth
+        );
+        Ok(Self {
+            size: [info.width, info.height],
+            pixels,
+        })
+    }
 
-fn encode(image: &Image) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    let mut encoder = png::Encoder::new(&mut bytes, image.size[0], image.size[1]);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-    // Flat backgrounds and repeated grid lines compress best unfiltered.
-    encoder.set_filter(png::FilterType::NoFilter);
-    encoder.set_compression(png::Compression::Best);
-    let mut writer = encoder.write_header()?;
-    writer.write_image_data(&image.pixels)?;
-    writer.finish()?;
-    Ok(bytes)
+    pub fn to_png(&self) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, self.size[0], self.size[1]);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        // Flat backgrounds and repeated grid lines compress best unfiltered.
+        encoder.set_filter(png::FilterType::NoFilter);
+        encoder.set_compression(png::Compression::Best);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&self.pixels)?;
+        writer.finish()?;
+        Ok(bytes)
+    }
 }
 
 #[cfg(test)]
@@ -390,12 +519,12 @@ mod tests {
     fn frame(size: [u32; 2], color: [u8; 3], label: &str) -> Frame {
         Frame {
             label: label.into(),
-            png: encode(&Image::filled(size, color)).unwrap(),
+            image: Image::filled(size, color),
         }
     }
 
     impl Image {
-        fn at(&self, x: u32, y: u32) -> [u8; 3] {
+        pub(crate) fn at(&self, x: u32, y: u32) -> [u8; 3] {
             self.pixels[self.row(x, y, 1)].try_into().unwrap()
         }
     }
@@ -417,7 +546,7 @@ mod tests {
         let cell = grid.cell_size(sheet_size);
         assert_eq!(cell, [200, 150]);
         let frames = colors.map(|color| frame(cell, color, "t=0.25s"));
-        let sheet = decode(&stitch(&frames, grid, sheet_size).unwrap()).unwrap();
+        let sheet = stitch(frames.into(), grid, sheet_size).unwrap();
         assert_eq!(sheet.size, sheet_size);
         assert_eq!(sheet.at(190, 140), colors[0]);
         assert_eq!(sheet.at(392, 140), colors[1]);
@@ -441,7 +570,7 @@ mod tests {
                 frame(size, [i as u8 * 25, 100, 200], "t=1.00s")
             })
             .collect();
-        let sheet = decode(&stitch(&frames, grid, sheet_size).unwrap()).unwrap();
+        let sheet = stitch(frames, grid, sheet_size).unwrap();
         assert_eq!(sheet.size, sheet_size);
         // The unused 9th cell at bottom-right stays filled with EMPTY_CELL_COLOR.
         assert_eq!(sheet.at(1020, 760), EMPTY_CELL_COLOR);
@@ -449,32 +578,34 @@ mod tests {
 
     #[test]
     fn labels_are_clipped_to_tiny_frames() {
-        let frames = [frame([16, 9], [9; 3], "t=12.34s")];
-        let sheet = decode(&stitch(&frames, Grid::for_count(1), [16, 9]).unwrap()).unwrap();
+        let frames = vec![frame([16, 9], [9; 3], "t=12.34s")];
+        let sheet = stitch(frames, Grid::for_count(1), [16, 9]).unwrap();
         assert_eq!(sheet.size, [16, 9]);
     }
 
     #[test]
     fn mixed_sizes_empty_and_invalid_grids_are_errors() {
-        let frames = [frame([20, 20], [0; 3], ""), frame([21, 20], [0; 3], "")];
-        assert!(stitch(&frames, Grid::for_count(2), [42, 20]).is_err());
-        assert!(stitch(&[], Grid::for_count(1), [20, 20]).is_err());
-        let one = [frame([20, 20], [0; 3], "")];
-        assert!(stitch(&one, Grid { columns: 0, rows: 1 }, [20, 20]).is_err());
-        assert!(stitch(&one, Grid { columns: 1, rows: 0 }, [20, 20]).is_err());
-        assert!(stitch(&frames, Grid { columns: 1, rows: 1 }, [20, 20]).is_err());
-        assert!(stitch(&one, Grid { columns: 3, rows: 3 }, [4, 4]).is_err());
+        let one = || vec![frame([20, 20], [0; 3], "")];
+        let mixed = || vec![frame([20, 20], [0; 3], ""), frame([21, 20], [0; 3], "")];
+        let grid = |columns, rows| Grid { columns, rows };
+        assert!(stitch(mixed(), grid(2, 1), [42, 20]).is_err());
+        assert!(stitch(Vec::new(), grid(1, 1), [20, 20]).is_err());
+        assert!(stitch(one(), grid(0, 1), [20, 20]).is_err());
+        assert!(stitch(one(), grid(1, 0), [20, 20]).is_err());
+        assert!(stitch(mixed(), grid(1, 1), [20, 20]).is_err());
+        assert!(stitch(one(), grid(3, 3), [4, 4]).is_err());
     }
 
     #[test]
-    fn time_labels_have_glyphs() {
-        assert!("t=0123456789.s%YIELD".chars().all(|c| glyph(c) != [0; 7]));
+    fn labels_have_glyphs() {
+        let used = "t=0123456789.s%YIELDSTEPISOFRONTBACKLEFTRIGHTTOPBOTTOM";
+        assert!(used.chars().all(|c| glyph(c) != [0; 7]));
     }
 
     #[test]
     fn stress_colorbar_appends_strip_with_five_stop_gradient() {
-        let base = encode(&Image::filled([640, 292], [200, 200, 200])).unwrap();
-        let combined = decode(&append_stress_colorbar(&base, STRESS_LEGEND_HEIGHT).unwrap()).unwrap();
+        let base = Image::filled([640, 292], [200, 200, 200]);
+        let combined = append_stress_colorbar(&base, STRESS_LEGEND_HEIGHT).unwrap();
         assert_eq!(combined.size, [640, 320]);
         assert_eq!(combined.at(10, 10), [200, 200, 200]);
         assert_eq!(combined.at(10, 292), SEPARATOR_COLOR);
@@ -497,8 +628,90 @@ mod tests {
         assert!(blue_x < green_x && green_x < red_x);
 
         // Narrow widths degrade cleanly without panicking.
-        let tiny = encode(&Image::filled([64, 36], [10, 20, 30])).unwrap();
-        let tiny_out = decode(&append_stress_colorbar(&tiny, STRESS_LEGEND_HEIGHT).unwrap()).unwrap();
+        let tiny = Image::filled([64, 36], [10, 20, 30]);
+        let tiny_out = append_stress_colorbar(&tiny, STRESS_LEGEND_HEIGHT).unwrap();
         assert_eq!(tiny_out.size, [64, 64]);
+    }
+
+    #[test]
+    fn png_round_trip_keeps_pixels() {
+        let mut image = Image::filled([5, 3], [10, 20, 30]);
+        image.fill_rect([1, 1], [2, 1], [200, 100, 0]);
+        let read = Image::from_png(&image.to_png().unwrap()).unwrap();
+        assert_eq!((read.size, read.pixels), (image.size, image.pixels));
+    }
+
+    #[test]
+    fn world_points_project_to_pixels() {
+        let image = Image::filled([200, 100], [0; 3]);
+        // 40 x 20 mm seen from above, with +X right and +Y up.
+        let view_proj = Mat4::orthographic_rh(-20.0, 20.0, -10.0, 10.0, -50.0, 50.0);
+        for (point, pixel) in [
+            ([0.0, 0.0, 0.0], [100.0, 50.0]),
+            ([20.0, 10.0, 5.0], [200.0, 0.0]),
+            ([-10.0, -5.0, 0.0], [50.0, 75.0]),
+        ] {
+            let projected = image.project(&view_proj, point.into()).unwrap();
+            assert!(projected.distance(pixel.into()) < 1e-3, "{point:?}");
+        }
+        let perspective = Mat4::perspective_rh(1.0, 2.0, 0.1, 100.0);
+        assert!(image.project(&perspective, Vec3::NEG_Z).is_some());
+        assert_eq!(image.project(&perspective, Vec3::Z), None);
+    }
+
+    #[test]
+    fn shapes_cover_the_expected_pixels() {
+        const INK: [u8; 3] = [255, 0, 0];
+        const PAPER: [u8; 3] = [0; 3];
+        let paper = || Image::filled([60, 40], PAPER);
+        let row = [Vec2::new(10.0, 20.0), Vec2::new(50.0, 20.0)];
+
+        let mut line = paper();
+        line.draw_line(row, 4.0, INK);
+        assert_eq!([line.at(30, 18), line.at(30, 21)], [INK; 2]);
+        assert_eq!(
+            [line.at(30, 16), line.at(30, 23), line.at(56, 20)],
+            [PAPER; 3]
+        );
+
+        let mut dashed = paper();
+        dashed.draw_dashed_line(row, 2.0, [6.0, 6.0], INK);
+        assert_eq!([dashed.at(12, 20), dashed.at(24, 20)], [INK; 2]);
+        assert_eq!([dashed.at(19, 20), dashed.at(31, 20)], [PAPER; 2]);
+
+        let mut ring = paper();
+        ring.draw_ring(Vec2::new(30.0, 20.0), 10.0, 3.0, INK);
+        assert_eq!([ring.at(39, 20), ring.at(30, 10)], [INK; 2]);
+        assert_eq!([ring.at(30, 20), ring.at(44, 20)], [PAPER; 2]);
+
+        let mut disc = paper();
+        disc.draw_disc(Vec2::new(30.0, 20.0), 5.0, INK);
+        assert_eq!([disc.at(30, 20), disc.at(33, 20)], [INK; 2]);
+        assert_eq!(disc.at(37, 20), PAPER);
+
+        let mut head = paper();
+        head.draw_arrowhead(Vec2::new(40.0, 20.0), Vec2::X, 20.0, 0.0, INK);
+        assert_eq!([head.at(36, 20), head.at(22, 26)], [INK; 2]);
+        assert_eq!(
+            [head.at(43, 20), head.at(36, 26), head.at(17, 20)],
+            [PAPER; 3]
+        );
+    }
+
+    #[test]
+    fn shapes_outside_the_image_are_clipped() {
+        let mut image = Image::filled([20, 20], [0; 3]);
+        let far = [Vec2::new(-1.0e4, 10.0), Vec2::new(1.0e4, 10.0)];
+        image.draw_line(far, 2.0, [255; 3]);
+        assert_eq!(image.at(5, 10), [255; 3]);
+        assert_eq!(image.at(5, 2), [0; 3]);
+        image.draw_dashed_line(
+            [Vec2::splat(-90.0), Vec2::splat(-50.0)],
+            2.0,
+            [5.0; 2],
+            [9; 3],
+        );
+        image.draw_disc(Vec2::new(500.0, 5.0), 3.0, [9; 3]);
+        assert!(!image.pixels.contains(&9));
     }
 }
