@@ -78,8 +78,9 @@ pub enum FileDialogState {
 impl AnvilApp {
     /// Clean 3-zone top studio header bar: File/Examples/Parts | 5 Mode Tabs | Bridge & Drawer toggle.
     pub(crate) fn draw_top_toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().interact_size.y = 28.0;
             // The mode tabs keep their room in a small window.
             let narrow = ui.available_width() < 1080.0;
 
