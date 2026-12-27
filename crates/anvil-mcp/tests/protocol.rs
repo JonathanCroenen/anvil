@@ -121,12 +121,14 @@ async fn every_tool_is_listed_with_a_schema() {
         "analyze_printability",
         "analyze_stress",
         "clear_annotations",
+        "close_window",
         "export_model",
         "get_api_reference",
         "get_build_guide",
         "get_state",
         "load_script_file",
         "measure",
+        "open_window",
         "render_views",
         "run_simulation",
         "set_script",
@@ -213,6 +215,7 @@ async fn mistakes_come_back_as_tool_errors() {
         ("set_script", json!({ "code": PLATE }), "code"),
         ("render_views", json!({ "views": "iso" }), "sequence"),
         ("clear_annotations", json!({ "id": 7 }), "id"),
+        ("open_window", json!({}), "--no-bridge"),
         ("get_api_reference", json!({ "topic": "gears" }), "topic"),
     ] {
         let result = client.call(tool, arguments).await;

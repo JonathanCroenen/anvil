@@ -11,6 +11,7 @@ mod server;
 mod sheet;
 mod skills;
 mod summary;
+mod window;
 
 pub use server::{AnvilMcpServer, ToolError, ToolResult};
 

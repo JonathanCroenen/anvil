@@ -44,7 +44,7 @@ guides and export them. The server holds one design at a time, and every tool wo
    declare curated `.scene()` presets (e.g., motorized kinematics vs. freehand full-contact cranking, or
    held-housing hinge play vs. desk balance) so the user gets dedicated one-click playgrounds in
    Physics mode separate from automated `.test()` checks, and check each with `render_views` and
-   `scene_name`.
+   `scene_name`. `timeout_s` limits the wall-clock time of a run (default 30 s).
 6. `get_build_guide` builds the printed parts list, hardware BOM (`asm.bom()`), ordered assembly
    steps (`asm.step()`, or auto-generated from topology), printable Markdown and a step-by-step
    visual assembly sheet. Set `step_progress` (0 to 1, e.g. 0.5) to see the parts on their way in,
@@ -55,6 +55,11 @@ guides and export them. The server holds one design at a time, and every tool wo
 
 Declare every dimension worth tuning with `param()`. `update_params` then changes it without
 resending the script.
+
+`open_window` opens an Anvil window with a live preview of the current design, and `close_window`
+closes it. All other tools also work headless. When a design session starts with no window connected
+(`"gui_connected": false` in `get_state`) and the user has not stated a preference, it is helpful to
+ask whether they want a live preview window or to work headless.
 
 If the user has the Anvil window open, changes appear there live and results say
 `"bridge_synced": true`. When the user has pinned notes on the 3D model, active `user_annotations`

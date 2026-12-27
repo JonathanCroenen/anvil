@@ -3,6 +3,7 @@
 use anvil_core::ipc::BridgeStateSnapshot;
 use anvil_core::{Annotation, BridgeCommand, BridgeResponse};
 use std::net::Ipv4Addr;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -33,11 +34,13 @@ impl BridgeError {
 
 /// Sends [`BridgeCommand`]s to the GUI. Connection attempts fail within 500 ms when no GUI is
 /// running; fast commands time out after 2 s, while commands that evaluate a script allow 15 s.
+/// Clones share the port they target.
 #[derive(Debug, Clone)]
 pub struct BridgeClient {
     fast_agent: ureq::Agent,
     eval_agent: ureq::Agent,
-    url: Option<String>,
+    port: Arc<RwLock<Option<u16>>>,
+    disabled: bool,
 }
 
 fn build_agent(connect_timeout: Duration, total_timeout: Duration) -> ureq::Agent {
@@ -90,8 +93,33 @@ impl BridgeClient {
         Self {
             fast_agent: build_agent(connect_timeout, fast_timeout),
             eval_agent: build_agent(connect_timeout, eval_timeout),
-            url: port.map(|port| format!("http://{}:{port}/command", Ipv4Addr::LOCALHOST)),
+            port: Arc::new(RwLock::new(port)),
+            disabled: port.is_none(),
         }
+    }
+
+    /// Localhost port of the window that commands go to.
+    pub fn port(&self) -> Option<u16> {
+        *self.port.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Directs this client and its clones to the window on `port`.
+    pub fn set_port(&self, port: Option<u16>) {
+        *self.port.write().unwrap_or_else(PoisonError::into_inner) = port;
+    }
+
+    /// Whether the client was created without a port, which keeps the server headless.
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    /// Whether a bridge answers on `port`.
+    pub async fn check_health(&self, port: u16) -> bool {
+        let agent = self.fast_agent.clone();
+        let url = format!("http://{}:{port}/health", Ipv4Addr::LOCALHOST);
+        tokio::task::spawn_blocking(move || agent.get(&url).call())
+            .await
+            .is_ok_and(|response| response.is_ok_and(|response| response.status() == 200))
     }
 
     fn agent_for(&self, command: &BridgeCommand) -> &ureq::Agent {
@@ -112,9 +140,17 @@ impl BridgeClient {
 
     /// Runs `command` in the GUI and returns both any snapshot state and active GUI annotations.
     pub async fn send_full(&self, command: BridgeCommand) -> Result<BridgeReply, BridgeError> {
-        let Some(url) = self.url.clone() else {
-            return Err(BridgeError::Disabled);
-        };
+        let port = self.port().ok_or(BridgeError::Disabled)?;
+        self.send_to_port(port, command).await
+    }
+
+    /// Runs `command` in the GUI on `port`, whichever window this client targets.
+    pub async fn send_to_port(
+        &self,
+        port: u16,
+        command: BridgeCommand,
+    ) -> Result<BridgeReply, BridgeError> {
+        let url = format!("http://{}:{port}/command", Ipv4Addr::LOCALHOST);
         let agent = self.agent_for(&command).clone();
         let response =
             tokio::task::spawn_blocking(move || -> Result<BridgeResponse, ureq::Error> {
@@ -265,6 +301,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clones_follow_a_port_change() {
+        let client = BridgeClient::new(Some(1));
+        let clone = client.clone();
+        client.set_port(Some(2));
+        assert_eq!(clone.port(), Some(2));
+        client.set_port(None);
+        assert_eq!(clone.port(), None);
+        assert!(!clone.is_disabled());
+        assert!(BridgeClient::new(None).is_disabled());
+    }
+
+    #[tokio::test]
     async fn closed_port_fails_fast() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -272,6 +320,7 @@ mod tests {
         let start = Instant::now();
         let result = ping(Some(port)).await;
         assert!(matches!(result, Err(BridgeError::Unreachable(_))));
+        assert!(!BridgeClient::new(None).check_health(port).await);
         assert!(start.elapsed() < Duration::from_secs(1));
     }
 

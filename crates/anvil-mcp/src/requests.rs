@@ -146,6 +146,10 @@ pub struct RunSimulationRequest {
     pub test_name: Option<String>,
     /// Test to run in place of the script's tests.
     pub override_test: Option<SimTestDef>,
+    /// Wall-clock timeout in seconds (default 30). A simulation that takes longer fails with an
+    /// error. This limits computing time, while `duration_s` of a test sets the simulated time.
+    #[serde(default)]
+    pub timeout_s: Option<f32>,
     /// Attach an image with evenly spaced moments of the simulation (default true).
     pub render_keyframes: Option<bool>,
     /// Number of moments to show, from 1 to 8 (default 4). The first and last are always included,

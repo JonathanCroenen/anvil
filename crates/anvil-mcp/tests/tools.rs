@@ -499,6 +499,26 @@ async fn simulation_of_the_stand_sweeps_forces() {
 }
 
 #[tokio::test]
+async fn simulation_stops_at_its_timeout() {
+    let server = loaded(PLATE).await;
+    let run = async |timeout_s: f32| {
+        let request = RunSimulationRequest {
+            timeout_s: Some(timeout_s),
+            render_keyframes: Some(false),
+            ..Default::default()
+        };
+        server.run_simulation(Parameters(request)).await
+    };
+    let message = error(run(1.0e-6).await);
+    assert!(message.contains("timed out"), "{message}");
+    let state = json(server.get_state(defaults()).await);
+    assert_eq!(state["last_simulation"], Value::Null);
+    for timeout_s in [20.0, f32::MAX] {
+        assert_eq!(json(run(timeout_s).await)["test_name"], "rest");
+    }
+}
+
+#[tokio::test]
 async fn simulation_accepts_an_override_and_rejects_bad_requests() {
     let server = loaded(PLATE).await;
     let request = RunSimulationRequest {
@@ -560,6 +580,15 @@ async fn simulation_accepts_an_override_and_rejects_bad_requests() {
         };
         let message = error(server.run_simulation(Parameters(bad_count)).await);
         assert!(message.contains("keyframe_count"), "{message}");
+    }
+
+    for timeout_s in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        let bad_timeout = RunSimulationRequest {
+            timeout_s: Some(timeout_s),
+            ..Default::default()
+        };
+        let message = error(server.run_simulation(Parameters(bad_timeout)).await);
+        assert!(message.contains("timeout_s"), "{message}");
     }
 
     // Non-divisible keyframe sheet dimensions must match the requested width x height exactly.

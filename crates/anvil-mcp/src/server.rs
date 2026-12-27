@@ -9,10 +9,12 @@ use crate::images::{
 use crate::requests::*;
 use crate::skills;
 use crate::summary;
-use anvil_core::ipc::BridgeViewSync;
+use crate::window::{self, WindowLauncher};
+use anvil_core::ipc::{BridgeStateSnapshot, BridgeViewSync};
 use anvil_core::{
-    Annotation, Assembly, BridgeCommand, DEFAULT_PRINT_SPACING_MM, ExportFormat, ExportLayout,
-    LoadCase, ParamOverrides, PhysicsSceneDef, SimTestDef, StressCaseDef, SupportMode,
+    Annotation, Assembly, BridgeCommand, DEFAULT_BRIDGE_PORT, DEFAULT_PRINT_SPACING_MM,
+    ExportFormat, ExportLayout, LoadCase, ParamOverrides, PhysicsSceneDef, SimTestDef,
+    StressCaseDef, SupportMode,
 };
 use anvil_render::OffscreenRenderer;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -31,13 +33,21 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex, RwLock};
 
 const MAX_SCRIPT_BYTES: u64 = 2 * 1024 * 1024;
 /// Shortfall that single-precision geometry may cause in a gap designed to meet `min_clearance_mm`.
 const CLEARANCE_TOLERANCE_MM: f32 = 1.0e-3;
+const DEFAULT_SIM_TIMEOUT_S: f32 = 30.0;
+/// Upper bound that keeps deadlines within the range of [`Instant`].
+const MAX_SIM_TIMEOUT_S: f32 = 86_400.0;
+/// How long `close_window` waits for the window to be gone.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 const WORKFLOW: &str = include_str!("workflow.md");
 const ICON_SVG: &[u8] = include_bytes!("../../../assets/anvil.svg");
@@ -57,7 +67,10 @@ analyze_stress, run_simulation), assembly documentation (get_build_guide), and e
 cases, .test() checks, interactive .scene() Physics playgrounds, and .bom()/.step() build guides.
 
 If the Anvil desktop window is open, changes mirror there live (bridge_synced: true), and \
-user_annotations pinned on the model appear in tool responses and get_state.";
+user_annotations pinned on the model appear in tool responses and get_state. open_window opens a \
+live preview window and close_window closes it. When a design session starts with no window \
+connected and the user has not stated a preference, it is helpful to ask whether they want a live \
+preview window or to work headless.";
 
 const NO_DESIGN: &str = "no design is loaded: call set_script or load_script_file first, or \
                          get_state to adopt the one open in the GUI";
@@ -181,12 +194,23 @@ struct State {
     annotations: Vec<Annotation>,
     /// Summary of the latest simulation of the current design.
     last_sim: Option<Map<String, Value>>,
+    /// Commands that show the latest simulation and stress analysis of the current design in a
+    /// window that has the design open.
+    sim_command: Option<BridgeCommand>,
+    stress_command: Option<BridgeCommand>,
 }
 
 impl State {
     fn replace_design(&mut self, design: Design) -> &Design {
         self.last_sim = None;
+        self.sim_command = None;
+        self.stress_command = None;
         self.design.insert(design)
+    }
+
+    fn is_current(&self, design: &Design) -> bool {
+        let current = self.design.as_ref();
+        current.is_some_and(|d| Arc::ptr_eq(&d.assembly, &design.assembly))
     }
 }
 
@@ -199,6 +223,12 @@ pub struct AnvilMcpServer {
     mutation_lock: Arc<Mutex<()>>,
     state: Arc<RwLock<State>>,
     bridge: BridgeClient,
+    /// Whether the window on the bridge port has shown the design of this session or was opened by
+    /// it. Any other window with a script may belong to the user or to another session.
+    window_claimed: Arc<AtomicBool>,
+    /// Port on which windows listen unless told otherwise.
+    default_window_port: u16,
+    window_launcher: WindowLauncher,
     /// Opens the GPU on the first render.
     renderer: Arc<OffscreenRenderer>,
     tool_router: ToolRouter<Self>,
@@ -212,9 +242,29 @@ impl AnvilMcpServer {
             mutation_lock: Arc::default(),
             state: Arc::default(),
             bridge: BridgeClient::new(config.bridge_port),
+            window_claimed: Arc::default(),
+            default_window_port: DEFAULT_BRIDGE_PORT,
+            window_launcher: Arc::new(window::launch_this_executable),
             renderer: Arc::new(OffscreenRenderer::new()),
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// Replaces how [`Self::open_window`] starts a window that listens on the given port. A
+    /// returned process is watched for an early exit.
+    pub fn with_window_launcher(
+        mut self,
+        launcher: impl Fn(u16) -> Result<Option<Child>> + Send + Sync + 'static,
+    ) -> Self {
+        self.window_launcher = Arc::new(launcher);
+        self
+    }
+
+    /// Replaces [`DEFAULT_BRIDGE_PORT`] as the port that [`Self::open_window`] looks for an idle
+    /// window on and prefers for new ones.
+    pub fn with_default_window_port(mut self, port: u16) -> Self {
+        self.default_window_port = port;
+        self
     }
 
     /// Loads a script without showing it in the GUI, where the user may be working on something
@@ -243,6 +293,7 @@ impl AnvilMcpServer {
     ) {
         let annotations = match &synced {
             Ok(reply) => {
+                self.window_claimed.store(true, Ordering::Relaxed);
                 let mut state = self.state.write().await;
                 state.annotations = reply.annotations.clone();
                 reply.annotations.clone()
@@ -260,6 +311,62 @@ impl AnvilMcpServer {
                 )),
             );
         }
+    }
+
+    /// Shows the current design in the window on the bridge port, with its latest simulation and
+    /// stress analysis. `shown` is what the window has open. Parameter values that the user changed
+    /// there stay as they are.
+    async fn sync_window(
+        &self,
+        fields: &mut Map<String, Value>,
+        shown: Option<&BridgeStateSnapshot>,
+    ) {
+        let (design, results) = {
+            let state = self.state.read().await;
+            let results = [state.sim_command.clone(), state.stress_command.clone()];
+            (state.design.clone(), results)
+        };
+        let Some(design) = design else {
+            let synced = self.bridge.send_full(BridgeCommand::Ping).await;
+            self.sync_fields(fields, synced).await;
+            return;
+        };
+        if let Some(gui) = shown
+            && gui.script == design.script
+        {
+            let same = summary::overrides_match(&design.assembly, &gui.params);
+            let synced = self.bridge.send_full(BridgeCommand::Ping).await;
+            self.sync_fields(fields, synced).await;
+            if !same {
+                fields.insert("bridge_synced".into(), false.into());
+                fields.insert("gui_differs".into(), true.into());
+            }
+            return;
+        }
+        let mut synced = self.bridge.send_full(design.set_script_command()).await;
+        if synced.is_ok() {
+            for command in results.into_iter().flatten() {
+                synced = self.bridge.send_full(command).await;
+                if synced.is_err() {
+                    break;
+                }
+            }
+        }
+        self.sync_fields(fields, synced).await;
+    }
+
+    /// Whether `open_window` may show the design in the window on the bridge port, which has
+    /// `shown` open. On the default port, a script from elsewhere marks a window that the user or
+    /// another session works in.
+    async fn may_use_window(&self, port: u16, shown: Option<&BridgeStateSnapshot>) -> bool {
+        if port != self.default_window_port || self.window_claimed.load(Ordering::Relaxed) {
+            return true;
+        }
+        let state = self.state.read().await;
+        let own_script = state.design.as_ref().map(|d| d.script.as_str());
+        shown.is_none_or(|gui| {
+            gui.script.trim().is_empty() || own_script == Some(gui.script.as_str())
+        })
     }
 
     /// Makes `script` the current design here and in the GUI.
@@ -453,7 +560,14 @@ impl AnvilMcpServer {
         )
     )]
     pub async fn get_state(&self, Parameters(request): Parameters<GetStateRequest>) -> ToolResult {
-        let _guard = self.mutation_lock.lock().await;
+        // Only adopting the design of the GUI has to wait for other changes to the design.
+        let may_pull =
+            request.pull_from_gui.unwrap_or(false) || self.state.read().await.design.is_none();
+        let _guard = if may_pull {
+            Some(self.mutation_lock.lock().await)
+        } else {
+            None
+        };
         let gui = self.bridge.send(BridgeCommand::GetState).await;
         let connected = is_connected(&gui);
         let mut fields = Map::new();
@@ -501,6 +615,109 @@ impl AnvilMcpServer {
             ("annotations".into(), json!(state.annotations)),
             ("last_simulation".into(), json!(state.last_sim)),
         ]);
+        Ok(success(fields, []))
+    }
+
+    /// Opens a GUI window that shows the design.
+    #[tool(
+        description = "Open an Anvil window with a live preview of the design. The current design \
+                       appears in it at once, and later changes follow (`bridge_synced`). A \
+                       window that is already connected or idle is used if there is one \
+                       (`already_open`); its script is replaced by the design loaded here. The \
+                       window stays open after this session ends.",
+        annotations(
+            title = "Open window",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn open_window(&self, _: Parameters<EmptyRequest>) -> ToolResult {
+        if self.bridge.is_disabled() {
+            return Err(anyhow!(
+                "the GUI bridge is disabled because the server was started with --no-bridge; \
+                 restart it without that option to use a window"
+            )
+            .into());
+        }
+        let _guard = self.mutation_lock.lock().await;
+        let mut fields = Map::from_iter([("opened".to_string(), json!(true))]);
+
+        if let Some(port) = self.bridge.port()
+            && let Ok(reply) = self
+                .bridge
+                .send_to_port(port, BridgeCommand::GetState)
+                .await
+            && self.may_use_window(port, reply.state.as_ref()).await
+        {
+            fields.insert("already_open".into(), true.into());
+            fields.insert("port".into(), port.into());
+            self.sync_window(&mut fields, reply.state.as_ref()).await;
+            return Ok(success(fields, []));
+        }
+
+        let default_port = self.default_window_port;
+        if self.bridge.port() != Some(default_port)
+            && let Ok(reply) = self
+                .bridge
+                .send_to_port(default_port, BridgeCommand::GetState)
+                .await
+            && let Some(gui) = &reply.state
+            && gui.script.trim().is_empty()
+        {
+            self.bridge.set_port(Some(default_port));
+            fields.insert("already_open".into(), true.into());
+            fields.insert("adopted_idle_window".into(), true.into());
+            fields.insert("port".into(), default_port.into());
+            self.sync_window(&mut fields, Some(gui)).await;
+            return Ok(success(fields, []));
+        }
+
+        let port = window::free_port(default_port)?;
+        window::open(&self.window_launcher, &self.bridge, port).await?;
+        self.bridge.set_port(Some(port));
+        self.window_claimed.store(true, Ordering::Relaxed);
+        fields.insert("already_open".into(), false.into());
+        fields.insert("port".into(), port.into());
+        self.sync_window(&mut fields, None).await;
+        Ok(success(fields, []))
+    }
+
+    /// Closes the connected GUI window.
+    #[tool(
+        description = "Close the connected Anvil window. The design stays loaded here, and \
+                       open_window shows it again. `was_connected` is false when no window was \
+                       reachable.",
+        annotations(
+            title = "Close window",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub async fn close_window(&self, _: Parameters<EmptyRequest>) -> ToolResult {
+        let _guard = self.mutation_lock.lock().await;
+        let answer = self.bridge.send(BridgeCommand::CloseWindow).await;
+        let closed = answer.is_ok();
+        let mut fields = Map::from_iter([
+            ("closed".to_string(), closed.into()),
+            ("was_connected".to_string(), is_connected(&answer).into()),
+        ]);
+        if let Some(message) = answer.as_ref().err().and_then(BridgeError::rejection) {
+            fields.insert("bridge_error".into(), message.into());
+        }
+        if closed {
+            self.window_claimed.store(false, Ordering::Relaxed);
+            // An open_window right after this must not find the window that is going away.
+            if let Some(port) = self.bridge.port() {
+                let deadline = Instant::now() + CLOSE_TIMEOUT;
+                while Instant::now() < deadline && self.bridge.check_health(port).await {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
         Ok(success(fields, []))
     }
 
@@ -719,7 +936,7 @@ impl AnvilMcpServer {
                        motors, gears and joints. Reports whether it passed, how far each part \
                        moved, tilted and turned, the force at which it tips over, and collisions \
                        or too small gaps between moving parts. Attaches an image of evenly spaced \
-                       moments. A test with `params` runs on the design rebuilt with them \
+                       moments. `timeout_s` limits the computing time (default 30 s). A test with `params` runs on the design rebuilt with them \
                        (`params_applied`), which leaves the current design as it is. Other results \
                        also play in the Anvil window when one is open.",
         annotations(
@@ -740,6 +957,11 @@ impl AnvilMcpServer {
         if let Some(count) = request.keyframe_count {
             images::validate_keyframe_count(count)?;
         }
+        let timeout_s = positive(
+            "timeout_s",
+            request.timeout_s.unwrap_or(DEFAULT_SIM_TIMEOUT_S),
+        )?;
+        let timeout = Duration::from_secs_f32(timeout_s.min(MAX_SIM_TIMEOUT_S));
         let keyframes = request
             .render_keyframes
             .unwrap_or(true)
@@ -766,28 +988,33 @@ impl AnvilMcpServer {
         let result = {
             let assembly = assembly.clone();
             blocking(move || {
-                anvil_sim::run_simulation(&assembly, test_name.as_deref(), override_test)
+                anvil_sim::run_simulation_with_timeout(
+                    &assembly,
+                    test_name.as_deref(),
+                    override_test,
+                    Some(timeout),
+                )
             })
             .await?
         };
         let mut fields = summary::simulation(&result);
         staged.insert_fields(&mut fields);
 
+        let command = (!params_changed).then(|| BridgeCommand::SetSimResult {
+            result: result.clone(),
+            expected_design_hash: Some(design.fingerprint()),
+        });
         // The design may have been replaced while the simulation ran.
         let is_current = {
             let mut state = self.state.write().await;
-            let current = state.design.as_ref();
-            let is_current = current.is_some_and(|d| Arc::ptr_eq(&d.assembly, &design.assembly));
+            let is_current = state.is_current(&design);
             if is_current {
                 state.last_sim = Some(fields.clone());
+                state.sim_command = command.clone();
             }
             is_current
         };
-        if is_current && !params_changed {
-            let command = BridgeCommand::SetSimResult {
-                result: result.clone(),
-                expected_design_hash: Some(design.fingerprint()),
-            };
+        if let (true, Some(command)) = (is_current, command) {
             self.sync_fields(&mut fields, self.bridge.send_full(command).await)
                 .await;
         } else {
@@ -931,6 +1158,12 @@ impl AnvilMcpServer {
         if params_changed {
             fields.insert("bridge_synced".into(), false.into());
         } else {
+            {
+                let mut state = self.state.write().await;
+                if state.is_current(&design) {
+                    state.stress_command = Some(command.clone());
+                }
+            }
             self.sync_fields(&mut fields, self.bridge.send_full(command).await)
                 .await;
         }

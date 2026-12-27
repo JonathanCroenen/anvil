@@ -17,6 +17,8 @@ struct Gui {
     state: BridgeStateSnapshot,
     /// Answer to every change.
     refusal: Option<String>,
+    /// Set by `CloseWindow`, after which nothing is answered properly any more.
+    closed: bool,
     received: Vec<BridgeCommand>,
 }
 
@@ -29,7 +31,11 @@ struct MockGui {
 
 impl MockGui {
     fn start() -> Self {
-        let http = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        Self::start_on(0)
+    }
+
+    fn start_on(port: u16) -> Self {
+        let http = Arc::new(tiny_http::Server::http(("127.0.0.1", port)).unwrap());
         let gui = Arc::new(Mutex::new(Gui {
             state: BridgeStateSnapshot {
                 script: String::new(),
@@ -37,11 +43,18 @@ impl MockGui {
                 annotations: Vec::new(),
             },
             refusal: None,
+            closed: false,
             received: Vec::new(),
         }));
         let (server, shared) = (http.clone(), gui.clone());
         std::thread::spawn(move || {
             for mut request in server.incoming_requests() {
+                let closed = shared.lock().unwrap().closed;
+                if closed || request.url() == "/health" {
+                    let status = if closed { 503 } else { 200 };
+                    let _ = request.respond(tiny_http::Response::empty(status));
+                    continue;
+                }
                 assert_eq!(request.method(), &tiny_http::Method::Post);
                 assert_eq!(request.url(), "/command");
                 let mut headers = request.headers().iter();
@@ -108,7 +121,7 @@ impl Gui {
             | (BridgeCommand::SetStressResult { .. }, _)
             | (BridgeCommand::SetView(_), _) => {}
             (BridgeCommand::ClearAnnotations, _) => self.state.annotations.clear(),
-            (BridgeCommand::CloseWindow, _) => {}
+            (BridgeCommand::CloseWindow, _) => self.closed = true,
         }
         BridgeResponse::Ok {
             message: None,
@@ -698,4 +711,234 @@ assembly("beam")
         target: [0.0, 0.0, 30.0],
     };
     assert_eq!((view.view, view.show_grid), (Some(look_at), Some(true)));
+}
+
+/// Localhost port that nothing listens on.
+fn unused_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+type Opened = Arc<Mutex<Vec<MockGui>>>;
+
+/// Server whose `open_window` starts mock windows, which are collected in the returned list.
+fn server_with_windows(bridge_port: u16, default_port: u16) -> (AnvilMcpServer, Opened) {
+    let opened = Opened::default();
+    let windows = opened.clone();
+    let server = server(Some(bridge_port))
+        .with_default_window_port(default_port)
+        .with_window_launcher(move |port| {
+            windows.lock().unwrap().push(MockGui::start_on(port));
+            Ok(None)
+        });
+    (server, opened)
+}
+
+#[tokio::test]
+async fn open_window_starts_a_window_with_the_current_design() {
+    let port = unused_port();
+    let (server, opened) = server_with_windows(port, port);
+    set_script(&server, PLATE, &[("width", 50.0)]).await;
+    let simulation = RunSimulationRequest {
+        render_keyframes: Some(false),
+        ..Default::default()
+    };
+    json(server.run_simulation(Parameters(simulation)).await);
+    let stress = AnalyzeStressRequest {
+        part: Some("plate".into()),
+        force_n: Some([0.0, 0.0, -5.0]),
+        render_heatmap: Some(false),
+        ..Default::default()
+    };
+    json(server.analyze_stress(Parameters(stress)).await);
+
+    let result = json(server.open_window(defaults()).await);
+    assert_eq!(
+        result,
+        json!({ "opened": true, "already_open": false, "port": port, "bridge_synced": true })
+    );
+    let changes = opened.lock().unwrap()[0].take_changes();
+    let [
+        BridgeCommand::SetScript { script, params },
+        BridgeCommand::SetSimResult { .. },
+        BridgeCommand::SetStressResult { .. },
+    ] = &changes[..]
+    else {
+        panic!("{changes:?}");
+    };
+    assert_eq!(script, PLATE);
+    assert_eq!(*params, overrides(&[("width", 50.0)]));
+
+    // Results of an earlier design are not shown with the next one.
+    set_script(&server, PLATE, &[]).await;
+    opened.lock().unwrap()[0].edit(|gui| gui.closed = true);
+    assert_eq!(
+        set_script(&server, PLATE, &[]).await["bridge_synced"],
+        false
+    );
+    let result = json(server.open_window(defaults()).await);
+    assert_eq!(result["already_open"], false);
+    assert_ne!(result["port"], port);
+    let changes = opened.lock().unwrap()[1].take_changes();
+    assert!(
+        matches!(changes[..], [BridgeCommand::SetScript { .. }]),
+        "{changes:?}"
+    );
+}
+
+#[tokio::test]
+async fn open_window_keeps_a_connected_window() {
+    let gui = MockGui::start();
+    let (server, opened) = server_with_windows(gui.port, unused_port());
+    let result = json(server.open_window(defaults()).await);
+    assert_eq!(
+        result,
+        json!({ "opened": true, "already_open": true, "port": gui.port, "bridge_synced": true })
+    );
+    set_script(&server, PLATE, &[]).await;
+    gui.take_changes();
+
+    // Parameters that the user changed stay as they are.
+    gui.edit(|gui| gui.state.params = overrides(&[("width", 64.0)]));
+    let result = json(server.open_window(defaults()).await);
+    assert_eq!(result["bridge_synced"], false);
+    assert_eq!(result["gui_differs"], true);
+    let changes = gui.take_changes();
+    assert!(matches!(changes[..], [BridgeCommand::Ping]), "{changes:?}");
+
+    gui.edit(|gui| gui.state.script = String::new());
+    let result = json(server.open_window(defaults()).await);
+    assert_eq!(result["bridge_synced"], true);
+    assert_eq!(gui.gui.lock().unwrap().state.script, PLATE);
+    assert!(opened.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn open_window_adopts_an_idle_window_on_the_default_port() {
+    let gui = MockGui::start();
+    let (server, opened) = server_with_windows(unused_port(), gui.port);
+    set_script(&server, PLATE, &[]).await;
+    let result = json(server.open_window(defaults()).await);
+    assert_eq!(
+        result,
+        json!({
+            "opened": true,
+            "already_open": true,
+            "adopted_idle_window": true,
+            "port": gui.port,
+            "bridge_synced": true,
+        })
+    );
+    assert_eq!(gui.gui.lock().unwrap().state.script, PLATE);
+    assert!(opened.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn open_window_leaves_a_window_with_another_script_alone() {
+    const OTHER: &str = "assembly(\"other\").part(\"cube\", box(1, 1, 1));";
+    let gui = MockGui::start();
+    gui.edit(|gui| gui.state.script = OTHER.into());
+    // Sessions start out on the default port unless configured otherwise.
+    for bridge_port in [unused_port(), gui.port] {
+        let (server, opened) = server_with_windows(bridge_port, gui.port);
+        let result = json(server.open_window(defaults()).await);
+        assert_eq!(result["already_open"], false);
+        assert_ne!(result["port"], gui.port);
+        let design = set_script(&server, PLATE, &[]).await;
+        assert_eq!(design["bridge_synced"], true);
+        let opened = opened.lock().unwrap();
+        assert_eq!(result["port"], opened[0].port);
+        assert_eq!(opened[0].gui.lock().unwrap().state.script, PLATE);
+        assert!(gui.take_changes().is_empty());
+    }
+    assert_eq!(gui.gui.lock().unwrap().state.script, OTHER);
+}
+
+#[tokio::test]
+async fn failed_launch_keeps_the_bridge_port() {
+    let port = unused_port();
+    let server = server(Some(port))
+        .with_default_window_port(port)
+        .with_window_launcher(|_| Err(std::io::Error::other("no display").into()));
+    let message = error(server.open_window(defaults()).await);
+    assert!(message.contains("no display"), "{message}");
+    assert_eq!(get_state(&server, false).await["gui_connected"], false);
+}
+
+#[tokio::test]
+async fn close_window_reports_whether_a_window_was_there() {
+    let port = unused_port();
+    let (server, opened) = server_with_windows(port, port);
+    let unconnected = json!({ "closed": false, "was_connected": false });
+    assert_eq!(json(server.close_window(defaults()).await), unconnected);
+    let headless = common::server(None);
+    assert_eq!(json(headless.close_window(defaults()).await), unconnected);
+
+    set_script(&server, PLATE, &[]).await;
+    json(server.open_window(defaults()).await);
+    opened.lock().unwrap()[0].take_changes();
+    let closed = json(server.close_window(defaults()).await);
+    assert_eq!(closed, json!({ "closed": true, "was_connected": true }));
+    let changes = opened.lock().unwrap()[0].take_changes();
+    assert!(
+        matches!(changes[..], [BridgeCommand::CloseWindow]),
+        "{changes:?}"
+    );
+    assert_eq!(json(server.close_window(defaults()).await), unconnected);
+
+    let reopened = json(server.open_window(defaults()).await);
+    assert_eq!(reopened["already_open"], false);
+    let opened = opened.lock().unwrap();
+    assert_eq!(opened[1].gui.lock().unwrap().state.script, PLATE);
+}
+
+#[tokio::test]
+async fn refused_close_is_reported() {
+    let gui = MockGui::start();
+    gui.edit(|gui| gui.refusal = Some("busy".into()));
+    assert_eq!(
+        json(gui.server().close_window(defaults()).await),
+        json!({ "closed": false, "was_connected": true, "bridge_error": "busy" })
+    );
+}
+
+#[tokio::test]
+async fn get_state_does_not_wait_for_a_design_change() {
+    let port = unused_port();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let sync = Mutex::new((Some(entered_tx), release_rx));
+    // A launch in progress holds the lock on design changes.
+    let server = server(Some(port))
+        .with_default_window_port(port)
+        .with_window_launcher(move |_| {
+            let mut sync = sync.lock().unwrap();
+            sync.0.take().unwrap().send(()).unwrap();
+            let _ = sync.1.recv_timeout(Duration::from_secs(10));
+            Err(std::io::Error::other("released").into())
+        });
+    set_script(&server, PLATE, &[]).await;
+    let slow_server = server.clone();
+    let slow = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async { error(slow_server.open_window(defaults()).await) })
+    });
+    entered_rx.await.unwrap();
+
+    let state = tokio::time::timeout(Duration::from_secs(3), get_state(&server, false))
+        .await
+        .expect("a read-only get_state does not wait");
+    assert_eq!(state["script"], PLATE);
+    let pull = get_state(&server, true);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), pull)
+            .await
+            .is_err(),
+        "adopting the GUI design waits for the change in progress"
+    );
+    release_tx.send(()).unwrap();
+    assert!(slow.join().unwrap().contains("released"));
 }
