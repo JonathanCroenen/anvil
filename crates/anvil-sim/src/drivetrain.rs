@@ -363,6 +363,7 @@ impl Drivetrain {
 
         let mut rows = self.coupling_rows();
         rows.extend(self.closure_rows(&snapshot));
+        rows.extend(self.pinned_rows(bodies, handles));
         let first_motor = rows.len();
         let mut spare_force = vec![0.0; self.dofs.len()];
         for (d, dof) in self.dofs.iter().enumerate() {
@@ -478,6 +479,7 @@ impl Drivetrain {
         let mut rows = self.coupling_rows();
         let first_closure = rows.len();
         rows.extend(self.closure_rows(&snapshot));
+        rows.extend(self.pinned_rows(bodies, handles));
         // A coordinate at a limit may only move away from it.
         let stops = self.stops(|value, [low, high]| {
             [
@@ -497,6 +499,9 @@ impl Drivetrain {
         let mut accelerate = |body: usize, linear: DVec3, angular: DVec3| {
             let state = snapshot.state(body);
             let body = &mut bodies[handles[body]];
+            if !body.is_dynamic() {
+                return;
+            }
             body.set_linvel(from_dvec(state.linear + linear), true);
             body.set_angvel(from_dvec(state.angular + angular), true);
         };
@@ -548,10 +553,24 @@ impl Drivetrain {
                     position += screw.axis * shift[d];
                 }
             }
-            if moved {
+            if moved && bodies[handles[member.body]].is_dynamic() {
                 bodies[handles[member.body]].set_position(rapier_pose(position, rotation), true);
             }
         }
+    }
+
+    /// Zero-rate constraints for coordinates whose moved body is currently pinned in space.
+    fn pinned_rows(&self, bodies: &RigidBodySet, handles: &[RigidBodyHandle]) -> Vec<Row> {
+        self.dofs
+            .iter()
+            .enumerate()
+            .filter(|(_, dof)| !bodies[handles[dof.near]].is_dynamic())
+            .map(|(d, _)| Row {
+                coefficients: vec![(d, 1.0)],
+                rhs: 0.0,
+                max_impulse: f64::INFINITY,
+            })
+            .collect()
     }
 
     /// Stops of every limited coordinate. `bounds` turns its value and limits into the lowest and

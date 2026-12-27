@@ -274,3 +274,42 @@ fn light_detented_hinge_opens_with_short_drag_and_live_pin_holds_housing() {
     assert!(!sim.is_user_pinned("housing"));
     assert!(sim.apply_spring_drag("housing", [0.0; 3], [0.0, 0.0, 50.0], 140.0, 1.0));
 }
+
+#[test]
+fn pinning_a_coupled_gear_holds_the_gear_train_in_hybrid_and_kinematic_modes() {
+    for mode in [ContactMode::Hybrid, ContactMode::KinematicCoupled] {
+        let scene = gear_pair(0.2);
+        let test = SimTestDef {
+            contact_mode: mode,
+            ..mechanism_test()
+        };
+        let mut sim = LiveSim::new(&scene, test).unwrap();
+        assert!(sim.set_pinned("driven", true));
+        for _ in 0..60 {
+            sim.step(FRAME_S);
+        }
+        let summaries = sim.motion_summaries();
+        let driven = summaries.iter().find(|s| s.name == "driven").unwrap();
+        let drive = summaries.iter().find(|s| s.name == "drive").unwrap();
+        assert!(
+            driven.total_rotation_deg < 0.05,
+            "{mode:?}: pinned gear should stay still, got {driven:?}"
+        );
+        assert!(
+            drive.total_rotation_deg < 0.5,
+            "{mode:?}: coupled driver should be held by pinned gear, got {drive:?}"
+        );
+
+        // Releasing the pin lets the motorized train spin again.
+        assert!(sim.set_pinned("driven", false));
+        for _ in 0..60 {
+            sim.step(FRAME_S);
+        }
+        let summaries = sim.motion_summaries();
+        let driven = summaries.iter().find(|s| s.name == "driven").unwrap();
+        assert!(
+            driven.total_rotation_deg > 30.0,
+            "{mode:?}: unpinned gear should resume spinning, got {driven:?}"
+        );
+    }
+}
