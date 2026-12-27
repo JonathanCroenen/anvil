@@ -24,16 +24,20 @@ pub(crate) struct PartShape {
     pub meters: SharedShape,
     /// For geometric queries: Parry's tolerances suit features of this scale.
     pub millimeters: SharedShape,
+    /// Tight local-frame bounding box of `millimeters`, used for fast triangle-vs-OBB culling.
+    pub local_aabb_mm: Aabb,
 }
 
 impl PartShape {
     /// Returns `None` when the part has no geometry to collide with.
     pub fn of(part: &Part) -> Option<Self> {
         let millimeters = build_shape(part)?;
+        let local_aabb_mm = millimeters.compute_local_aabb();
         let meters = millimeters.scale_dyn(Vector::splat(SCALE), 32)?;
         Some(Self {
             meters: SharedShape(meters.into()),
             millimeters,
+            local_aabb_mm,
         })
     }
 }

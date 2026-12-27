@@ -304,6 +304,7 @@ pub fn handle_command(
             state.record_mcp_event("ClearAnnotations");
             Ok("annotations cleared")
         }
+        BridgeCommand::CloseWindow => Ok("closing window"),
     };
     match outcome {
         Ok(message) => {

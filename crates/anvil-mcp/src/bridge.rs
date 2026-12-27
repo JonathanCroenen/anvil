@@ -70,7 +70,8 @@ fn command_timeout(command: &BridgeCommand) -> Duration {
         | BridgeCommand::GetState
         | BridgeCommand::SetSimResult { .. }
         | BridgeCommand::SetView(_)
-        | BridgeCommand::ClearAnnotations => FAST_TIMEOUT,
+        | BridgeCommand::ClearAnnotations
+        | BridgeCommand::CloseWindow => FAST_TIMEOUT,
     }
 }
 

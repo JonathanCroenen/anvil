@@ -36,6 +36,7 @@ use rapier3d::prelude::{
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const GRAVITY: Vector = Vector::new(0.0, 0.0, -9.81);
 /// Longest physics step; larger requested steps are subdivided.
@@ -62,12 +63,27 @@ pub fn run_simulation(
     test_name: Option<&str>,
     override_test: Option<SimTestDef>,
 ) -> Result<SimResult> {
+    run_simulation_with_timeout(assembly, test_name, override_test, None)
+}
+
+/// Like [`run_simulation`], but aborts with an error if wall-clock execution exceeds `timeout`.
+pub fn run_simulation_with_timeout(
+    assembly: &Assembly,
+    test_name: Option<&str>,
+    override_test: Option<SimTestDef>,
+    timeout: Option<Duration>,
+) -> Result<SimResult> {
+    let deadline = timeout.map(|limit| (limit, Instant::now() + limit));
     let test = select_test(assembly, test_name, override_test)?;
     let plan = Arc::new(Plan::new(assembly, test)?);
     let test = &plan.test;
     let (steps, dt) = plan.schedule();
 
     let mut sim = LiveSim::with_pushes(plan.clone(), &test.pushes)?;
+    let profile = tracing::enabled!(tracing::Level::DEBUG);
+    if profile {
+        sim.world.physics_pipeline.counters.enable();
+    }
     let mut monitor = test
         .check_interference
         .then(|| ClearanceMonitor::new(assembly, &plan));
@@ -79,6 +95,21 @@ pub fn run_simulation(
     let mut keyframes = Vec::with_capacity(keyframe_steps.len());
     for step in 0..=steps {
         if step > 0 {
+            if step % 32 == 0
+                && let Some((limit, end)) = deadline
+                && Instant::now() >= end
+            {
+                bail!(
+                    "simulation '{}' timed out after {:.1} s ({:.2}/{:.2} s simulated, step {}/{}); \
+                     raise timeout_s, shorten duration_s, or simplify dense colliders",
+                    test.name,
+                    limit.as_secs_f32(),
+                    sim.time_s(),
+                    test.duration_s,
+                    step,
+                    steps
+                );
+            }
             sim.advance(dt);
         }
         if sim.has_diverged() {
@@ -96,10 +127,40 @@ pub fn run_simulation(
             monitor.sample(sim.time_s(), &sim.part_poses());
         }
     }
+    if profile {
+        let active_manifolds: usize = sim
+            .world
+            .narrow_phase
+            .contact_pairs()
+            .flat_map(|pair| pair.manifolds())
+            .filter(|m| !m.points.is_empty())
+            .count();
+        let total_manifolds: usize = sim
+            .world
+            .narrow_phase
+            .contact_pairs()
+            .map(|pair| pair.manifolds().len())
+            .sum();
+        let active_points: usize = sim
+            .world
+            .narrow_phase
+            .contact_pairs()
+            .flat_map(|pair| pair.manifolds())
+            .map(|m| m.points.len())
+            .sum();
+        tracing::debug!(
+            steps,
+            total_manifolds,
+            active_manifolds,
+            active_points,
+            "rapier last-step counters:\n{}",
+            sim.world.physics_pipeline.counters
+        );
+    }
 
     let diverged = sim.has_diverged();
     let part_summaries = sim.motion_summaries();
-    let tip_sweep = run_tip_sweep(&plan)?;
+    let tip_sweep = run_tip_sweep(&plan, deadline)?;
     let monitor = monitor.unwrap_or_default();
     let tipped = part_summaries.iter().any(|p| p.tipped);
     let expectation_failures = expectation_failures(&test.expect, &part_summaries);
@@ -1019,6 +1080,10 @@ fn integration_parameters(stiff_contacts: bool, articulated: bool) -> Integratio
         num_internal_pgs_iterations: 2,
         contact_softness: compliant,
         static_contact_softness: compliant,
+        // 0.1 mm static speculative margin (Rapier's default 0.02 * length_unit = 1.0 mm drags
+        // hundreds of non-touching fillet triangles into active contact manifolds on CAD meshes;
+        // Rapier still widens prediction dynamically by dt * relative_velocity for fast motion).
+        normalized_prediction_distance: 0.002,
         // Reused contacts would hide the small drifts that decide whether a stand tips.
         contact_recycling: false,
         warmstart_joints: true,
@@ -1101,7 +1166,10 @@ fn rapier_joint(plan: &Plan, link: &Link, driven_by_train: bool) -> Option<Gener
 // Tipping sweep
 // ---------------------------------------------------------------------------------------------
 
-fn run_tip_sweep(plan: &Arc<Plan>) -> Result<Vec<TipSweepEntry>> {
+fn run_tip_sweep(
+    plan: &Arc<Plan>,
+    deadline: Option<(Duration, Instant)>,
+) -> Result<Vec<TipSweepEntry>> {
     let forces = plan.test.sweep_forces_n.as_deref().unwrap_or_default();
     if forces.is_empty() {
         return Ok(Vec::new());
@@ -1124,7 +1192,18 @@ fn run_tip_sweep(plan: &Arc<Plan>) -> Result<Vec<TipSweepEntry>> {
                 None => pushes.push(scaled),
             }
             let mut sim = LiveSim::with_pushes(plan.clone(), &pushes)?;
-            for _ in 0..steps {
+            for step in 0..steps {
+                if step % 32 == 0
+                    && let Some((limit, end)) = deadline
+                    && Instant::now() >= end
+                {
+                    bail!(
+                        "simulation '{}' timed out after {:.1} s during tipping sweep ({force_n:.1} N); \
+                         raise timeout_s or test fewer sweep forces",
+                        plan.test.name,
+                        limit.as_secs_f32()
+                    );
+                }
                 sim.advance(dt);
                 if sim.has_diverged() {
                     break;

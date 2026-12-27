@@ -1053,3 +1053,19 @@ fn freehand_gears_stay_still_until_grabbed_and_turn_in_sync() {
         "driven gear out of sync: {moved:?}"
     );
 }
+
+#[test]
+fn simulation_respects_wall_clock_timeout() {
+    let cube = part("cube", box_mesh([0.0; 3], [20.0; 3]));
+    let scene = assembly(vec![cube], vec![]);
+    let long = SimTestDef {
+        name: "long_run".into(),
+        duration_s: 30.0,
+        ..SimTestDef::default()
+    };
+    let err = run_simulation_with_timeout(&scene, None, Some(long), Some(Duration::ZERO))
+        .expect_err("zero timeout must abort cleanly");
+    let message = format!("{err:#}");
+    assert!(message.contains("timed out"), "{message}");
+    assert!(message.contains("long_run"), "{message}");
+}

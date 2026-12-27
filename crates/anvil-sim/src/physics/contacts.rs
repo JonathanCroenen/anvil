@@ -10,6 +10,7 @@ use crate::colliders::PartShape;
 use crate::convert::SCALE;
 use rapier3d::geometry::{ContactData, ContactManifoldData};
 use rapier3d::math::{Pose, Vector};
+use rapier3d::parry::bounding_volume::{Aabb, BoundingVolume};
 use rapier3d::parry::query::details::{
     NormalConstraints, NormalConstraintsPair, contact_manifolds_composite_shape_composite_shape,
     contact_manifolds_composite_shape_shape, contact_manifolds_trimesh_shape_shapes,
@@ -23,6 +24,7 @@ use rapier3d::parry::query::{
 };
 use rapier3d::parry::shape::{
     ConvexPolyhedron, Cylinder, HalfSpace, PackedFeatureId, PolygonalFeature, Shape, ShapeType,
+    Triangle,
 };
 use std::collections::{BTreeSet, HashMap};
 
@@ -39,15 +41,48 @@ type Manifold = ContactManifold<ContactManifoldData, ContactData>;
 pub(super) struct MillimeterContacts {
     /// Keyed by the address of the shape in meters, which the map keeps alive.
     shapes: HashMap<usize, PartShape>,
+    /// Tight local-frame bounding box (mm) keyed by the address of the millimeter shape.
+    local_aabbs_mm: HashMap<usize, Aabb>,
 }
 
 impl MillimeterContacts {
     pub fn new<'a>(shapes: impl Iterator<Item = &'a PartShape>) -> Self {
-        Self {
-            shapes: shapes
-                .map(|shape| (address(&*shape.meters), shape.clone()))
-                .collect(),
+        let mut by_meters = HashMap::new();
+        let mut local_aabbs_mm = HashMap::new();
+        for shape in shapes {
+            local_aabbs_mm.insert(address(&*shape.millimeters), shape.local_aabb_mm);
+            by_meters.insert(address(&*shape.meters), shape.clone());
         }
+        Self {
+            shapes: by_meters,
+            local_aabbs_mm,
+        }
+    }
+
+    /// Fast OBB reject when a triangle from a `TriMesh` is tested against a convex shape whose
+    /// tight local AABB is known. Diagonal or slender shapes (such as pencils or levers) have
+    /// world AABBs that enclose hundreds of distant triangles; checking the 3 vertices against the
+    /// shape's tight local box (plus the triangle's face normal and any cached separating axis)
+    /// rejects almost all distant triangles before GJK runs.
+    fn triangle_outside_other_obb(
+        &self,
+        pos12: &Pose,
+        g1: &dyn Shape,
+        g2: &dyn Shape,
+        prediction: f32,
+        cached_axis_in_1: Vector,
+    ) -> bool {
+        if let Some(tri) = g1.as_triangle()
+            && let Some(aabb2) = self.local_aabbs_mm.get(&address(g2))
+        {
+            return tri_separated_from_obb(tri, &pos12.inverse(), aabb2, prediction, cached_axis_in_1, false);
+        }
+        if let Some(tri) = g2.as_triangle()
+            && let Some(aabb1) = self.local_aabbs_mm.get(&address(g1))
+        {
+            return tri_separated_from_obb(tri, pos12, aabb1, prediction, cached_axis_in_1, true);
+        }
+        false
     }
 
     fn in_millimeters<'a>(&'a self, shape: &'a dyn Shape) -> Option<&'a dyn Shape> {
@@ -170,18 +205,57 @@ impl PersistentQueryDispatcher<ContactManifoldData, ContactData> for MillimeterC
         prediction: f32,
         manifold: &mut Manifold,
     ) -> Result<(), Unsupported> {
-        let previous = manifold.points.clone();
+        let cached_axis = if manifold.points.is_empty() {
+            manifold.local_n1
+        } else {
+            Vector::ZERO
+        };
+        if self.triangle_outside_other_obb(pos12, g1, g2, prediction, cached_axis) {
+            manifold.clear();
+            return Ok(());
+        }
         let is_polyhedral = |g: &dyn Shape| {
             let pieces = [ShapeType::ConvexPolyhedron, ShapeType::Triangle];
             pieces.contains(&g.shape_type())
         };
         if let Some(footprint) = g1.as_halfspace().and_then(|_| Footprint::of(g2)) {
+            let previous = if manifold.points.is_empty() {
+                Vec::new()
+            } else {
+                manifold.points.clone()
+            };
             let plane = g1.as_halfspace().ok_or(Unsupported)?;
             footprint.touch_plane(pos12, plane, prediction, manifold, false);
+            if !previous.is_empty() && !manifold.points.is_empty() {
+                manifold.match_contacts_using_positions(&previous, MATCH_DISTANCE_MM);
+            }
         } else if let Some(footprint) = g2.as_halfspace().and_then(|_| Footprint::of(g1)) {
+            let previous = if manifold.points.is_empty() {
+                Vec::new()
+            } else {
+                manifold.points.clone()
+            };
             let plane = g2.as_halfspace().ok_or(Unsupported)?;
             footprint.touch_plane(&pos12.inverse(), plane, prediction, manifold, true);
+            if !previous.is_empty() && !manifold.points.is_empty() {
+                manifold.match_contacts_using_positions(&previous, MATCH_DISTANCE_MM);
+            }
         } else if is_polyhedral(g1) || is_polyhedral(g2) {
+            // Skip full GJK + face clipping when an existing contact shifted by less than 1 µm
+            // and 0.1°, or when the cached separating axis from the previous step still separates
+            // the two convex shapes by more than `prediction`.
+            const COS_0_1_DEG: f32 = 0.999_998_5;
+            if manifold.try_update_contacts_eps(pos12, COS_0_1_DEG, 1.0e-6) {
+                return Ok(());
+            }
+            if manifold.points.is_empty() && still_separated(pos12, g1, g2, manifold.local_n1, prediction) {
+                return Ok(());
+            }
+            let previous = if manifold.points.is_empty() {
+                Vec::new()
+            } else {
+                manifold.points.clone()
+            };
             touch_faces(
                 pos12,
                 g1,
@@ -190,8 +264,16 @@ impl PersistentQueryDispatcher<ContactManifoldData, ContactData> for MillimeterC
                 prediction,
                 manifold,
             );
+            if !previous.is_empty() && !manifold.points.is_empty() {
+                manifold.match_contacts_using_positions(&previous, MATCH_DISTANCE_MM);
+            }
         } else {
-            return DefaultQueryDispatcher.contact_manifold_convex_convex(
+            let previous = if manifold.points.is_empty() {
+                Vec::new()
+            } else {
+                manifold.points.clone()
+            };
+            DefaultQueryDispatcher.contact_manifold_convex_convex(
                 pos12,
                 g1,
                 g2,
@@ -199,9 +281,11 @@ impl PersistentQueryDispatcher<ContactManifoldData, ContactData> for MillimeterC
                 constraints2,
                 prediction,
                 manifold,
-            );
+            )?;
+            if !previous.is_empty() && !manifold.points.is_empty() {
+                manifold.match_contacts_using_positions(&previous, MATCH_DISTANCE_MM);
+            }
         }
-        manifold.match_contacts_using_positions(&previous, MATCH_DISTANCE_MM);
         Ok(())
     }
 }
@@ -279,6 +363,114 @@ impl<'a> Footprint<'a> {
     }
 }
 
+/// Checks whether a triangle is separated from an axis-aligned box by more than `prediction`
+/// along the box axes, the triangle's face normal, or a cached separating axis.
+fn tri_separated_from_obb(
+    tri: &Triangle,
+    tri_to_box: &Pose,
+    box_aabb: &Aabb,
+    prediction: f32,
+    cached_axis_in_1: Vector,
+    tri_is_second: bool,
+) -> bool {
+    let a = tri_to_box.transform_point(tri.a);
+    let b = tri_to_box.transform_point(tri.b);
+    let c = tri_to_box.transform_point(tri.c);
+    let tri_aabb = Aabb::new(a.min(b).min(c), a.max(b).max(c));
+    if !tri_aabb.intersects(&box_aabb.loosened(prediction)) {
+        return true;
+    }
+    let box_center = box_aabb.center();
+    let box_half = box_aabb.half_extents();
+    if let Some(u) = (b - a).cross(c - a).try_normalize() {
+        let tri_d = a.dot(u);
+        let c_d = box_center.dot(u);
+        let r_d = box_half.dot(u.abs());
+        if (c_d - r_d) - tri_d > prediction || tri_d - (c_d + r_d) > prediction {
+            return true;
+        }
+    }
+    if cached_axis_in_1.length_squared() > 0.25 {
+        let axis_in_box = if tri_is_second {
+            cached_axis_in_1
+        } else {
+            tri_to_box.rotation * cached_axis_in_1
+        };
+        if let Some(u) = axis_in_box.try_normalize() {
+            let (t_a, t_b, t_c) = (a.dot(u), b.dot(u), c.dot(u));
+            let t_min = t_a.min(t_b).min(t_c);
+            let t_max = t_a.max(t_b).max(t_c);
+            let c_d = box_center.dot(u);
+            let r_d = box_half.dot(u.abs());
+            if (c_d - r_d) - t_max > prediction || t_min - (c_d + r_d) > prediction {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether a cached separating direction from the previous step still separates `g1` and
+/// `g2` by more than `prediction` using a single support query per shape.
+fn still_separated(
+    pos12: &Pose,
+    g1: &dyn Shape,
+    g2: &dyn Shape,
+    cached_axis: Vector,
+    prediction: f32,
+) -> bool {
+    let Some(dir) = cached_axis.try_normalize() else {
+        return false;
+    };
+    let (Some(s1), Some(s2)) = (g1.as_support_map(), g2.as_support_map()) else {
+        return false;
+    };
+    let p1 = s1.local_support_point(dir);
+    let p2 = s2.support_point(pos12, -dir);
+    (p2 - p1).dot(dir) > prediction
+}
+
+/// Runs GJK closest-points, monomorphized for `Triangle` vs `ConvexPolyhedron` so the support loop
+/// avoids dynamic dispatch on dense triangle meshes.
+fn gjk_closest(
+    pos12: &Pose,
+    g1: &dyn Shape,
+    g2: &dyn Shape,
+    prediction: f32,
+    init_dir: Option<Vector>,
+) -> Option<GJKResult> {
+    let mut simplex = VoronoiSimplex::new();
+    if let (Some(tri), Some(poly)) = (g1.as_triangle(), g2.as_convex_polyhedron()) {
+        return Some(contact_support_map_support_map_with_params(
+            pos12,
+            tri,
+            poly,
+            prediction,
+            &mut simplex,
+            init_dir,
+        ));
+    }
+    if let (Some(poly), Some(tri)) = (g1.as_convex_polyhedron(), g2.as_triangle()) {
+        return Some(contact_support_map_support_map_with_params(
+            pos12,
+            poly,
+            tri,
+            prediction,
+            &mut simplex,
+            init_dir,
+        ));
+    }
+    let (support1, support2) = (g1.as_support_map()?, g2.as_support_map()?);
+    Some(contact_support_map_support_map_with_params(
+        pos12,
+        support1,
+        support2,
+        prediction,
+        &mut simplex,
+        init_dir,
+    ))
+}
+
 /// Replaces the contacts of `manifold` by those between the facing faces of two convex shapes.
 fn touch_faces(
     pos12: &Pose,
@@ -292,17 +484,10 @@ fn touch_faces(
     manifold: &mut Manifold,
 ) {
     manifold.clear();
-    let (Some(support1), Some(support2)) = (g1.as_support_map(), g2.as_support_map()) else {
+    let nearest = gjk_closest(pos12, g1, g2, prediction, manifold.local_n1.try_normalize());
+    let Some(nearest) = nearest else {
         return;
     };
-    let nearest = contact_support_map_support_map_with_params(
-        pos12,
-        support1,
-        support2,
-        prediction,
-        &mut VoronoiSimplex::new(),
-        manifold.local_n1.try_normalize(),
-    );
     let (p1, p2, direction) = match nearest {
         GJKResult::ClosestPoints(p1, p2, direction) => (p1, p2, direction),
         GJKResult::NoIntersection(direction) => {
@@ -315,6 +500,7 @@ fn touch_faces(
             return;
         }
     };
+    let unconstrained_dist = (p2 - p1).dot(direction);
     let mut n1 = direction;
     let mut n2 = pos12.rotation.inverse() * -direction;
     if !constraints.project_local_normals(pos12, &mut n1, &mut n2) {
@@ -327,8 +513,9 @@ fn touch_faces(
         let local_p2 = pos12.inverse_transform_point(p2);
         TrackedContact::new(p1, local_p2, unknown, unknown, distance)
     };
-    let face1 = facing_polygon(g1, n1);
-    let face2: Vec<Vector> = facing_polygon(g2, n2)
+    let p2_local = pos12.inverse_transform_point(p2);
+    let face1 = facing_polygon(g1, n1, p1);
+    let face2: Vec<Vector> = facing_polygon(g2, n2, p2_local)
         .into_iter()
         .map(|p| pos12.transform_point(p))
         .collect();
@@ -342,15 +529,27 @@ fn touch_faces(
             .map(|(on_face2, on_face1)| (on_face1, on_face2))
             .collect()
     };
+    // Convex geometry guarantees no true contact point is deeper than the GJK/EPA separation
+    // distance. When `FIX_INTERNAL_EDGES` rotates `n1` away from `direction`, projecting an angled
+    // neighbor face onto the triangle's plane can yield deep phantom negative distances; reject
+    // any projected point deeper than the physical penetration bound.
+    let min_allowed_dist = if n1 == direction {
+        unconstrained_dist - FACE_TOLERANCE_MM
+    } else if unconstrained_dist >= 0.0 {
+        -FACE_TOLERANCE_MM
+    } else {
+        unconstrained_dist * 2.0 - FACE_TOLERANCE_MM
+    };
     for (on_face1, on_face2) in overlap {
         let distance = (on_face2 - on_face1).dot(n1);
-        if distance <= prediction {
+        if distance <= prediction && distance >= min_allowed_dist {
             manifold.points.push(contact(on_face1, on_face2, distance));
         }
     }
     // The nearest points complete edge and corner contacts. In a face contact they are an arbitrary
     // spot of the overlap, which would only unsettle the solver's choice of points. Along a normal
-    // other than their own they only count when the faces do not overlap at all.
+    // other than their own they only count when the faces do not overlap at all and the projected
+    // distance respects the same physical penetration bound.
     let deepest = manifold
         .points
         .iter()
@@ -358,7 +557,9 @@ fn touch_faces(
         .fold(f32::INFINITY, f32::min);
     let nearest_distance = (p2 - p1).dot(n1);
     let completes_faces = n1 == direction && nearest_distance < deepest - FACE_TOLERANCE_MM;
-    let is_only_contact = manifold.points.is_empty() && nearest_distance <= prediction;
+    let is_only_contact = manifold.points.is_empty()
+        && nearest_distance <= prediction
+        && nearest_distance >= min_allowed_dist;
     if completes_faces || is_only_contact {
         manifold.points.push(contact(p1, p2, nearest_distance));
     }
@@ -394,20 +595,31 @@ fn keep_outline(
     *points = kept.into_iter().map(|i| points[i]).collect();
 }
 
-/// Outline of the face of a convex shape that looks most toward `direction`.
-fn facing_polygon(shape: &dyn Shape, direction: Vector) -> Vec<Vector> {
+/// Outline of the face of a convex shape that touches `support_point` and looks most toward
+/// `direction`.
+fn facing_polygon(shape: &dyn Shape, direction: Vector, support_point: Vector) -> Vec<Vector> {
     if let Some(polyhedron) = shape.as_convex_polyhedron() {
-        let facing = polyhedron
-            .faces()
-            .iter()
-            .max_by(|a, b| a.normal.dot(direction).total_cmp(&b.normal.dot(direction)));
+        let points = polyhedron.points();
+        let adj = polyhedron.vertices_adj_to_face();
+        let best_of = |incident_only: bool| {
+            polyhedron
+                .faces()
+                .iter()
+                .filter(|face| {
+                    if !incident_only {
+                        return true;
+                    }
+                    let first = face.first_vertex_or_edge as usize;
+                    let v0 = points[adj[first] as usize];
+                    (support_point - v0).dot(face.normal).abs() <= 0.05
+                })
+                .max_by(|a, b| a.normal.dot(direction).total_cmp(&b.normal.dot(direction)))
+        };
+        let facing = best_of(true).or_else(|| best_of(false));
         return facing.map_or_else(Vec::new, |face| {
             let first = face.first_vertex_or_edge as usize;
             let corners = first..first + face.num_vertices_or_edges as usize;
-            polyhedron.vertices_adj_to_face()[corners]
-                .iter()
-                .map(|&v| polyhedron.points()[v as usize])
-                .collect()
+            adj[corners].iter().map(|&v| points[v as usize]).collect()
         });
     }
     shape
@@ -735,5 +947,68 @@ mod tests {
         let contact = &manifold.points[0];
         assert!((contact.dist - 0.02).abs() < 1e-3, "{contact:?}");
         assert!(contact.local_p1.x.abs() < 1e-3, "{contact:?}");
+    }
+
+    #[test]
+    fn normal_constraints_do_not_inject_phantom_penetration() {
+        // A long slender rod tilted 15° sits cleanly outside a horizontal triangle (0.02 mm gap
+        // at the near corner), while extending past the triangle edge below z = 0. Normal
+        // constraints snapping n1 to +Z must not emit phantom negative penetration points.
+        let triangle = SharedShape::triangle(
+            Vector::new(-10.0, -5.0, 0.0),
+            Vector::new(10.0, -5.0, 0.0),
+            Vector::new(0.0, 5.0, 0.0),
+        );
+        let corners = box_mesh([-2.0, -2.0, -40.0], [2.0, 2.0, 40.0])
+            .positions
+            .into_iter();
+        let rod = SharedShape::convex_hull(&corners.map(vector).collect::<Vec<_>>()).unwrap();
+        // Tilt the rod so its -Z end dips below z = 0 outside the triangle, while its nearest
+        // point to the triangle stays 0.02 mm above z = 0.
+        let rot = Rotation::from_rotation_x(-0.35);
+        let pose = Pose::from_parts(Vector::new(0.0, 8.0, 3.0), rot);
+        let mut manifold = Manifold::new();
+        let constraints: (Option<&dyn NormalConstraints>, _) = (Some(&Upward), None);
+        touch_faces(&pose, &*triangle, &*rod, constraints, 1.0, &mut manifold);
+        for pt in &manifold.points {
+            assert!(
+                pt.dist >= -FACE_TOLERANCE_MM,
+                "phantom penetration emitted under normal constraints: {pt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn obb_cull_rejects_distant_triangle_inside_diagonal_world_aabb() {
+        let rod = part("rod", box_mesh([-2.0, -2.0, 0.0], [2.0, 2.0, 120.0]));
+        let shape = PartShape::of(&rod).unwrap();
+        let dispatcher = MillimeterContacts::new(std::iter::once(&shape));
+        // Rod tilted 45° in YZ: its world AABB covers Y in [0, 85], Z in [0, 85], while the
+        // corner near (0, 60, 5) is far from the rod's tight OBB.
+        let pose = Pose::from_parts(Vector::ZERO, Rotation::from_rotation_x(-std::f32::consts::FRAC_PI_4));
+        let distant_tri = SharedShape::triangle(
+            Vector::new(-1.0, 60.0, 5.0),
+            Vector::new(1.0, 60.0, 5.0),
+            Vector::new(0.0, 62.0, 5.0),
+        );
+        assert!(dispatcher.triangle_outside_other_obb(
+            &pose,
+            &*distant_tri,
+            &*shape.millimeters,
+            0.1,
+            Vector::ZERO,
+        ));
+        let touching_tri = SharedShape::triangle(
+            Vector::new(-1.0, 35.0, 35.0),
+            Vector::new(1.0, 35.0, 35.0),
+            Vector::new(0.0, 37.0, 37.0),
+        );
+        assert!(!dispatcher.triangle_outside_other_obb(
+            &pose,
+            &*touching_tri,
+            &*shape.millimeters,
+            0.1,
+            Vector::ZERO,
+        ));
     }
 }

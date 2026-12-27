@@ -108,6 +108,7 @@ impl Gui {
             | (BridgeCommand::SetStressResult { .. }, _)
             | (BridgeCommand::SetView(_), _) => {}
             (BridgeCommand::ClearAnnotations, _) => self.state.annotations.clear(),
+            (BridgeCommand::CloseWindow, _) => {}
         }
         BridgeResponse::Ok {
             message: None,

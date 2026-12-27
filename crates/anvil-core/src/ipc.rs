@@ -126,6 +126,8 @@ pub enum BridgeCommand {
     },
     SetView(BridgeViewSync),
     ClearAnnotations,
+    /// Requests that the GUI window close cleanly (used by MCP `close_window`).
+    CloseWindow,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
