@@ -11,7 +11,7 @@ use crate::theme::{
     ACCENT, ACCENT_HOVER, ACCENT_SURFACE, AMBER, AMBER_SURFACE, BG_PILL, BORDER_SUBTLE, GREEN,
     GREEN_SURFACE, IconKind, RED, RED_SURFACE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
     dock_divider, dock_toggle, floating_card_frame, floating_dock_frame, icon_menu_row,
-    icon_pill_button, primary_button, status_pill,
+    icon_pill_button, primary_button, sim_status_badge, status_pill,
 };
 use anvil_core::{ExportFormat, ExportLayout};
 use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
@@ -382,11 +382,7 @@ impl AnvilApp {
                     && !res.keyframes.is_empty()
                 {
                     ui.horizontal(|ui| {
-                        let (badge, fg, bg) = if res.passed {
-                            ("PASS", GREEN, GREEN_SURFACE)
-                        } else {
-                            ("FAIL", RED, RED_SURFACE)
-                        };
+                        let (badge, fg, bg) = sim_status_badge(res.status);
                         status_pill(ui, badge, fg, bg);
                         let play_lbl = if self.playback_playing { "Pause" } else { "Replay" };
                         if ui.small_button(play_lbl).clicked() {

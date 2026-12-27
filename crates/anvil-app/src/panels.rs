@@ -4,10 +4,12 @@
 use crate::app::{AnvilApp, BridgeStatus, WorkspaceMode};
 use crate::theme::{
     ACCENT, ACCENT_HOVER, ACCENT_SURFACE, AMBER, BG_CARD, BG_INPUT, BG_PILL, BORDER_SUBTLE, GREEN,
-    GREEN_SURFACE, RED, RED_SURFACE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, dock_toggle, mode_tab,
-    primary_button, section_label, status_pill, studio_card,
+    GREEN_SURFACE, RED, RED_SURFACE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, dock_toggle,
+    mode_tab, primary_button, section_label, sim_status_badge, status_pill, studio_card,
 };
-use anvil_core::{ContactMode, ExportFormat, ExportLayout, InterferenceEvent, ParamOverrides};
+use anvil_core::{
+    ContactMode, ExportFormat, ExportLayout, InterferenceEvent, ParamOverrides, SimStatus,
+};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -831,18 +833,16 @@ impl AnvilApp {
                     ui.add_space(4.0);
                     studio_card(ui, |ui| {
                         for part in &sim.motion_summaries() {
-                            let color = if part.tipped { RED } else { TEXT_SECONDARY };
-                            let tipped = if part.tipped { "  TIPPED" } else { "" };
                             ui.label(
                                 RichText::new(format!(
-                                    "{}: tilt {:.1}° · disp {:.1} mm · rot {:.0}°{tipped}",
+                                    "{}: tilt {:.1}° · disp {:.1} mm · rot {:.0}°",
                                     part.name,
                                     part.max_tilt_deg,
                                     part.max_displacement_mm,
                                     part.total_rotation_deg
                                 ))
                                 .small()
-                                .color(color),
+                                .color(TEXT_SECONDARY),
                             );
                         }
                     });
@@ -893,7 +893,7 @@ impl AnvilApp {
             if ui
                 .add_enabled_ui(!running, |ui| primary_button(ui, label))
                 .inner
-                .on_hover_text("Run the full scripted physics test & tipping sweep")
+                .on_hover_text("Run the full scripted physics test & force sweep")
                 .clicked()
             {
                 let ctx = ui.ctx().clone();
@@ -905,19 +905,16 @@ impl AnvilApp {
             ui.add_space(6.0);
             studio_card(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if res.passed {
-                        status_pill(ui, "PASS", GREEN, GREEN_SURFACE);
-                    } else {
-                        status_pill(ui, "FAIL", RED, RED_SURFACE);
-                    }
+                    let (badge, fg, bg) = sim_status_badge(res.status);
+                    status_pill(ui, badge, fg, bg);
                     ui.label(RichText::new(&res.test_name).strong());
                 });
                 ui.add_space(4.0);
                 ui.label(RichText::new(&res.summary).small().color(TEXT_SECONDARY));
 
-                if !res.expectation_failures.is_empty() {
+                if !res.failures.is_empty() {
                     ui.add_space(4.0);
-                    draw_messages(ui, "Expectation failures", &res.expectation_failures, RED);
+                    draw_messages(ui, "Failures", &res.failures, RED);
                 }
                 if !res.warnings.is_empty() {
                     ui.add_space(4.0);
@@ -944,24 +941,29 @@ impl AnvilApp {
                     draw_messages(ui, "Pairs too close", &events, AMBER);
                 }
 
-                if !res.tip_sweep.is_empty() {
+                if !res.force_sweep.is_empty() {
                     ui.add_space(6.0);
-                    egui::Grid::new("tip_sweep_grid")
+                    egui::Grid::new("force_sweep_grid")
                         .striped(true)
                         .spacing([10.0, 3.0])
                         .show(ui, |ui| {
-                            for h in ["Force", "Result", "Tilt", "Disp"] {
+                            for h in ["Force", "Status", "Tilt", "Disp"] {
                                 ui.label(RichText::new(h).small().strong().color(TEXT_MUTED));
                             }
                             ui.end_row();
-                            for entry in &res.tip_sweep {
+                            for entry in &res.force_sweep {
                                 ui.label(RichText::new(format!("{:.1} N", entry.force_n)).small());
-                                let (lbl, col) = if entry.tipped {
-                                    ("TIPPED", RED)
-                                } else {
-                                    ("Stable", GREEN)
+                                let col = match entry.status {
+                                    SimStatus::Passed => GREEN,
+                                    SimStatus::Failed => RED,
+                                    SimStatus::Completed => TEXT_MUTED,
                                 };
-                                ui.label(RichText::new(lbl).small().color(col));
+                                let status_resp = ui.label(
+                                    RichText::new(entry.status.label()).small().color(col),
+                                );
+                                if !entry.failures.is_empty() {
+                                    status_resp.on_hover_text(entry.failures.join("\n"));
+                                }
                                 ui.label(RichText::new(format!("{:.1}°", entry.max_tilt_deg)).small());
                                 ui.label(
                                     RichText::new(format!("{:.1} mm", entry.max_displacement_mm))

@@ -286,21 +286,35 @@ fn sim_result(part: &str, poses: &[Pose]) -> SimResult {
         test_name: "t".into(),
         duration_s: 1.0,
         contact_mode: ContactMode::Hybrid,
-        passed: true,
+        status: anvil_core::SimStatus::Passed,
+        diverged: false,
         summary: "ok".into(),
         part_summaries: vec![PartMotionSummary {
             name: part.into(),
-            max_tilt_deg: 0.0,
-            max_displacement_mm: 0.0,
-            total_rotation_deg: 0.0,
+            start_pose: Pose::default(),
             final_pose: Pose::default(),
-            tipped: false,
+            start_com_mm: [0.0; 3],
+            final_com_mm: [0.0; 3],
+            delta_position_world_mm: [0.0; 3],
+            delta_position_local_mm: [0.0; 3],
+            max_displacement_mm: 0.0,
+            delta_rotation_world_deg: [0.0; 3],
+            delta_rotation_local_deg: [0.0; 3],
+            net_rotation_axis_world: [0.0; 3],
+            net_rotation_axis_local: [0.0; 3],
+            net_rotation_deg: 0.0,
+            total_rotation_deg: 0.0,
+            max_tilt_deg: 0.0,
+            min_com_z_mm: 0.0,
+            max_com_z_mm: 0.0,
+            final_linvel_mm_s: [0.0; 3],
+            final_angvel_deg_s: [0.0; 3],
         }],
-        tip_sweep: Vec::new(),
+        force_sweep: Vec::new(),
         interference_events: Vec::new(),
         min_observed_clearance_mm: None,
         warnings: Vec::new(),
-        expectation_failures: Vec::new(),
+        failures: Vec::new(),
         keyframes: poses
             .iter()
             .enumerate()
@@ -669,7 +683,7 @@ fn physics_panel_lists_missed_expectations_and_warnings() {
         "second failure",
     ];
     let warning = "motor on joint 'hinge' ('body') produced almost no motion";
-    let titles = ["Expectation failures (2):", "Warnings (1):"];
+    let titles = ["Failures (2):", "Warnings (1):"];
     let shows_any_title = |gui: &mut Gui| {
         let texts = gui.texts();
         texts
@@ -679,11 +693,37 @@ fn physics_panel_lists_missed_expectations_and_warnings() {
 
     gui.app.load_sim_result(Some(sim_result("body", &[])));
     assert!(!shows_any_title(&mut gui));
+    assert_eq!(gui.text_color("PASS"), crate::theme::GREEN);
 
     gui.app.load_sim_result(Some(SimResult {
-        passed: false,
+        status: anvil_core::SimStatus::Completed,
+        force_sweep: vec![
+            anvil_core::ForceSweepEntry {
+                force_n: 1.0,
+                status: anvil_core::SimStatus::Completed,
+                diverged: false,
+                max_tilt_deg: 2.0,
+                max_displacement_mm: 0.4,
+                failures: Vec::new(),
+            },
+            anvil_core::ForceSweepEntry {
+                force_n: 5.0,
+                status: anvil_core::SimStatus::Failed,
+                diverged: false,
+                max_tilt_deg: 38.0,
+                max_displacement_mm: 12.0,
+                failures: vec!["tilted too far".into()],
+            },
+        ],
+        ..sim_result("body", &[Pose::default()])
+    }));
+    assert_eq!(gui.text_color("DONE"), crate::theme::TEXT_SECONDARY);
+    assert_eq!(gui.text_color("FAIL"), crate::theme::RED);
+
+    gui.app.load_sim_result(Some(SimResult {
+        status: anvil_core::SimStatus::Failed,
         warnings: vec![warning.into()],
-        expectation_failures: failures.map(String::from).to_vec(),
+        failures: failures.map(String::from).to_vec(),
         ..sim_result("body", &[])
     }));
     let red = crate::theme::RED;
@@ -1094,7 +1134,7 @@ fn parts_sidebar_shows_the_collider_of_every_part() {
     let mut gui = Gui::new(MESHING_GEARS_JS);
     gui.app.parts_sidebar_open = true;
     let kinds: Vec<&str> = vec![
-        "Collider: auto_vhacd",
+        "Collider: compound_convex",
         "Collider: compound_convex",
         "Collider: compound_convex",
     ];

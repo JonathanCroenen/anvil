@@ -55,7 +55,8 @@ fn binary_check_and_sim_emit_clean_json_stdout() {
     );
     let sim: serde_json::Value =
         serde_json::from_slice(&sim_out.stdout).expect("stdout must be pure valid JSON");
-    assert_eq!(sim["passed"], true);
+    assert_eq!(sim["status"], "passed");
+    assert_eq!(sim["diverged"], false);
 }
 
 #[test]
@@ -171,7 +172,7 @@ fn binary_sim_fails_and_explains_missed_expectations() {
     };
     let text = sim(&[]);
     assert!(
-        text.contains("\nExpectation failures (1):\n  ! 'slider' moved"),
+        text.contains("\nFailures (1):\n  ! 'slider' moved"),
         "{text}"
     );
     assert!(
@@ -180,9 +181,41 @@ fn binary_sim_fails_and_explains_missed_expectations() {
     );
 
     let result: serde_json::Value = serde_json::from_str(&sim(&["--json"])).unwrap();
-    for key in ["expectation_failures", "warnings"] {
+    assert_eq!(result["status"], "failed");
+    for key in ["failures", "warnings"] {
         assert_eq!(result[key].as_array().unwrap().len(), 1, "{result}");
     }
+
+    // Exploratory run without assertions prints [DONE] and exits 0.
+    let open_script = dir.join("exploratory.js");
+    std::fs::write(
+        &open_script,
+        r#"assembly("e")
+            .part("block", box(20, 20, 20).placeOnZ(0))
+            .test("drop", { duration_s: 0.2, check_interference: false })
+            .test("custom_pass", {
+              duration_s: 0.2,
+              check_interference: false,
+              check(res) { return res.parts.block.max_tilt_deg < 5; },
+            });"#,
+    )
+    .unwrap();
+    let done = Command::new(anvil_bin())
+        .args(["sim", open_script.to_str().unwrap(), "--test", "drop"])
+        .output()
+        .unwrap();
+    assert_eq!(done.status.code(), Some(0), "{done:?}");
+    let done_text = String::from_utf8(done.stdout).unwrap();
+    assert!(done_text.starts_with("[DONE]"), "{done_text}");
+
+    let passed = Command::new(anvil_bin())
+        .args(["sim", open_script.to_str().unwrap(), "--test", "custom_pass"])
+        .output()
+        .unwrap();
+    assert_eq!(passed.status.code(), Some(0), "{passed:?}");
+    let passed_text = String::from_utf8(passed.stdout).unwrap();
+    assert!(passed_text.starts_with("[PASS]"), "{passed_text}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

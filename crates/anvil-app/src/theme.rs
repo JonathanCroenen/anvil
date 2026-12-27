@@ -566,3 +566,12 @@ pub fn icon_menu_row(
 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
+
+/// Consistent uppercase badge label and colors for a simulation outcome across panels and docks.
+pub fn sim_status_badge(status: anvil_core::SimStatus) -> (&'static str, Color32, Color32) {
+    match status {
+        anvil_core::SimStatus::Passed => (status.label(), GREEN, GREEN_SURFACE),
+        anvil_core::SimStatus::Failed => (status.label(), RED, RED_SURFACE),
+        anvil_core::SimStatus::Completed => (status.label(), TEXT_SECONDARY, BG_PILL),
+    }
+}

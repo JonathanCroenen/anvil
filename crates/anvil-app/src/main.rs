@@ -77,10 +77,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 print!("{}", cli::format_sim_summary(&result));
             }
-            if result.passed {
-                Ok(ExitCode::SUCCESS)
-            } else {
+            if result.is_failed() {
                 Ok(ExitCode::FAILURE)
+            } else {
+                Ok(ExitCode::SUCCESS)
             }
         }
         Some(Commands::Check(args)) => {

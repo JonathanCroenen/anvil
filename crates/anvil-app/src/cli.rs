@@ -654,7 +654,15 @@ pub fn run_sim(args: &SimArgs) -> Result<SimResult> {
         None
     };
 
-    anvil_sim::run_simulation(&assembly, args.test.as_deref(), override_test)
+    anvil_sim::run_simulation_with_options(
+        &assembly,
+        args.test.as_deref(),
+        override_test,
+        anvil_sim::SimRunOptions {
+            timeout: None,
+            check_hook: Some(&anvil_cad::evaluate_sim_check),
+        },
+    )
 }
 
 pub fn run_check(args: &CheckArgs) -> Result<PrintabilityReport> {
@@ -943,7 +951,7 @@ pub fn format_stress_report(report: &StressReport) -> String {
 
 pub fn format_sim_summary(result: &SimResult) -> String {
     let mut out = String::new();
-    let badge = if result.passed { "PASS" } else { "FAIL" };
+    let badge = result.status.label();
     let _ = writeln!(
         out,
         "[{badge}] Test `{}` ({:.2}s, mode: {:?})",
@@ -951,7 +959,7 @@ pub fn format_sim_summary(result: &SimResult) -> String {
     );
     let _ = writeln!(out, "Summary: {}", result.summary);
     for (title, messages) in [
-        ("Expectation failures", &result.expectation_failures),
+        ("Failures", &result.failures),
         ("Warnings", &result.warnings),
     ] {
         if !messages.is_empty() {
@@ -967,22 +975,39 @@ pub fn format_sim_summary(result: &SimResult) -> String {
     if !result.part_summaries.is_empty() {
         let _ = writeln!(out, "Parts:");
         for part in &result.part_summaries {
-            let status = if part.tipped { " [TIPPED]" } else { "" };
+            let lin_speed = glam::Vec3::from(part.final_linvel_mm_s).length();
+            let ang_speed = glam::Vec3::from(part.final_angvel_deg_s).length();
+            let speed = if lin_speed > 0.5 || ang_speed > 1.0 {
+                format!(", speed {lin_speed:.1} mm/s / {ang_speed:.1} deg/s")
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 out,
-                "  - {}: tilt {:.1} deg, disp {:.2} mm, rot {:.1} deg{status}",
-                part.name, part.max_tilt_deg, part.max_displacement_mm, part.total_rotation_deg
+                "  - {}: tilt {:.1} deg, disp {:.2} mm, net {:.1} deg / total {:.1} deg{speed}",
+                part.name,
+                part.max_tilt_deg,
+                part.max_displacement_mm,
+                part.net_rotation_deg,
+                part.total_rotation_deg
             );
         }
     }
-    if !result.tip_sweep.is_empty() {
-        let _ = writeln!(out, "Tip sweep:");
-        for entry in &result.tip_sweep {
-            let state = if entry.tipped { "TIPPED" } else { "stable" };
+    if !result.force_sweep.is_empty() {
+        let _ = writeln!(out, "Force sweep:");
+        for entry in &result.force_sweep {
+            let reason = entry
+                .failures
+                .first()
+                .map(|msg| format!(" — {msg}"))
+                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "  - {:>5.2} N -> {:<6} (max tilt {:.1} deg, disp {:.2} mm)",
-                entry.force_n, state, entry.max_tilt_deg, entry.max_displacement_mm
+                "  - {:>5.2} N -> {:<4} (max tilt {:.1} deg, disp {:.2} mm){reason}",
+                entry.force_n,
+                entry.status.label(),
+                entry.max_tilt_deg,
+                entry.max_displacement_mm
             );
         }
     }
@@ -1405,8 +1430,8 @@ mod tests {
         })
         .expect("sim phone_stand");
         assert_eq!(sim.test_name, "tip_stability");
-        assert!(sim.passed, "phone_stand sim failed: {}", sim.summary);
-        assert!(!sim.tip_sweep.is_empty());
+        assert!(sim.is_passed(), "phone_stand sim failed: {}", sim.summary);
+        assert!(!sim.force_sweep.is_empty());
         assert!(!format_sim_summary(&sim).is_empty());
 
         // Check
@@ -1476,7 +1501,7 @@ mod tests {
             params: vec![],
         })
         .expect("sim meshing_gears");
-        assert!(sim.passed, "meshing_gears sim failed: {}", sim.summary);
+        assert!(sim.is_passed(), "meshing_gears sim failed: {}", sim.summary);
         assert!(!sim.keyframes.is_empty());
 
         let report = run_check(&CheckArgs {
@@ -1681,27 +1706,30 @@ mod tests {
                 panic!("unexpected {cli:?}");
             };
             let result = run_sim(&args).unwrap();
-            (result.passed, format_sim_summary(&result))
+            (result.status, format_sim_summary(&result))
         };
 
-        let (passed, text) = summary(r#"expect: [{ part: "arm", min_rotation_deg: 45 }]"#);
-        assert!(!passed && text.starts_with("[FAIL]"), "{text}");
+        let (status, text) = summary(r#"expect: [{ part: "arm", min_rotation_deg: 45 }]"#);
+        assert_eq!(status, anvil_core::SimStatus::Failed, "{text}");
+        assert!(text.starts_with("[FAIL]"), "{text}");
         let lines: Vec<&str> = text.lines().collect();
         let after = |title: &str| {
             let at = lines.iter().position(|line| *line == title);
             lines[at.unwrap_or_else(|| panic!("no `{title}` in {text}")) + 1]
         };
-        let failure = after("Expectation failures (1):");
+        let failure = after("Failures (1):");
         assert!(failure.starts_with("  ! 'arm' turned"), "{text}");
         assert!(failure.contains("expected at least 45.00"), "{text}");
         let warning = after("Warnings (1):");
         assert!(warning.starts_with("  ! motor on joint 'hinge'"), "{text}");
         assert!(warning.contains("stalled or blocked"), "{text}");
 
-        // A stalled motor alone is worth a warning, but no failure.
-        let (passed, text) = summary("");
-        assert!(passed && text.contains("Warnings (1):"), "{text}");
-        assert!(!text.contains("Expectation failures"), "{text}");
+        // A stalled motor without explicit assertions completes with a warning and no failure.
+        let (status, text) = summary("");
+        assert_eq!(status, anvil_core::SimStatus::Completed, "{text}");
+        assert!(text.starts_with("[DONE]"), "{text}");
+        assert!(text.contains("Warnings (1):"), "{text}");
+        assert!(!text.contains("Failures ("), "{text}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

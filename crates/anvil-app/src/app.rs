@@ -1900,7 +1900,16 @@ impl AnvilApp {
             self.current_sim_test()
         };
         self.spawn_sim_run(ctx, move || {
-            anvil_sim::run_simulation(&assembly, None, Some(test)).map_err(|e| format!("{e:#}"))
+            anvil_sim::run_simulation_with_options(
+                &assembly,
+                None,
+                Some(test),
+                anvil_sim::SimRunOptions {
+                    timeout: None,
+                    check_hook: Some(&anvil_cad::evaluate_sim_check),
+                },
+            )
+            .map_err(|e| format!("{e:#}"))
         });
     }
 
