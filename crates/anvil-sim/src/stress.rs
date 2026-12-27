@@ -4,8 +4,8 @@
 //! The part is treated as a beam from its support to the load. Exact cross-sections of the mesh
 //! give the stress at which each piece of it is in balance with the load. A flat cut that is not
 //! square to a member of the part makes the member look too strong, so the part is cut along the
-//! line from the support to the load and along the world axes, and the highest stress counts.
-//! Stress concentrations in sharp corners are left out.
+//! line from the support to the load, along the world axes and along the layers of the print, and
+//! the highest stress counts. Stress concentrations in sharp corners are left out.
 
 mod cuts;
 mod section;
@@ -30,6 +30,10 @@ const MAX_SAFETY_FACTOR: f32 = 999.0;
 const MIN_FILL_FACTOR: f32 = 0.20;
 /// Distance between a load and the part from which it is worth a warning.
 const DETACHED_LOAD_MM: f64 = 1.0;
+/// Cosine of the angle within which two directions count as the same.
+const SAME_DIRECTION_COS: f64 = 0.999_999;
+/// Length up to which a layer normal is too short to give a direction.
+const MIN_LAYER_NORMAL_LENGTH: f64 = 1.0e-6;
 
 /// How finely the part is cut and its display mesh is divided.
 struct Detail {
@@ -60,16 +64,19 @@ impl Detail {
 
 /// Estimates the stress in one part that is held at its support while a force acts on it.
 ///
-/// The part is analyzed in its world pose, which is also its print orientation. Strengths in the
-/// report are those of the material, reduced for sparse infill, so that the safety factors compare
-/// them directly with the stress of a solid cross-section. The severity of every mesh triangle is
-/// the share of its strength in use, in the plane of the layers or across them, whichever is worse:
-/// 0 is unstressed, 0.5 a safety factor of two and 1 at or beyond failure.
+/// The part is analyzed in its world pose. Its layers are stacked along the `layer_normal` of the
+/// load, or else along the `print_up` of the part, or else along world Z.
+///
+/// Strengths in the report are those of the material, reduced for sparse infill, so that the safety
+/// factors compare them directly with the stress of a solid cross-section. The severity of every
+/// mesh triangle is the share of its strength in use, in the plane of the layers or across them,
+/// whichever is worse: 0 is unstressed, 0.5 a safety factor of two and 1 at or beyond failure.
 ///
 /// The resolution of the load sets how many cross-sections are examined and how fine the display
 /// mesh of the stress field is.
 ///
-/// Fails when the part is unknown or has no solid geometry, or when the load is not usable.
+/// Fails when the part is unknown or has no solid geometry, or when the load or the direction of the
+/// layers is not usable.
 pub fn analyze_stress(assembly: &Assembly, load: &LoadCase) -> Result<StressAnalysis> {
     let part = assembly.part_by_name(&load.part).with_context(|| {
         let known: Vec<&str> = assembly.parts.iter().map(|p| p.name.as_str()).collect();
@@ -86,6 +93,7 @@ pub fn analyze_stress(assembly: &Assembly, load: &LoadCase) -> Result<StressAnal
     if let Some(point) = load.point_mm.filter(|p| !double(*p).is_finite()) {
         bail!("the load on '{}' has no usable point: {point:?}", part.name);
     }
+    let layer_normal = resolve_layer_normal(part, load)?;
     let mesh = part.mesh.transformed(part.initial_pose.to_mat4());
     let surface =
         Surface::new(&mesh).with_context(|| format!("part '{}' has no geometry", part.name))?;
@@ -126,7 +134,12 @@ pub fn analyze_stress(assembly: &Assembly, load: &LoadCase) -> Result<StressAnal
         slicing: detail.slicing,
     };
     let axis = main_axis(&surface, support.region.center, loaded.center);
-    let mut cuts: Vec<Cuts> = cutting_directions(axis)
+    let layers = Layers {
+        normal: layer_normal,
+        main_axis: axis,
+    };
+    let mut cuts: Vec<Cuts> = cutting_directions(axis, layer_normal)
+        .into_iter()
         .filter_map(|normal| Cuts::new(&problem, normal))
         .collect();
     if cuts.is_empty() {
@@ -145,16 +158,16 @@ pub fn analyze_stress(assembly: &Assembly, load: &LoadCase) -> Result<StressAnal
         .map(|t| {
             let used = cuts.iter().map(|cuts| {
                 let stress = cuts.stress(&surface, t);
-                let peel = stress.normal.max(0.0) * peel_share(cuts);
+                let peel = stress.normal.max(0.0) * layers.peel_share(cuts);
                 let in_plane = stress.von_mises() / f64::from(strength.in_plane);
                 in_plane.max(peel / f64::from(strength.across_layers))
             });
             used.fold(0.0, f64::max).clamp(0.0, 1.0) as f32
         })
         .collect();
-    let stress_field = build_stress_field(part, &cuts, &strength, &detail);
+    let stress_field = build_stress_field(part, &cuts, &layers, &strength, &detail);
 
-    let peak = Peak::of(&cuts);
+    let peak = Peak::of(&cuts, &layers);
     let mut report = StressReport {
         part: part.name.clone(),
         material: part.material.name.clone(),
@@ -162,7 +175,7 @@ pub fn analyze_stress(assembly: &Assembly, load: &LoadCase) -> Result<StressAnal
         force_n: load.force_n,
         load_point_mm: loaded.center.to_array().map(single),
         support_point_mm: support.region.center.to_array().map(single),
-        layer_normal: [0.0, 0.0, 1.0],
+        layer_normal: layer_normal.to_array().map(single),
         max_stress_mpa: single(peak.stress),
         max_layer_peel_mpa: single(peak.layer_peel),
         effective_yield_mpa: strength.in_plane,
@@ -190,6 +203,7 @@ pub fn analyze_stress(assembly: &Assembly, load: &LoadCase) -> Result<StressAnal
 fn build_stress_field(
     part: &Part,
     cuts: &[Cuts],
+    layers: &Layers,
     strength: &Strength,
     detail: &Detail,
 ) -> StressField {
@@ -250,6 +264,7 @@ fn build_stress_field(
                     p[k],
                     world_outward,
                     cuts,
+                    layers,
                     strength,
                 ));
             }
@@ -345,17 +360,35 @@ fn eval_vertex_severity(
     local_point: Vec3,
     world_outward: DVec3,
     cuts: &[Cuts],
+    layers: &Layers,
     strength: &Strength,
 ) -> f32 {
     let w = pose.transform_point3(local_point);
     let world_point = DVec3::new(f64::from(w.x), f64::from(w.y), f64::from(w.z));
     let used = cuts.iter().map(|cuts| {
         let stress = cuts.stress_at(triangle, world_point, world_outward);
-        let peel = stress.normal.max(0.0) * peel_share(cuts);
+        let peel = stress.normal.max(0.0) * layers.peel_share(cuts);
         let in_plane = stress.von_mises() / f64::from(strength.in_plane);
         in_plane.max(peel / f64::from(strength.across_layers))
     });
     used.fold(0.0, f64::max).clamp(0.0, 1.0) as f32
+}
+
+/// Unit vector along which the layers of the part are stacked, in world space.
+fn resolve_layer_normal(part: &Part, load: &LoadCase) -> Result<DVec3> {
+    let (source, vector) = match (load.layer_normal, part.print_up) {
+        (Some(normal), _) => ("layer_normal of the load on", normal),
+        (None, Some(up)) => ("print_up of", up),
+        (None, None) => return Ok(DVec3::Z),
+    };
+    let normal = double(vector);
+    if !normal.is_finite() || normal.length() <= MIN_LAYER_NORMAL_LENGTH {
+        bail!(
+            "the {source} '{}' needs a finite direction other than zero, got {vector:?}",
+            part.name
+        );
+    }
+    Ok(normal.normalize())
 }
 
 fn double(v: [f32; 3]) -> DVec3 {
@@ -459,10 +492,23 @@ fn main_axis(surface: &Surface, support: DVec3, load: DVec3) -> DVec3 {
     }
 }
 
-/// The main axis, and both directions of every world axis that differs from it.
-fn cutting_directions(main: DVec3) -> impl Iterator<Item = DVec3> {
-    let world = DVec3::AXES.into_iter().flat_map(|axis| [axis, -axis]);
-    std::iter::once(main).chain(world.filter(move |axis| axis.dot(main) < 0.999_999))
+/// Whether two unit vectors are the same but for rounding.
+fn same_direction(a: DVec3, b: DVec3) -> bool {
+    a.dot(b) >= SAME_DIRECTION_COS
+}
+
+/// The main axis, followed by both directions of every world axis and of the layer normal, without
+/// those that nearly repeat an earlier one.
+fn cutting_directions(main: DVec3, layer_normal: DVec3) -> Vec<DVec3> {
+    let mut directions = vec![main];
+    for axis in DVec3::AXES.into_iter().chain([layer_normal]) {
+        for direction in [axis, -axis] {
+            if !directions.iter().any(|d| same_direction(*d, direction)) {
+                directions.push(direction);
+            }
+        }
+    }
+    directions
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -514,9 +560,29 @@ fn safety_factor(strength: f32, stress: f64) -> f32 {
     single(f64::from(strength) / stress.max(f64::MIN_POSITIVE)).min(MAX_SAFETY_FACTOR)
 }
 
-/// Share of the tension along a cutting direction that pulls horizontal layers apart.
-fn peel_share(cuts: &Cuts) -> f64 {
-    cuts.frame.normal.z * cuts.frame.normal.z
+/// How the layers of the print lie in the part.
+struct Layers {
+    /// Unit vector along which the layers are stacked.
+    normal: DVec3,
+    /// Unit vector from the support to the load.
+    main_axis: DVec3,
+}
+
+impl Layers {
+    /// Share of the tension along a cutting direction that pulls the layers apart.
+    ///
+    /// Only cuts along the layers and cuts across the line from the support to the load count. The
+    /// tension on a cut that is oblique to both the layers and the member it goes through says
+    /// nothing about the layers: a member that lies flat in them would seem to peel.
+    fn peel_share(&self, cuts: &Cuts) -> f64 {
+        let direction = cuts.frame.normal;
+        let across = direction.dot(self.normal);
+        if same_direction(direction, self.main_axis) || across.abs() >= SAME_DIRECTION_COS {
+            across * across
+        } else {
+            0.0
+        }
+    }
 }
 
 /// Highest stresses found on any cross-section.
@@ -527,7 +593,7 @@ struct Peak {
 }
 
 impl Peak {
-    fn of(cuts: &[Cuts]) -> Self {
+    fn of(cuts: &[Cuts], layers: &Layers) -> Self {
         let mut peak = Self {
             stress: 0.0,
             point: cuts[0].frame.to_world(cuts[0].sections[0].peak.0, 0.0),
@@ -540,7 +606,7 @@ impl Peak {
                     peak.stress = stress.von_mises();
                     peak.point = cuts.frame.to_world(point, section.height);
                 }
-                let layer_peel = section.highest_tension() * peel_share(cuts);
+                let layer_peel = section.highest_tension() * layers.peel_share(cuts);
                 peak.layer_peel = peak.layer_peel.max(layer_peel);
             }
         }
@@ -575,9 +641,9 @@ fn add_strength_warnings(report: &mut StressReport, strength: &Strength) {
             "may split"
         };
         report.warnings.push(format!(
-            "'{}' {risk} between its layers (delamination): {:.1} MPa pulls the Z layers apart, \
-             which hold {:.1} MPa (layer safety factor {:.2}); re-orient the print so that bending \
-             runs along the XY layers rather than across the Z layers",
+            "'{}' {risk} between its layers (delamination): {:.1} MPa pulls the print layers \
+             apart, which hold {:.1} MPa (layer safety factor {:.2}); re-orient the print so that \
+             bending runs along the print layers rather than across them",
             report.part,
             report.max_layer_peel_mpa,
             report.effective_layer_yield_mpa,

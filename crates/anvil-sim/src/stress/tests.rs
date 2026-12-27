@@ -3,6 +3,7 @@ use crate::test_meshes::{
     assembly, box_mesh, cylinder_mesh, grid_solid, joint, part, part_at, sphere_mesh,
 };
 use anvil_core::{JointDef, Material, Pose};
+use glam::Quat;
 
 /// `count` equal steps from `from` to `to`.
 fn steps(from: f32, to: f32, count: usize) -> Vec<f32> {
@@ -807,4 +808,211 @@ fn unusable_corners_do_not_stop_the_division() {
     let damaged = field_triangles(&analyze(part("post", mesh), push()));
     let sound = field_triangles(&analyze(part("post", post_mesh()), push()));
     assert_eq!(damaged.len(), sound.len());
+}
+
+/// A beam held by a rigid joint, which can be turned about the origin along with its load and its
+/// print direction.
+struct Cantilever {
+    mesh: MeshData,
+    anchor: Vec3,
+    point: Vec3,
+    force: Vec3,
+    print_up: Vec3,
+}
+
+impl Cantilever {
+    /// 10 x 10 x 100 mm along a horizontal axis on the bed, with 30 N on its tip.
+    fn along(direction: Vec3, force: Vec3, print_up: Vec3) -> Self {
+        let mesh = if direction == Vec3::X {
+            beam_mesh()
+        } else {
+            let (x, z) = (steps(-5.0, 5.0, 4), steps(0.0, 10.0, 4));
+            grid_solid(&x, &steps(0.0, 100.0, 40), &z, |_, _, _| true)
+        };
+        let anchor = Vec3::Z * 5.0;
+        Self {
+            mesh,
+            anchor,
+            point: anchor + direction * 100.0,
+            force: force * 30.0,
+            print_up,
+        }
+    }
+
+    /// Analyzes the turned beam, with the direction of its layers set on the load or on the part.
+    fn analyze(&self, rotation: Quat, on_load: bool) -> StressAnalysis {
+        let turned = |v: Vec3| (rotation * v).to_array();
+        let mut beam = part("beam", self.mesh.clone());
+        beam.initial_pose.rotation = rotation.to_array();
+        beam.recompute_stats();
+        let hold = JointDef {
+            anchor: turned(self.anchor),
+            ..joint("hold", JointKind::Fixed, "ground", "beam")
+        };
+        let mut case = at(
+            turned(self.point),
+            load("beam", turned(self.force), SupportMode::Auto),
+        );
+        let up = Some(turned(self.print_up));
+        if on_load {
+            case.layer_normal = up;
+        } else {
+            beam.print_up = up;
+        }
+        analyze_jointed(vec![beam], vec![hold], case)
+    }
+}
+
+#[test]
+fn turning_a_part_with_its_layers_changes_nothing() {
+    let close = |a: f32, b: f32| (a - b).abs() <= 1e-3 * b.abs().max(1.0);
+    let rotations = [
+        Quat::from_rotation_x(64.0_f32.to_radians()),
+        Quat::from_rotation_x(-20.0_f32.to_radians()),
+        Quat::from_rotation_y(45.0_f32.to_radians()),
+        Quat::from_euler(glam::EulerRot::XYZ, 0.4, -1.1, 2.0),
+    ];
+    for direction in [Vec3::X, Vec3::Y] {
+        // The layers run along the beam, across it, and at an angle to it.
+        for (print_up, peel) in [
+            (Vec3::Z, 0.0),
+            (direction, 18.0),
+            (direction * 0.6 + Vec3::Z * 0.8, 18.0 * 0.36),
+        ] {
+            for force in [Vec3::Z, Vec3::NEG_Z] {
+                let beam = Cantilever::along(direction, force, print_up);
+                let flat = beam.analyze(Quat::IDENTITY, false);
+                assert_close(flat.report.max_stress_mpa, 18.0, 0.02);
+                assert!(
+                    close(flat.report.max_layer_peel_mpa, peel),
+                    "{:?}",
+                    flat.report
+                );
+                for rotation in rotations {
+                    for on_load in [false, true] {
+                        let tilted = beam.analyze(rotation, on_load);
+                        let normal = Vec3::from(tilted.report.layer_normal);
+                        assert!(normal.distance(rotation * print_up) < 1e-5, "{normal}");
+                        let key = |a: &StressAnalysis| {
+                            let r = &a.report;
+                            [
+                                r.max_stress_mpa,
+                                r.max_layer_peel_mpa,
+                                r.safety_factor,
+                                r.layer_safety_factor,
+                                highest(a.severity_per_triangle.clone()),
+                                highest(a.stress_field.as_ref().unwrap().severity.clone()),
+                            ]
+                        };
+                        let (now, before) = (key(&tilted), key(&flat));
+                        assert!(
+                            std::iter::zip(now, before).all(|(a, b)| close(a, b)),
+                            "{direction} {print_up} {rotation}: {now:?} instead of {before:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tilted_layers_are_cut_along_their_own_planes() {
+    let tilted = DVec3::new(0.0, 0.6, 0.8);
+    let directions = cutting_directions(DVec3::X, tilted);
+    assert_eq!(directions.len(), 8);
+    assert!(directions.contains(&tilted) && directions.contains(&-tilted));
+    // World axes and the main axis are not repeated.
+    assert_eq!(cutting_directions(DVec3::X, DVec3::Z).len(), 6);
+    assert_eq!(cutting_directions(tilted, DVec3::NEG_Z).len(), 7);
+    assert_eq!(cutting_directions(tilted, tilted).len(), 8);
+}
+
+#[test]
+fn layers_are_horizontal_by_default() {
+    let solve = |layer_normal: Option<[f32; 3]>| {
+        let case = LoadCase {
+            layer_normal,
+            ..load("stand", [0.0, 10.0, 0.0], SupportMode::Auto)
+        };
+        analyze(phone_stand(), case)
+    };
+    let default = solve(None);
+    assert_eq!(default.report.layer_normal, [0.0, 0.0, 1.0]);
+    // Only the direction matters.
+    for normal in [[0.0, 0.0, 1.0], [0.0, 0.0, 20.0]] {
+        let explicit = solve(Some(normal));
+        assert_eq!(
+            serde_json::to_string(&explicit.report).unwrap(),
+            serde_json::to_string(&default.report).unwrap()
+        );
+        assert_eq!(
+            explicit.severity_per_triangle,
+            default.severity_per_triangle
+        );
+        assert_eq!(
+            explicit.stress_field.unwrap().severity,
+            default.stress_field.as_ref().unwrap().severity
+        );
+    }
+}
+
+#[test]
+fn layer_normal_of_the_load_overrides_the_print_direction_of_the_part() {
+    let solve = |print_up: Option<[f32; 3]>, layer_normal: Option<[f32; 3]>| {
+        let mut post = part("post", post_mesh());
+        post.print_up = print_up;
+        let case = LoadCase {
+            layer_normal,
+            ..load("post", [30.0, 0.0, 0.0], SupportMode::MinZ)
+        };
+        analyze(post, case).report
+    };
+    let lying = solve(Some([0.0, 5.0, 0.0]), None);
+    assert_eq!(lying.layer_normal, [0.0, 1.0, 0.0]);
+    assert_eq!(lying.max_layer_peel_mpa, 0.0);
+    assert!(lying.warnings.is_empty(), "{:?}", lying.warnings);
+
+    let standing = solve(Some([0.0, 5.0, 0.0]), Some([0.0, 0.0, 2.0]));
+    assert_eq!(standing.layer_normal, [0.0, 0.0, 1.0]);
+    assert_close(standing.max_layer_peel_mpa, 18.0, 0.02);
+    assert!(
+        standing.warnings.iter().any(|w| w.contains("delamination")),
+        "{:?}",
+        standing.warnings
+    );
+}
+
+#[test]
+fn unusable_layer_directions_are_errors() {
+    let solve = |print_up: Option<[f32; 3]>, layer_normal: Option<[f32; 3]>| {
+        let mut post = part("post", post_mesh());
+        post.print_up = print_up;
+        let case = LoadCase {
+            layer_normal,
+            ..load("post", [1.0, 0.0, 0.0], SupportMode::MinZ)
+        };
+        analyze_stress(&assembly(vec![post], vec![]), &case).map_err(|e| e.to_string())
+    };
+    for bad in [
+        [0.0; 3],
+        [0.0, 1.0e-7, 0.0],
+        [f32::NAN, 0.0, 1.0],
+        [0.0, f32::INFINITY, 0.0],
+    ] {
+        let error = solve(None, Some(bad)).unwrap_err();
+        assert!(
+            error.contains("layer_normal") && error.contains("'post'"),
+            "{error}"
+        );
+        let error = solve(Some(bad), None).unwrap_err();
+        assert!(
+            error.contains("print_up") && error.contains("'post'"),
+            "{error}"
+        );
+        // The load has precedence, for better or worse.
+        assert!(solve(Some(bad), Some([0.0, 0.0, 1.0])).is_ok());
+        assert!(solve(Some([0.0, 0.0, 1.0]), Some(bad)).is_err());
+    }
+    assert!(solve(None, Some([f32::MAX; 3])).is_ok());
 }
