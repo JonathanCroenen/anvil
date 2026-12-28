@@ -1073,6 +1073,7 @@ async fn analyze_stress_returns_report_and_heatmap_png() {
         "{report}"
     );
     assert!(report["max_deflection_mm"].as_f64().unwrap() > 0.0, "{report}");
+    assert!(report["max_layer_shear_mpa"].as_f64().is_some(), "{report}");
     assert_eq!(images.len(), 1);
     assert_eq!(images[0].size, [640, 320]);
     assert!(saved.is_file());

@@ -1235,7 +1235,7 @@ mod tests {
                 support: anvil_core::SupportMode::BedContact,
                 layer_normal: None,
                 resolution: Default::default(),
-                min_safety_factor: None,
+                min_safety_factor: Some(2.5),
             },
             ghost_parts: vec!["phone".into()],
             hide_parts: vec![],
@@ -1262,6 +1262,7 @@ mod tests {
                 st.stress_results[0].load.support,
                 anvil_core::SupportMode::BedContact
             );
+            assert_eq!(st.stress_results[0].load.min_safety_factor, Some(2.5));
         }
 
         // Unknown ghost_parts / hide_parts are rejected cleanly.

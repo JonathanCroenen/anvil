@@ -1181,6 +1181,23 @@ fn cantilever_deflection_and_euler_buckling_match_theory() {
     let pulled = analyze(col, load("col", [0.0, 0.0, 60.0], SupportMode::MinZ)).report;
     assert_eq!(pulled.buckling_load_n, None);
     assert_eq!(pulled.buckling_safety_factor, None);
+
+    // Rotated transverse beam leaves buckling_load_n == None despite floating-point rotation noise.
+    let angle = 37.0_f32.to_radians();
+    let rot_z = glam::Quat::from_rotation_z(angle);
+    let mut rotated_mesh = beam_mesh();
+    for p in &mut rotated_mesh.positions {
+        *p = (rot_z * glam::Vec3::from(*p)).to_array();
+    }
+    for n in &mut rotated_mesh.normals {
+        *n = (rot_z * glam::Vec3::from(*n)).to_array();
+    }
+    let perp = (rot_z * glam::Vec3::Y * -10.0).to_array();
+    let mut rot_load = load("rot", perp, SupportMode::MinX);
+    rot_load.point_mm = Some((rot_z * glam::Vec3::new(100.0, 0.0, 5.0)).to_array());
+    let rot_rep = analyze(part("rot", rotated_mesh), rot_load).report;
+    assert_eq!(rot_rep.buckling_load_n, None);
+    assert_eq!(rot_rep.buckling_safety_factor, None);
 }
 
 #[test]

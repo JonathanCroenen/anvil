@@ -610,6 +610,21 @@ mod tests {
         assert_eq!(rt_stress.support_source, "fixed_joint:mount");
         assert_eq!(rt_stress.min_safety_factor, Some(2.5));
         assert_eq!(rt_stress.buckling_load_n, None);
+
+        // LoadCase min_safety_factor round-trips and omits null when None.
+        let load_with = LoadCase {
+            part: "arm".into(),
+            force_n: [0.0, 0.0, -5.0],
+            min_safety_factor: Some(2.5),
+            ..LoadCase::default()
+        };
+        let load_json = serde_json::to_string(&load_with).unwrap();
+        let rt_load: LoadCase = serde_json::from_str(&load_json).unwrap();
+        assert_eq!(rt_load.min_safety_factor, Some(2.5));
+        let default_load_json = serde_json::to_string(&LoadCase::default()).unwrap();
+        assert!(!default_load_json.contains("min_safety_factor"));
+        let rt_default_load: LoadCase = serde_json::from_str(&default_load_json).unwrap();
+        assert_eq!(rt_default_load.min_safety_factor, None);
     }
 
     #[test]

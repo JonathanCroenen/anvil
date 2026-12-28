@@ -581,7 +581,7 @@ impl AnvilApp {
                         safety_colors(Safety::of_factor(report.safety_factor, report));
                     let (lsf_fg, lsf_bg) =
                         safety_colors(Safety::of_factor(report.layer_safety_factor, report));
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         status_pill(ui, overall.badge(), ov_fg, ov_bg);
                         status_pill(
                             ui,
@@ -598,6 +598,15 @@ impl AnvilApp {
                             lsf_fg,
                             lsf_bg,
                         );
+                        if let Some(bsf) = report.buckling_safety_factor {
+                            let (b_fg, b_bg) = safety_colors(Safety::of_factor(bsf, report));
+                            status_pill(
+                                ui,
+                                &format!("Buckling SF {}", format_safety_factor(bsf)),
+                                b_fg,
+                                b_bg,
+                            );
+                        }
                     });
                     ui.add_space(4.0);
                     let mut detail = format!(
@@ -607,6 +616,9 @@ impl AnvilApp {
                         report.max_layer_peel_mpa,
                         report.effective_layer_yield_mpa
                     );
+                    if report.max_layer_shear_mpa > 0.01 {
+                        detail.push_str(&format!("  ·  Shear {:.1} MPa", report.max_layer_shear_mpa));
+                    }
                     if let Some(d) = report.max_deflection_mm {
                         detail.push_str(&format!("  ·  Defl {d:.2} mm"));
                     }
