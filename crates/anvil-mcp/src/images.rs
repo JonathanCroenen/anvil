@@ -46,12 +46,29 @@ pub struct RenderedImage {
     pub saved_to: Option<PathBuf>,
 }
 
+/// Tracks which optional fields were explicitly specified on a [`RenderViewsRequest`] so Follow
+/// mode only overwrites those fields in the live GUI window.
+#[derive(Default)]
+struct ViewSyncMask {
+    orthographic: bool,
+    section_plane: bool,
+    explode_factor: bool,
+    show_grid: bool,
+    show_payloads: bool,
+    overhang_heatmap: bool,
+    overhang_angle_deg: bool,
+    hidden_parts: bool,
+    part_opacity: bool,
+    highlight_part: bool,
+}
+
 /// Validated form of a [`RenderViewsRequest`].
 pub struct ViewPlan {
     views: Vec<ViewPreset>,
     as_sheet: bool,
     options: RenderOptions,
     save_to: Option<PathBuf>,
+    sync_mask: ViewSyncMask,
 }
 
 impl ViewPlan {
@@ -89,6 +106,7 @@ impl ViewPlan {
         };
         // What the view has to frame depends on the options.
         let mut plan = Self::with_views(request, vec![ViewPreset::default()])?;
+        plan.validate_parts(assembly)?;
         let options = &plan.options;
         let view = resolve_step_camera_view(
             view,
@@ -101,8 +119,44 @@ impl ViewPlan {
         Ok(plan)
     }
 
+    /// Ensures every part named in `hidden_parts`, `part_opacity`, or `highlight_part` exists in
+    /// `assembly`.
+    pub fn validate_parts(&self, assembly: &Assembly) -> Result<()> {
+        let check = |field: &str, name: &str| -> Result<()> {
+            if assembly.part_by_name(name).is_some() {
+                return Ok(());
+            }
+            let known: Vec<&str> = assembly.parts.iter().map(|p| p.name.as_str()).collect();
+            bail!("{field} names unknown part '{name}' (parts: {known:?})");
+        };
+        for name in &self.options.hidden_parts {
+            check("hidden_parts", name)?;
+        }
+        if let Some(opacities) = &self.options.part_opacity_overrides {
+            for name in opacities.keys() {
+                check("part_opacity", name)?;
+            }
+        }
+        if let Some(name) = &self.options.highlight_part {
+            check("highlight_part", name)?;
+        }
+        Ok(())
+    }
+
     /// Plan that shows `views` with the other settings of `request`.
     fn with_views(request: RenderViewsRequest, views: Vec<ViewPreset>) -> Result<Self> {
+        let sync_mask = ViewSyncMask {
+            orthographic: request.orthographic.is_some(),
+            section_plane: request.section_plane.is_some(),
+            explode_factor: request.explode_factor.is_some(),
+            show_grid: request.show_grid.is_some(),
+            show_payloads: request.show_payloads.is_some(),
+            overhang_heatmap: request.overhang_heatmap.is_some(),
+            overhang_angle_deg: request.overhang_angle_deg.is_some(),
+            hidden_parts: request.hidden_parts.is_some(),
+            part_opacity: request.part_opacity.is_some(),
+            highlight_part: request.highlight_part.is_some(),
+        };
         let as_sheet = views.len() > 1 && request.contact_sheet.unwrap_or(true);
         let grid = Grid::for_count(if as_sheet { views.len() } else { 1 });
         let [width, height] = image_size(request.width, request.height, grid)?;
@@ -145,10 +199,12 @@ impl ViewPlan {
             as_sheet,
             options,
             save_to,
+            sync_mask,
         })
     }
 
-    /// Builds a compact [`BridgeViewSync`] so a GUI window with Follow enabled mirrors this view.
+    /// Builds a compact [`BridgeViewSync`] so a GUI window with Follow enabled mirrors this view
+    /// without clobbering user view toggles that were not explicitly requested.
     pub fn bridge_view_sync(&self, expected_design_hash: Option<String>) -> BridgeViewSync {
         let primary_view = self
             .views
@@ -162,21 +218,30 @@ impl ViewPlan {
                 },
             });
         let (section_enabled, section_axis, section_offset, section_flip) =
-            match self.options.section_plane {
-                Some(plane) => {
-                    let [ax, ay, az] = plane.axis;
-                    let (axis_name, sign) = if ax.abs() >= ay.abs() && ax.abs() >= az.abs() {
-                        ("x", ax.signum())
-                    } else if ay.abs() >= az.abs() {
-                        ("y", ay.signum())
-                    } else {
-                        ("z", az.signum())
-                    };
-                    let flip = sign < 0.0;
-                    let offset = if flip { -plane.offset_mm } else { plane.offset_mm };
-                    (Some(true), Some(axis_name.to_owned()), Some(offset), Some(flip))
+            if self.sync_mask.section_plane {
+                match self.options.section_plane {
+                    Some(plane) => {
+                        let [ax, ay, az] = plane.axis;
+                        let (axis_name, sign) = if ax.abs() >= ay.abs() && ax.abs() >= az.abs() {
+                            ("x", ax.signum())
+                        } else if ay.abs() >= az.abs() {
+                            ("y", ay.signum())
+                        } else {
+                            ("z", az.signum())
+                        };
+                        let flip = sign < 0.0;
+                        let offset = if flip { -plane.offset_mm } else { plane.offset_mm };
+                        (
+                            Some(true),
+                            Some(axis_name.to_owned()),
+                            Some(offset),
+                            Some(flip),
+                        )
+                    }
+                    None => (Some(false), None, None, None),
                 }
-                None => (Some(false), None, None, None),
+            } else {
+                (None, None, None, None)
             };
         BridgeViewSync {
             mode: Some(
@@ -188,25 +253,43 @@ impl ViewPlan {
                 .to_owned(),
             ),
             view: primary_view,
-            orthographic: Some(self.options.orthographic),
+            orthographic: self.sync_mask.orthographic.then_some(self.options.orthographic),
             section_enabled,
             section_axis,
             section_offset,
             section_flip,
-            explode_factor: Some(self.options.explode_factor),
-            show_grid: Some(self.options.show_grid),
-            show_payloads: Some(self.options.show_payloads),
-            overhang_heatmap: Some(self.options.overhang_heatmap),
-            overhang_angle_deg: Some(self.options.overhang_angle_deg),
+            explode_factor: self
+                .sync_mask
+                .explode_factor
+                .then_some(self.options.explode_factor),
+            show_grid: self.sync_mask.show_grid.then_some(self.options.show_grid),
+            show_payloads: self
+                .sync_mask
+                .show_payloads
+                .then_some(self.options.show_payloads),
+            overhang_heatmap: self
+                .sync_mask
+                .overhang_heatmap
+                .then_some(self.options.overhang_heatmap),
+            overhang_angle_deg: self
+                .sync_mask
+                .overhang_angle_deg
+                .then_some(self.options.overhang_angle_deg),
             auto_orient: None,
-            hidden_parts: Some(self.options.hidden_parts.iter().cloned().collect()),
-            part_opacity: Some(
+            hidden_parts: self
+                .sync_mask
+                .hidden_parts
+                .then(|| self.options.hidden_parts.iter().cloned().collect()),
+            part_opacity: self.sync_mask.part_opacity.then(|| {
                 self.options
                     .part_opacity_overrides
                     .clone()
-                    .unwrap_or_default(),
-            ),
-            highlight_part: Some(self.options.highlight_part.clone()),
+                    .unwrap_or_default()
+            }),
+            highlight_part: self
+                .sync_mask
+                .highlight_part
+                .then(|| self.options.highlight_part.clone()),
             build_step: None,
             expected_design_hash,
         }
@@ -301,7 +384,7 @@ pub fn overhang_heatmap(
         Some(poses) => posed(assembly, poses),
         None if assembly.printable_parts().count() > 1 => posed(
             assembly,
-            &anvil_core::compute_print_layout_poses(assembly, false, DEFAULT_PRINT_SPACING_MM),
+            &anvil_core::compute_flat_pack_poses(assembly, false, DEFAULT_PRINT_SPACING_MM),
         ),
         None => assembly.clone(),
     };
@@ -376,21 +459,22 @@ impl StressHeatmapPlan {
         };
         let show_payloads =
             is_payload(part_name) || ghost_parts.iter().any(|name| is_payload(name));
-        let auto_ghost = ghost_parts.is_empty() && hide_parts.is_empty();
+        let auto_ghost = ghost_parts.is_empty();
+        let mut hidden_parts = BTreeSet::new();
         let mut opacities = BTreeMap::new();
         for part in &assembly.parts {
-            let alpha = if part.name == part_name {
-                1.0
+            if part.name == part_name {
+                opacities.insert(part.name.clone(), 1.0);
             } else if hide_parts.iter().any(|name| name == &part.name) {
-                0.0
+                hidden_parts.insert(part.name.clone());
+                opacities.insert(part.name.clone(), 0.0);
             } else if ghost_parts.iter().any(|name| name == &part.name) {
-                0.16
+                opacities.insert(part.name.clone(), 0.16);
             } else if auto_ghost {
-                0.18
+                opacities.insert(part.name.clone(), 0.18);
             } else {
-                1.0
-            };
-            opacities.insert(part.name.clone(), alpha);
+                opacities.insert(part.name.clone(), 1.0);
+            }
         }
         let legend_height = STRESS_LEGEND_HEIGHT.min(self.size[1].saturating_sub(32));
         let sheet_size = [self.size[0], self.size[1] - legend_height];
@@ -398,6 +482,7 @@ impl StressHeatmapPlan {
         let options = RenderOptions {
             orthographic: self.orthographic,
             show_payloads,
+            hidden_parts,
             part_opacity_overrides: Some(opacities),
             stress_heatmap: Some(BTreeMap::from([(
                 part_name.to_string(),
