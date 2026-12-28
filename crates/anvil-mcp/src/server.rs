@@ -518,11 +518,12 @@ impl AnvilMcpServer {
     /// Evaluates a script and makes it the current design.
     #[tool(
         description = "Evaluate a complete CAD script and make it the current design. Returns its \
-                       parameters, parts with size, mass and watertightness, joints, tests and \
-                       `stress_cases` (for run_simulation and analyze_stress). If the script \
-                       fails, the error names the script line and the previous design stays \
-                       loaded. The design also appears in the Anvil window when one is open \
-                       (`bridge_synced`).",
+                       parameters, parts with size, mass and watertightness, joints, tests, \
+                       `stress_cases` (for run_simulation and analyze_stress), and any \
+                       `console.log()` lines emitted by the script as `console` (capped at 20 \
+                       lines / 2048 bytes per line). If the script fails, the error names the \
+                       script line and the previous design stays loaded. The design also appears \
+                       in the Anvil window when one is open (`bridge_synced`).",
         annotations(
             title = "Set script",
             destructive_hint = true,
@@ -955,7 +956,7 @@ impl AnvilMcpServer {
                 }
                 let staged = design.evaluate_for_case_params(&merged).await?;
                 let scene = find_scene(&staged.assembly, name).with_context(|| {
-                    if req_params.is_some() {
+                    if req_params.as_ref().is_some_and(|p| !p.is_empty()) {
                         format!(
                             "the script no longer declares scene '{name}' once the requested params apply"
                         )
@@ -967,11 +968,12 @@ impl AnvilMcpServer {
                 (plan, Some(staged))
             }
             None => {
+                let plan = ViewPlan::new(request)?;
                 let staged = match &req_params {
                     Some(params) => Some(design.evaluate_for_case_params(params).await?),
                     None => None,
                 };
-                (ViewPlan::new(request)?, staged)
+                (plan, staged)
             }
         };
         let params_changed = staged.as_ref().is_some_and(|staged| staged.params_changed);
@@ -1175,11 +1177,12 @@ impl AnvilMcpServer {
                        motors, gears and joints. Reports `status` (`passed`, `failed`, or \
                        `completed` when no explicit `expect`/`check` assertions are declared), \
                        world and local per-part motion telemetry, `force_sweep` entries, \
-                       `pair_clearances`, `clearance_snapshots`, `resolved` (actual built \
-                       colliders, ignored contacts, default motor limits, sweep push and ground \
-                       Z), `failures`, `warnings`, and interference events between moving parts. \
-                       `override_test` also supports `allow_overlap`, `clearance_samples`, and a \
-                       JS `check` function string such as `\"(res, params) => ...\"` or \
+                       `interference_by_pair`, `pair_clearances`, `clearance_snapshots`, \
+                       `resolved` (actual built colliders, ignored contacts, default motor \
+                       limits, sweep push, ground Z and `gravity_mps2`), `failures`, `warnings`, \
+                       and interference events between moving parts. `override_test` also \
+                       supports `allow_overlap`, `clearance_samples`, `gravity_mps2`, and a JS \
+                       `check` function string such as `\"(res, params) => ...\"` or \
                        `\"check(res, params) { ... }\"`. Attaches an image of evenly spaced \
                        moments. `timeout_s` limits computing time (default 30 s). A test with \
                        `params` runs on a rebuilt copy (`params_applied`), leaving the current \

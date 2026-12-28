@@ -98,9 +98,11 @@ pub fn simulation(result: &SimResult) -> Map<String, Value> {
                 agg.count += 1;
                 agg.first_time_s = agg.first_time_s.min(ev.time_s);
                 agg.last_time_s = agg.last_time_s.max(ev.time_s);
-                let better = ev.signed_distance_mm < agg.min_signed_distance_mm
-                    || (ev.signed_distance_mm == agg.min_signed_distance_mm
-                        && ev.time_s < agg.worst_time_s);
+                let better = ev
+                    .signed_distance_mm
+                    .total_cmp(&agg.min_signed_distance_mm)
+                    .then_with(|| ev.time_s.total_cmp(&agg.worst_time_s))
+                    .is_lt();
                 if better {
                     agg.min_signed_distance_mm = ev.signed_distance_mm;
                     agg.worst_time_s = ev.time_s;
@@ -435,9 +437,15 @@ mod tests {
             })
             .collect();
         events.push(InterferenceEvent {
-            time_s: 1.2,
+            time_s: 1.5,
             part_a: "c".into(),
             part_b: "d".into(),
+            signed_distance_mm: -0.2,
+        });
+        events.push(InterferenceEvent {
+            time_s: 1.2,
+            part_a: "d".into(),
+            part_b: "c".into(),
             signed_distance_mm: -0.2,
         });
         let result = SimResult {
@@ -462,17 +470,32 @@ mod tests {
         let listed = summary["interference_events"].as_array().unwrap();
         assert_eq!(listed.len(), MAX_EVENTS);
         assert!(
-            listed.iter().any(|e| e["part_a"] == "c" && e["part_b"] == "d"),
+            listed.iter().any(|e| {
+                (e["part_a"] == "c" && e["part_b"] == "d")
+                    || (e["part_a"] == "d" && e["part_b"] == "c")
+            }),
             "second pair must not be crowded out: {listed:?}"
         );
         let by_pair = summary["interference_by_pair"].as_array().unwrap();
         assert_eq!(by_pair.len(), 2);
-        // Canonical ordering ("a", "b") sorted worst-first.
+        // Canonical ordering ("a", "b") sorted worst-first with earliest-time tie-break.
         assert_eq!(by_pair[0]["part_a"], "a");
         assert_eq!(by_pair[0]["part_b"], "b");
         assert_eq!(by_pair[0]["count"], 30);
+        assert_eq!(by_pair[0]["first_time_s"], json!(0.0));
+        assert_eq!(by_pair[0]["worst_time_s"], json!(29.0_f32 * 0.1));
+        assert_eq!(by_pair[0]["last_time_s"], json!(29.0_f32 * 0.1));
         assert_eq!(by_pair[1]["part_a"], "c");
         assert_eq!(by_pair[1]["part_b"], "d");
-        assert_eq!(by_pair[1]["count"], 1);
+        assert_eq!(by_pair[1]["count"], 2);
+        assert_eq!(by_pair[1]["first_time_s"], json!(1.2_f32));
+        assert_eq!(by_pair[1]["worst_time_s"], json!(1.2_f32));
+        assert_eq!(by_pair[1]["last_time_s"], json!(1.5_f32));
+
+        let empty = simulation(&SimResult {
+            interference_events: Vec::new(),
+            ..result
+        });
+        assert_eq!(empty["interference_by_pair"], json!([]));
     }
 }

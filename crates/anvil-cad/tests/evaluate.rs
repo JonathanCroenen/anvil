@@ -2047,6 +2047,9 @@ fn custom_materials_joint_springs_gravity_colliders_console_and_multipart_import
           .part("alloy", box(10, 10, 10).translate(30, 0, 0), {
             material: { base: "Aluminum", name: "6061-T6" },
           })
+          .part("standalone_mat", box(10, 10, 10).translate(30, 30, 0), {
+            material: { density_g_cm3: 1.5, friction: 0.7 },
+          })
           .part("rack_part", rackWithBoss.translate(0, 30, 0))
           .part("sliced_gear", slicedGear.translate(60, 0, 0))
           .part("cut_convex", cutConvex.translate(60, 30, 0))
@@ -2083,6 +2086,13 @@ fn custom_materials_joint_springs_gravity_colliders_console_and_multipart_import
     assert_eq!(alloy.material.name, "6061-T6");
     assert!((alloy.material.yield_strength_mpa() - 270.0).abs() < 1e-4);
     assert!((alloy.material.layer_yield_strength_mpa() - 270.0).abs() < 1e-4);
+
+    // Standalone custom material without base defaults name to "Custom" and inherits PLA yield/ratio.
+    let standalone = asm.part_by_name("standalone_mat").unwrap();
+    assert_eq!(standalone.material.name, "Custom");
+    assert!((standalone.material.density_g_cm3 - 1.5).abs() < 1e-4);
+    assert!((standalone.material.yield_strength_mpa() - 50.0).abs() < 1e-4);
+    assert!((standalone.material.layer_yield_strength_mpa() - 22.5).abs() < 1e-4);
 
     // Rack base-bar hole & backing union keep compound_convex; intersect drops gear meta & keeps convex.
     assert_eq!(
@@ -2163,7 +2173,7 @@ fn custom_materials_joint_springs_gravity_colliders_console_and_multipart_import
         ),
     ]);
 
-    // Multi-part 3MF export -> import3mfParts with scale + duplicate-name disambiguation.
+    // Multi-part 3MF export -> import3mfParts with scale, plus STL scale/weld options & duplicate 3MF names.
     let dir = std::env::temp_dir().join(format!("anvil_cad_t4_3mf_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let threemf_path = dir.join("multi.3mf");
@@ -2176,22 +2186,48 @@ fn custom_materials_joint_springs_gravity_colliders_console_and_multipart_import
     );
     let bytes = anvil_core::export_threemf_bytes(&src_asm, false).unwrap();
     std::fs::write(&threemf_path, bytes).unwrap();
+    let stl_path = dir.join("block.stl");
+    let stl_bytes = anvil_core::export_stl_bytes(&eval(r#"assembly("s").part("b", box(10, 10, 10));"#), false).unwrap();
+    std::fs::write(&stl_path, stl_bytes).unwrap();
     let script = format!(
         r#"
         const items = import3mfParts({path:?}, {{ scale: 2.0, weld_tol_mm: 1e-4 }});
         if (items.length !== 2) throw new Error("expected 2 parts, got " + items.length);
+        const scaledStl = importStl({stl:?}, {{ scale: 2.0, weld_tol_mm: 1e-4 }});
         const a = assembly("reimported");
         for (const item of items) a.part(item.name, item.solid);
+        a.part("stl_part", scaledStl.translate(0, 40, 0));
         a;
         "#,
-        path = threemf_path.to_string_lossy()
+        path = threemf_path.to_string_lossy(),
+        stl = stl_path.to_string_lossy()
     );
     let reimported = eval(&script);
-    assert_eq!(reimported.parts.len(), 2);
+    assert_eq!(reimported.parts.len(), 3);
     assert_eq!(reimported.parts[0].name, "block_a");
     assert_eq!(reimported.parts[1].name, "block_b");
     assert!((reimported.parts[0].stats.size_mm[0] - 20.0).abs() < 0.1);
     // Transform offset (20 mm) also scaled by 2.0 -> 40 mm.
     assert!((reimported.parts[1].stats.bounds_mm.min[0] - 40.0).abs() < 0.1);
+    assert!((reimported.parts[2].stats.size_mm[0] - 20.0).abs() < 0.1);
+
+    // Duplicate object names in a 3MF archive are disambiguated with _2, _3.
+    let dup_path = dir.join("dup.3mf");
+    let mut dup_src = src_asm.clone();
+    dup_src.parts[1].name = "block_a".into();
+    let dup_bytes = anvil_core::export_threemf_bytes(&dup_src, false).unwrap();
+    std::fs::write(&dup_path, dup_bytes).unwrap();
+    let dup_script = format!(
+        r#"
+        const items = import3mfParts({path:?});
+        const a = assembly("dups");
+        for (const item of items) a.part(item.name, item.solid);
+        a;
+        "#,
+        path = dup_path.to_string_lossy()
+    );
+    let dup_asm = eval(&dup_script);
+    assert_eq!(dup_asm.parts[0].name, "block_a");
+    assert_eq!(dup_asm.parts[1].name, "block_a_2");
     let _ = std::fs::remove_dir_all(&dir);
 }

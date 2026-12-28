@@ -662,16 +662,21 @@ mod tests {
         assert_eq!(rt_joint.rest_pos, Some(0.25));
         assert_eq!(rt_joint.friction, Some(0.1));
 
-        // PhysicsSceneDef gravity_mps2 forwards into SimTestDef and has_gravity reflects it.
+        // PhysicsSceneDef & SimTestDef gravity_mps2 serde round-trip and to_sim_test forwarding.
         let scene = PhysicsSceneDef {
             name: "wall".into(),
             gravity: true,
             gravity_mps2: Some([0.0, -9.81, 0.0]),
             ..PhysicsSceneDef::default()
         };
-        let test = scene.to_sim_test();
-        assert_eq!(test.gravity_mps2, Some([0.0, -9.81, 0.0]));
-        assert!(test.has_gravity());
+        let rt_scene: PhysicsSceneDef =
+            serde_json::from_str(&serde_json::to_string(&scene).unwrap()).unwrap();
+        assert_eq!(rt_scene.gravity_mps2, Some([0.0, -9.81, 0.0]));
+        let test = rt_scene.to_sim_test();
+        let rt_test: SimTestDef =
+            serde_json::from_str(&serde_json::to_string(&test).unwrap()).unwrap();
+        assert_eq!(rt_test.gravity_mps2, Some([0.0, -9.81, 0.0]));
+        assert!(rt_test.has_gravity());
         let zero_vec_test = SimTestDef {
             gravity: true,
             gravity_mps2: Some([0.0, 0.0, 0.0]),

@@ -2484,6 +2484,21 @@ assembly("t4_mcp")
     assert_eq!(printed["params_applied"]["len"], json!(100.0));
     assert_eq!(printed["bridge_synced"], json!(false));
 
+    let (standalone_rendered, standalone_imgs) = unpack(
+        server
+            .render_views(Parameters(RenderViewsRequest {
+                views: Some(vec!["iso".into()]),
+                params: Some(ParamOverrides::from([("len".into(), 60.0)])),
+                width: Some(256),
+                height: Some(192),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(standalone_imgs.len(), 1);
+    assert_eq!(standalone_rendered["params_applied"]["len"], json!(60.0));
+    assert_eq!(standalone_rendered["bridge_synced"], json!(false));
+
     let (scene_rendered, scene_imgs) = unpack(
         server
             .render_views(Parameters(RenderViewsRequest {
@@ -2512,7 +2527,8 @@ assembly("t4_mcp")
     assert_eq!(exported["params_applied"]["len"], json!(100.0));
     assert!(stl_out.is_file());
 
-    // get_build_guide supports steps selector (in caller order) and validates invalid steps even when render_steps=false.
+    // get_build_guide supports steps selector (in caller order) while keeping full steps/markdown,
+    // and validates invalid steps even when render_steps=false or on a 0-step payload-only design.
     let (guide, guide_imgs) = unpack(
         server
             .get_build_guide(Parameters(GetBuildGuideRequest {
@@ -2526,10 +2542,12 @@ assembly("t4_mcp")
     );
     assert_eq!(guide_imgs.len(), 1);
     assert_eq!(guide["steps_image"]["steps_shown"], json!([3, 1]));
+    assert_eq!(guide["steps"].as_array().unwrap().len(), 3);
+    assert!(guide["markdown"].as_str().unwrap().contains("mid"));
     assert_eq!(guide["params_applied"]["len"], json!(70.0));
     assert_eq!(guide["bridge_synced"], json!(false));
 
-    for bad_steps in [vec![], vec![0], vec![1, 1], vec![4]] {
+    for bad_steps in [vec![], vec![0], vec![1, 1], vec![4], vec![1, 2, 3, 4, 5, 6, 7, 8, 9]] {
         let err = error(
             server
                 .get_build_guide(Parameters(GetBuildGuideRequest {
@@ -2541,4 +2559,16 @@ assembly("t4_mcp")
         );
         assert!(err.contains("step"), "{err}");
     }
+
+    let payload_only = loaded(r#"assembly("p").payload("phone", props.phone(), { mass_g: 200 });"#).await;
+    let empty_err = error(
+        payload_only
+            .get_build_guide(Parameters(GetBuildGuideRequest {
+                steps: Some(vec![1]),
+                render_steps: Some(false),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert!(empty_err.contains("out of range"), "{empty_err}");
 }

@@ -1632,7 +1632,15 @@ mod tests {
         assert!(notch.collider_hint.is_none());
         assert!(a.subtract_all(std::slice::from_ref(&a)).bounds().is_err());
 
-        // Exceeding MAX_COLLIDER_HULLS drops CompoundConvex cleanly.
+        // Unions above 512 hulls up to MAX_COLLIDER_HULLS keep CompoundConvex; exceeding drops it.
+        let mut medium = Solid::cuboid(10.0, 10.0, 10.0, false).unwrap();
+        medium.collider_hint = Some(ColliderHint::CompoundConvex(vec![vec![[0.0; 3]]; 600]));
+        let kept = Solid::union_all(&[medium, Solid::cuboid(2.0, 2.0, 2.0, false).unwrap()]);
+        assert!(matches!(
+            kept.collider_hint,
+            Some(ColliderHint::CompoundConvex(ref hulls)) if hulls.len() == 601
+        ));
+
         let mut big = Solid::cuboid(10.0, 10.0, 10.0, false).unwrap();
         big.collider_hint = Some(ColliderHint::CompoundConvex(vec![
             vec![[0.0; 3]];

@@ -1,9 +1,10 @@
 # Anvil CAD scripting reference
 
 Scripts are plain JavaScript (ES2023, strict mode, no module imports, no network access, no
-async; local STL/3MF meshes may be read via `importStl()` and `import3mf()` when file imports are
-enabled). A script reads its parameters with `param()`, builds solids, and ends with one
-`assembly()` chain. `console.log()` output is shown when the script fails.
+async; local STL/3MF meshes may be read via `importStl()`, `import3mf()`, and `import3mfParts()`
+when file imports are enabled). A script reads its parameters with `param()`, builds solids, and
+ends with one `assembly()` chain. `console.log()` lines (up to 20 lines, 2048 bytes per line) are
+captured on success as `console` and also shown when the script fails.
 
 ## Conventions
 
