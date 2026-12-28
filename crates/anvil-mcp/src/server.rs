@@ -1239,8 +1239,10 @@ impl AnvilMcpServer {
     /// Writes the design to a mesh file.
     #[tool(
         description = "Export the current design for slicing, as .3mf (keeps parts, names and \
-                       colors) or .stl (one merged mesh). Use `layout: \"print\"` to drop all \
-                       parts flat onto Z = 0 and pack them side-by-side. An existing file is \
+                       colors) or .stl (one merged mesh). Use `layout: \"print\"` to orient \
+                       printable parts onto Z = 0 (honouring `print_up`, auto-orienting by \
+                       default for `overhang_angle_deg` and `bed_size_mm`) and pack them \
+                       side-by-side, returning `packed_bounds_mm`. An existing file is \
                        overwritten.",
         annotations(
             title = "Export model",

@@ -679,6 +679,6 @@ fn object_returns_reject_unknown_keys_after_checking_passed() {
         "(res) => ({ passed: true, extra: 1 })",
         &["unknown key", "\"extra\"", "passed, message, messages"],
     );
-    // Strict proxy on `res` still fires on `passed` before key inspection.
+    // Strict proxy on `res` fires on `passed` before key inspection.
     assert_error("(res) => res", &["res has no property \"passed\""]);
 }

@@ -618,4 +618,38 @@ fn unsupported_joint_limits_and_spherical_motors_emit_warnings_once() {
     assert!(result.warnings.iter().any(|w| w.contains("socket") && w.contains("limits")));
     assert!(result.warnings.iter().any(|w| w.contains("socket") && w.contains("motor_velocity")));
     assert_eq!(seen_in_check.borrow().len(), 3);
+
+    // A train-driven revolute joint enforces wide limits via the drivetrain, so it emits no warning.
+    let mut base2 = part("base", box_mesh([-30.0, -30.0, 0.0], [30.0, 30.0, 5.0]));
+    base2.fixed = true;
+    let g1 = part("g1", box_mesh([-5.0, -5.0, 8.0], [5.0, 5.0, 14.0]));
+    let g2 = part("g2", box_mesh([15.0, -5.0, 8.0], [25.0, 5.0, 14.0]));
+    let mut j1 = joint("shaft_a", JointKind::Revolute, "base", "g1");
+    j1.anchor = [0.0, 0.0, 11.0];
+    j1.axis = [0.0, 0.0, 1.0];
+    j1.limits = Some([-4.0, 4.0]);
+    j1.motor_velocity = Some(2.0);
+    let mut j2 = joint("shaft_b", JointKind::Revolute, "base", "g2");
+    j2.anchor = [20.0, 0.0, 11.0];
+    j2.axis = [0.0, 0.0, 1.0];
+    let mut gear = joint("mesh", JointKind::Gear, "g1", "g2");
+    gear.anchor = [10.0, 0.0, 11.0];
+    gear.axis = [0.0, 0.0, 1.0];
+    gear.gear_ratio = Some(-1.0);
+    let geared = assembly(vec![base2, g1, g2], vec![j1, j2, gear]);
+    let geared_res = run_simulation(
+        &geared,
+        None,
+        Some(SimTestDef {
+            duration_s: 0.2,
+            check_interference: false,
+            ..mechanism_test()
+        }),
+    )
+    .unwrap();
+    assert!(
+        !geared_res.warnings.iter().any(|w| w.contains("±π")),
+        "train-driven joint enforces wide limits and should not warn: {:?}",
+        geared_res.warnings
+    );
 }

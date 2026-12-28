@@ -640,7 +640,7 @@ fn unfollowed_agent_push_keeps_the_script_case_selected() {
 }
 
 #[test]
-fn curated_runs_keep_their_layer_normal_and_custom_runs_do_not_inherit_it() {
+fn curated_runs_and_custom_runs_share_visible_layer_normal_until_cleared() {
     let mut gui = in_stress(STAGED_BEAM_JS);
     let inputs = |gui: &Gui| gui.app.stress_run.as_ref().unwrap().inputs.clone();
     for (idx, y) in [(0, -0.6), (1, 0.6)] {
@@ -669,12 +669,33 @@ fn curated_runs_keep_their_layer_normal_and_custom_runs_do_not_inherit_it() {
         assert_run(&gui, "Custom: beam (5.0 N)", 120.0);
     }
 
-    // Clearing Layer up reverts custom runs to the part's own print_up (+Z default).
-    gui.app.stress_layer_normal = None;
+    // Clicking the Auto button on the Layer up row clears Layer up back to print_up (+Z default).
+    let texts = gui.texts();
+    let layer_y = texts
+        .iter()
+        .find(|(text, ..)| text == "Layer up")
+        .unwrap()
+        .2
+        .y;
+    let layer_auto = texts
+        .iter()
+        .filter(|(text, ..)| text == "Auto")
+        .min_by(|a, b| (a.2.y - layer_y).abs().total_cmp(&(b.2.y - layer_y).abs()))
+        .unwrap()
+        .2;
+    gui.click_at(layer_auto);
+    assert_eq!(gui.app.stress_layer_normal, None);
     gui.click_text("Analyze Stress");
     assert_eq!(inputs(&gui).layer_normal, None);
     let report = &gui.app.stress_run.as_ref().unwrap().analysis.report;
     assert_eq!(report.layer_normal, [0.0, 0.0, 1.0]);
+    assert_run(&gui, "Custom: beam (5.0 N)", 120.0);
+
+    // Incoming agent stress results preserve a custom run when Follow is off.
+    gui.app.follow_mcp = false;
+    push_stress(&gui, "agent_check", "beam");
+    gui.frame();
+    assert!(gui.app.stress_is_custom);
     assert_run(&gui, "Custom: beam (5.0 N)", 120.0);
 
     // It is still shown on that geometry after a visit to another mode.
@@ -694,11 +715,11 @@ assembly("bare").part("post", box(10, 10, h));
     assert!(gui.app.curated_stress_items().is_empty());
     assert!(gui.app.stress_run.is_none());
     assert!(gui.app.render_options.stress_heatmap.is_none());
-    gui.app.drawer_open = true;
+    assert!(gui.app.drawer_open);
     gui.frame();
-    assert!(gui.shows_text("No prepared `.stress()` cases"));
+    assert!(gui.shows_text("No prepared .stress() cases"));
 
-    // Running a custom load persists across parameter edits instead of being wiped.
+    // A custom load persists and recomputes across parameter edits.
     gui.app.stress_force_n = [0.0, -15.0, 0.0];
     gui.click_text("Analyze Stress");
     assert!(gui.app.stress_is_custom);

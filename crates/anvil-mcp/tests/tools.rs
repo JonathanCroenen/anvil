@@ -2238,11 +2238,17 @@ assembly("enclosed")
         "hiding outer shell should frame closely on the stressed part"
     );
 
-    // export_model honours custom bed_size_mm / overhang_angle_deg and reports exact packed_bounds_mm
-    // without double-rotating `print_up` when include_payloads is true.
-    let path = output_path("enclosed_print.stl");
+    // export_model honours print_up without double-rotation when include_payloads is true,
+    // rejects invalid bed_size_mm/overhang_angle_deg, and reports exact packed_bounds_mm.
+    let flat_script = r#"
+assembly("flat_print_up")
+  .part("bar", box(10, 10, 40).translate(-5, -5, 0), { print_up: [1, 0, 0] })
+  .payload("chip", box(8, 8, 4).translate(0, 20, 0));
+"#;
+    let flat_server = loaded(flat_script).await;
+    let path = output_path("flat_print_up.stl");
     let res = json(
-        server
+        flat_server
             .export_model(Parameters(ExportModelRequest {
                 path: path.to_str().unwrap().into(),
                 format: Some(ExportFormat::Stl),
@@ -2259,10 +2265,27 @@ assembly("enclosed")
     let packed = &res["packed_bounds_mm"];
     let [[min_x, max_x], [min_y, max_y], [min_z, max_z]] =
         stl_extents(&std::fs::read(&path).unwrap());
+    assert!(min_z.abs() < 1e-2, "expected min_z=0, got {min_z}");
+    assert!(
+        (max_z - 10.0).abs() < 0.2,
+        "expected bar laid flat via print_up to height 10 mm (not 40 mm), got {max_z}"
+    );
     assert!((packed["min"][0].as_f64().unwrap() - f64::from(min_x)).abs() < 0.05);
     assert!((packed["max"][0].as_f64().unwrap() - f64::from(max_x)).abs() < 0.05);
     assert!((packed["min"][1].as_f64().unwrap() - f64::from(min_y)).abs() < 0.05);
     assert!((packed["max"][1].as_f64().unwrap() - f64::from(max_y)).abs() < 0.05);
     assert!((packed["min"][2].as_f64().unwrap() - f64::from(min_z)).abs() < 0.05);
     assert!((packed["max"][2].as_f64().unwrap() - f64::from(max_z)).abs() < 0.05);
+
+    let bad_bed = error(
+        flat_server
+            .export_model(Parameters(ExportModelRequest {
+                path: output_path("bad_bed.stl").to_str().unwrap().into(),
+                layout: Some(ExportLayout::Print),
+                bed_size_mm: Some([0.0, 220.0, 220.0]),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert!(bad_bed.contains("bed_size_mm"), "{bad_bed}");
 }

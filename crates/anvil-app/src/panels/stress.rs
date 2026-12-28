@@ -80,7 +80,7 @@ impl AnvilApp {
                     studio_card(ui, |ui| {
                         ui.label(
                             RichText::new(
-                                "No prepared `.stress()` cases — configure a custom load below and click Analyze Stress.",
+                                "No prepared .stress() cases — configure a custom load below and click Analyze Stress.",
                             )
                             .small()
                             .color(TEXT_MUTED),

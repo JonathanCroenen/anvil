@@ -64,6 +64,7 @@ fn a_grabbed_part_follows_the_pointer_while_the_camera_stays() {
 
         let grab = gui.app.active_grab.clone().expect("the block is held");
         assert_eq!(grab.part, "block");
+        assert_eq!(grab.stiffness_n_per_m(), 140.0);
         // It is held where the button went down, not where the pointer is by now.
         assert!(
             near(grab.local_anchor.to_array(), ON_BLOCK.to_array()),
@@ -253,4 +254,17 @@ fn a_grab_ends_with_its_simulation() {
         gui.frame();
         assert!(gui.app.active_grab.is_none() && !gui.app.live_playing);
     }
+}
+
+#[test]
+fn grab_stiffness_scales_with_part_mass() {
+    let mut heavy = grabbing(r#"assembly("h").part("weight", box(40, 40, 40), { mass_g: 2000 });"#);
+    let from = on_screen(&mut heavy, "weight", Vec3::new(20.0, 20.0, 40.0));
+    start_drag(&mut heavy, from, egui::vec2(0.0, -40.0));
+    let grab = heavy.app.active_grab.as_ref().expect("heavy block held");
+    assert!(
+        (grab.stiffness_n_per_m() - 1600.0).abs() < 1e-2,
+        "expected 2 kg part stiffness ~1600 N/m, got {}",
+        grab.stiffness_n_per_m()
+    );
 }

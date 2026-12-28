@@ -354,7 +354,7 @@ pub struct ExportArgs {
     /// Include non-printable payload parts in the exported file.
     #[arg(long)]
     pub include_payloads: bool,
-    /// Keep modeled orientations (honouring `print_up`) instead of auto-orienting parts in `print` layout.
+    /// Disable overhang-based auto-orientation in `print` layout (still honours declared `print_up`).
     #[arg(long)]
     pub no_auto_orient: bool,
     /// Printer build volume `X,Y,Z` in mm used for `print` layout auto-orientation and bed packing.
@@ -1559,7 +1559,7 @@ mod tests {
 
         let stl_path = dir.join("gears.stl");
         run_export(&ExportArgs {
-            file,
+            file: file.clone(),
             out: stl_path.clone(),
             format: Some(CliExportFormat::Stl),
             layout: CliExportLayout::Assembled,
@@ -1572,6 +1572,54 @@ mod tests {
         })
         .expect("export gears STL");
         assert!(std::fs::metadata(&stl_path).unwrap().len() > 84);
+
+        // Print-layout CLI export honours `print_up` and parses `--no-auto-orient`, `--bed`, `--overhang`.
+        let bar_js = dir.join("bar.js");
+        std::fs::write(
+            &bar_js,
+            r#"assembly("bar").part("post", box(10, 10, 50), { print_up: [1, 0, 0] });"#,
+        )
+        .unwrap();
+        let print_stl = dir.join("bar_print.stl");
+        let parsed = Cli::try_parse_from([
+            "anvil",
+            "export",
+            bar_js.to_str().unwrap(),
+            "--layout",
+            "print",
+            "--no-auto-orient",
+            "--bed",
+            "180,180,180",
+            "--overhang",
+            "50",
+            "--out",
+            print_stl.to_str().unwrap(),
+        ])
+        .unwrap();
+        let Some(Commands::Export(export_args)) = parsed.command else {
+            panic!("expected Export command");
+        };
+        assert!(export_args.no_auto_orient);
+        assert_eq!(export_args.bed, [180.0; 3]);
+        assert_eq!(export_args.overhang, 50.0);
+        run_export(&export_args).expect("print layout export");
+        let bytes = std::fs::read(&print_stl).unwrap();
+        let tris = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize;
+        let mut max_z = f32::NEG_INFINITY;
+        let mut min_z = f32::INFINITY;
+        for t in 0..tris {
+            for v in 0..3 {
+                let off = 84 + t * 50 + 12 + v * 12 + 8;
+                let z = f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+                min_z = min_z.min(z);
+                max_z = max_z.max(z);
+            }
+        }
+        assert!(min_z.abs() < 1e-2, "expected min_z=0, got {min_z}");
+        assert!(
+            (max_z - 10.0).abs() < 0.2,
+            "expected print_up bar laid flat to 10 mm height, got {max_z}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

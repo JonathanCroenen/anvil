@@ -57,8 +57,9 @@ guides and export them. The server holds one design at a time, and every tool wo
    visual assembly sheet. Set `step_progress` (0 to 1, e.g. 0.5) to see the parts on their way in,
    with dashed lines to where they seat.
 7. `export_model` writes `.3mf` (separate named, colored parts) or `.stl` (one merged mesh). Pass
-   `layout: "print"` (with optional `part_spacing_mm` and `auto_orient`, default `true`) to
-   auto-orient printable parts flat onto `Z = 0` and pack them side-by-side for direct slicing.
+   `layout: "print"` (with optional `part_spacing_mm`, `auto_orient` default `true`, `bed_size_mm`,
+   and `overhang_angle_deg`) to orient printable parts onto `Z = 0` (honouring `print_up`) and pack
+   them side-by-side for direct slicing, reporting `packed_bounds_mm`.
 
 Declare every dimension worth tuning with `param()`. `update_params` then changes it without
 resending the script.

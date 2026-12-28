@@ -331,7 +331,7 @@ fn shelf_pack(
 /// shelf-packed onto `Z = 0`. When `auto_orient` is `true`, printable parts are oriented onto
 /// their best print face for `overhang_angle_deg` and packed onto `bed_xy`; if `include_payloads`
 /// is also `true`, printable parts keep their chosen orientations and are packed together with
-/// payloads without re-applying `print_up`.
+/// payloads via flat-pack so those rotations are preserved.
 pub fn compute_print_export_poses(
     assembly: &Assembly,
     auto_orient: bool,

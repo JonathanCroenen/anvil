@@ -632,11 +632,11 @@ fn joint_setup_warnings(
     train: Option<&Drivetrain>,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
-    for link in &topology.links {
+    for (link_idx, link) in topology.links.iter().enumerate() {
         let def = &joints[link.joint];
         match link.kind {
             JointKind::Revolute => {
-                let driven_by_train = train.is_some_and(|t| t.drives(link.child));
+                let driven_by_train = train.is_some_and(|t| t.drives(link_idx));
                 if !driven_by_train
                     && let Some([low, high]) = limits_si(def)
                     && high.max(-low) >= std::f64::consts::PI

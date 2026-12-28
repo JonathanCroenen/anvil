@@ -150,8 +150,8 @@ impl AnvilApp {
         items
     }
 
-    /// Ensures Stress mode displays an up-to-date heatmap for either the active custom load or a
-    /// declared curated case, without inventing a load when none exists.
+    /// Ensures Stress mode displays an up-to-date heatmap for the active custom load or selected
+    /// curated case, clearing the heatmap when neither is present.
     pub(crate) fn ensure_curated_stress_ready(&mut self) {
         let current_params = self
             .stress_run

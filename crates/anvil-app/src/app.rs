@@ -717,9 +717,6 @@ impl AnvilApp {
                 }
             }
             WorkspaceMode::Stress => {
-                if entering_mode {
-                    self.drawer_open = false;
-                }
                 self.render_options.stage = SceneStage::StudioGrid;
                 self.render_options.show_grid = true;
                 self.render_options.show_payloads = false;
@@ -730,6 +727,9 @@ impl AnvilApp {
                 self.pose_source = PoseSource::Design;
                 self.active_tool = ViewportTool::Inspect;
                 self.ensure_curated_stress_ready();
+                if entering_mode {
+                    self.drawer_open = self.stress_run.is_none();
+                }
             }
             WorkspaceMode::Assembly => {
                 if entering_mode {
@@ -989,18 +989,17 @@ impl AnvilApp {
         }
     }
 
-    /// Computes optimal (or as-designed) print-bed poses and refreshes the printability report.
+    /// Computes print-bed poses (auto-oriented or honouring `print_up`) and refreshes the
+    /// printability report.
     pub(crate) fn refresh_print_plate(&mut self) {
-        let poses = if self.print_auto_orient {
-            anvil_sim::compute_optimal_print_layout_for_bed(
-                &self.assembly,
-                self.print_overhang_deg,
-                DEFAULT_PRINT_SPACING_MM,
-                Some([self.print_bed_mm[0], self.print_bed_mm[1]]),
-            )
-        } else {
-            anvil_core::compute_print_layout_poses(&self.assembly, false, DEFAULT_PRINT_SPACING_MM)
-        };
+        let poses = anvil_sim::compute_print_export_poses(
+            &self.assembly,
+            self.print_auto_orient,
+            false,
+            self.print_overhang_deg,
+            DEFAULT_PRINT_SPACING_MM,
+            Some([self.print_bed_mm[0], self.print_bed_mm[1]]),
+        );
         let report = anvil_sim::analyze_printability_with_poses(
             &self.assembly,
             Some(&poses),

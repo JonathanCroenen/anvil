@@ -1246,4 +1246,29 @@ async fn render_views_only_syncs_explicit_fields_and_respects_window_ownership()
     assert_eq!(res["bridge_synced"], false);
     assert!(res["bridge_error"].as_str().is_some(), "{res}");
     assert!(foreign.take_changes().is_empty());
+
+    // An empty unowned user window is likewise left untouched by view/analysis tools.
+    let empty_win = MockGui::start_named("empty-win", None);
+    let on_empty = empty_win.server();
+    // Seed design without claiming `empty_win` (disable bridge during set_script, then point to port).
+    empty_win.edit(|g| g.state.script = OTHER.into());
+    set_script(&on_empty, PLATE, &[]).await;
+    empty_win.edit(|g| g.state.script.clear());
+    empty_win.take_changes();
+    let print_res = json(
+        on_empty
+            .analyze_printability(Parameters(AnalyzePrintabilityRequest {
+                render_heatmap: Some(false),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(print_res["bridge_synced"], false);
+    assert!(empty_win.take_changes().is_empty());
+
+    // An unowned user window already displaying the same script receives view sync without claiming.
+    empty_win.edit(|g| g.state.script = PLATE.into());
+    let (synced_view, _) = unpack(on_empty.render_views(defaults()).await);
+    assert_eq!(synced_view["bridge_synced"], true);
+    assert_eq!(empty_win.take_changes().len(), 1);
 }
