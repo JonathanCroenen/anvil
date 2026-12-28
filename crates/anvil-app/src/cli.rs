@@ -354,6 +354,15 @@ pub struct ExportArgs {
     /// Include non-printable payload parts in the exported file.
     #[arg(long)]
     pub include_payloads: bool,
+    /// Keep modeled orientations (honouring `print_up`) instead of auto-orienting parts in `print` layout.
+    #[arg(long)]
+    pub no_auto_orient: bool,
+    /// Printer build volume `X,Y,Z` in mm used for `print` layout auto-orientation and bed packing.
+    #[arg(long, value_name = "X,Y,Z", default_value = "220,220,220", value_parser = parse_bed_size)]
+    pub bed: [f32; 3],
+    /// Maximum overhang angle from vertical (degrees) used for `print` auto-orientation.
+    #[arg(long, value_name = "DEG", default_value_t = 45.0, value_parser = parse_overhang_angle)]
+    pub overhang: f32,
     /// Override a script parameter (`key=value`). Repeatable.
     #[arg(long = "param", value_parser = parse_param_override, action = ArgAction::Append)]
     pub params: Vec<(String, f64)>,
@@ -701,15 +710,33 @@ pub struct ExportOutputSummary {
 pub fn run_export(args: &ExportArgs) -> Result<ExportOutputSummary> {
     let format = resolve_export_format(&args.out, args.format)?;
     let assembly = load_and_evaluate(&args.file, &args.params)?;
-    let layout = args.layout.into();
-    let bytes = anvil_core::export_assembly_with_layout(
-        &assembly,
-        &args.out,
-        format,
-        args.include_payloads,
-        layout,
-        args.spacing,
-    )?;
+    let layout: ExportLayout = args.layout.into();
+    let bytes = if layout == ExportLayout::Print {
+        let poses = anvil_sim::compute_print_export_poses(
+            &assembly,
+            !args.no_auto_orient,
+            args.include_payloads,
+            args.overhang,
+            args.spacing,
+            Some([args.bed[0], args.bed[1]]),
+        );
+        anvil_core::export_assembly_with_poses(
+            &assembly,
+            &poses,
+            &args.out,
+            format,
+            args.include_payloads,
+        )?
+    } else {
+        anvil_core::export_assembly_with_layout(
+            &assembly,
+            &args.out,
+            format,
+            args.include_payloads,
+            layout,
+            args.spacing,
+        )?
+    };
     Ok(ExportOutputSummary {
         bytes,
         format,
@@ -807,7 +834,7 @@ pub fn run_stress(args: &StressArgs) -> Result<StressOutput> {
     let analysis = anvil_sim::analyze_stress(&assembly, &load)?;
     let heatmap_bytes = match &args.out {
         Some(out) => {
-            let (show_payloads, opacities) =
+            let (show_payloads, hidden_parts, opacities) =
                 stress_visibility(&assembly, &load.part, &ghost_parts, &hide_parts);
             let severity = BTreeMap::from([(load.part.clone(), analysis.severity_per_triangle)]);
             let fields = analysis
@@ -818,6 +845,7 @@ pub fn run_stress(args: &StressArgs) -> Result<StressOutput> {
                 height: 768,
                 orthographic: args.orthographic,
                 show_payloads,
+                hidden_parts,
                 part_opacity_overrides: Some(opacities),
                 stress_heatmap: Some(severity),
                 stress_fields: fields,
@@ -833,16 +861,17 @@ pub fn run_stress(args: &StressArgs) -> Result<StressOutput> {
     })
 }
 
-/// Whether the heatmap of `part` shows payloads, and how opaque it draws every part, so that the
-/// surroundings do not cover the stress. They are all ghosted unless the load case picks parts.
+/// Whether the heatmap of `part` shows payloads, which parts are excluded from bounds/rendering,
+/// and how opaque it draws every part so surroundings do not cover the stress.
 fn stress_visibility(
     assembly: &Assembly,
     part: &str,
     ghost_parts: &[String],
     hide_parts: &[String],
-) -> (bool, BTreeMap<String, f32>) {
+) -> (bool, std::collections::BTreeSet<String>, BTreeMap<String, f32>) {
     let lists = |names: &[String], name: &str| names.iter().any(|listed| listed == name);
-    let auto_ghost = ghost_parts.is_empty() && hide_parts.is_empty();
+    let auto_ghost = ghost_parts.is_empty();
+    let mut hidden_parts = std::collections::BTreeSet::new();
     let opacities = assembly
         .parts
         .iter()
@@ -850,6 +879,7 @@ fn stress_visibility(
             let opacity = if p.name == part {
                 1.0
             } else if lists(hide_parts, &p.name) {
+                hidden_parts.insert(p.name.clone());
                 0.0
             } else if lists(ghost_parts, &p.name) {
                 0.16
@@ -865,7 +895,7 @@ fn stress_visibility(
         .parts
         .iter()
         .any(|p| p.is_payload && (p.name == part || lists(ghost_parts, &p.name)));
-    (show_payloads, opacities)
+    (show_payloads, hidden_parts, opacities)
 }
 
 /// Everything needed to build an assembly, as printed by `anvil guide --json`.
@@ -1462,6 +1492,9 @@ mod tests {
             layout: CliExportLayout::Assembled,
             spacing: DEFAULT_PRINT_SPACING_MM,
             include_payloads: false,
+            no_auto_orient: false,
+            bed: [220.0; 3],
+            overhang: 45.0,
             params: vec![],
         })
         .expect("export STL");
@@ -1481,6 +1514,9 @@ mod tests {
             layout: CliExportLayout::Assembled,
             spacing: DEFAULT_PRINT_SPACING_MM,
             include_payloads: true,
+            no_auto_orient: false,
+            bed: [220.0; 3],
+            overhang: 45.0,
             params: vec![],
         })
         .expect("export 3MF");
@@ -1529,6 +1565,9 @@ mod tests {
             layout: CliExportLayout::Assembled,
             spacing: DEFAULT_PRINT_SPACING_MM,
             include_payloads: false,
+            no_auto_orient: false,
+            bed: [220.0; 3],
+            overhang: 45.0,
             params: vec![],
         })
         .expect("export gears STL");
@@ -2041,15 +2080,18 @@ mod tests {
         let dir = temp_dir("stress_visibility");
         let file = write_covered_beam(&dir);
         let assembly = load_and_evaluate(Path::new(&file), &[]).unwrap();
-        for (case_name, payloads, [beam, cover, weight]) in [
-            ("auto", false, [1.0, 0.18, 0.18]),
-            ("ghosted", true, [1.0, 1.0, 0.16]),
-            ("hidden", false, [1.0, 0.0, 1.0]),
+        for (case_name, payloads, expected_hidden, [beam, cover, weight]) in [
+            ("auto", false, vec![], [1.0, 0.18, 0.18]),
+            ("ghosted", true, vec![], [1.0, 1.0, 0.16]),
+            ("hidden", false, vec!["cover"], [1.0, 0.0, 0.18]),
         ] {
             let case = assembly.stress_case_by_name(case_name).unwrap();
-            let (show_payloads, opacities) =
+            let (show_payloads, hidden_parts, opacities) =
                 stress_visibility(&assembly, "beam", &case.ghost_parts, &case.hide_parts);
             assert_eq!(show_payloads, payloads, "{case_name}");
+            let expected_hidden: std::collections::BTreeSet<String> =
+                expected_hidden.into_iter().map(str::to_owned).collect();
+            assert_eq!(hidden_parts, expected_hidden, "{case_name}");
             let expected = [("beam", beam), ("cover", cover), ("weight", weight)];
             let expected = expected.map(|(name, opacity)| (name.to_owned(), opacity));
             assert_eq!(opacities, BTreeMap::from(expected), "{case_name}");

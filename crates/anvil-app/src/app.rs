@@ -47,7 +47,6 @@ use stress::StressRun;
 
 const STATUS_DURATION: Duration = Duration::from_secs(5);
 const POKE_DURATION_S: f32 = 0.04;
-const POKE_SPEED_M_S: f32 = 1.0;
 const EDIT_ATTEMPTS: usize = 3;
 /// Opacity from which a part counts as fully opaque.
 const OPAQUE: f32 = 0.995;
@@ -266,8 +265,10 @@ pub struct AnvilApp {
     pub(crate) stress_part_choice: Option<String>,
     pub(crate) stress_force_n: [f32; 3],
     pub(crate) stress_point_mm: Option<[f32; 3]>,
+    pub(crate) stress_layer_normal: Option<[f32; 3]>,
     pub(crate) stress_support: SupportMode,
     pub(crate) stress_resolution: StressResolution,
+    pub(crate) stress_is_custom: bool,
     pub(crate) show_stress_heatmap: bool,
     pub(crate) stress_context_style: StressContextStyle,
     pub(crate) stress_part_opacity: BTreeMap<String, f32>,
@@ -548,8 +549,10 @@ impl AnvilApp {
             stress_part_choice: None,
             stress_force_n: [0.0, -10.0, 0.0],
             stress_point_mm: None,
+            stress_layer_normal: None,
             stress_support: SupportMode::Auto,
             stress_resolution: StressResolution::Standard,
+            stress_is_custom: false,
             show_stress_heatmap: true,
             stress_context_style: StressContextStyle::Ghost,
             stress_part_opacity: BTreeMap::new(),
@@ -1135,52 +1138,40 @@ impl AnvilApp {
         include_payloads: bool,
         layout: ExportLayout,
     ) -> Result<String, String> {
-        // When exporting Print layout with Auto-Orient active, export the exact optimal print-bed
-        // orientations shown in Print mode.
-        let oriented: Option<(Assembly, ExportLayout)> =
-            if layout == ExportLayout::Print && self.print_auto_orient {
-                let poses = self.print_layout_poses.clone().unwrap_or_else(|| {
-                    anvil_sim::compute_optimal_print_layout_for_bed(
-                        &self.assembly,
-                        self.print_overhang_deg,
-                        DEFAULT_PRINT_SPACING_MM,
-                        Some([self.print_bed_mm[0], self.print_bed_mm[1]]),
-                    )
-                });
-                let mut copy = (*self.assembly).clone();
-                if include_payloads {
-                    // Apply optimal rotations to printable parts and let the print packer arrange
-                    // all exported parts (including payloads) without overlap.
-                    for part in &mut copy.parts {
-                        if let Some(&pose) = poses.get(&part.name) {
-                            part.initial_pose.rotation = pose.rotation;
-                        }
-                    }
-                    Some((copy, ExportLayout::Print))
-                } else {
-                    for part in &mut copy.parts {
-                        if let Some(&pose) = poses.get(&part.name) {
-                            part.initial_pose = pose;
-                        }
-                    }
-                    Some((copy, ExportLayout::Assembled))
-                }
+        let bytes = if layout == ExportLayout::Print {
+            let poses = if self.print_auto_orient && !include_payloads
+                && let Some(cached) = &self.print_layout_poses
+            {
+                cached.clone()
             } else {
-                None
+                anvil_sim::compute_print_export_poses(
+                    &self.assembly,
+                    self.print_auto_orient,
+                    include_payloads,
+                    self.print_overhang_deg,
+                    DEFAULT_PRINT_SPACING_MM,
+                    Some([self.print_bed_mm[0], self.print_bed_mm[1]]),
+                )
             };
-        let (target_asm, export_layout) = match &oriented {
-            Some((copy, layout)) => (copy, *layout),
-            None => (&*self.assembly, layout),
+            anvil_core::export_assembly_with_poses(
+                &self.assembly,
+                &poses,
+                path,
+                format,
+                include_payloads,
+            )
+            .map_err(|err| format!("Export failed: {err:#}"))?
+        } else {
+            anvil_core::export_assembly_with_layout(
+                &self.assembly,
+                path,
+                format,
+                include_payloads,
+                layout,
+                DEFAULT_PRINT_SPACING_MM,
+            )
+            .map_err(|err| format!("Export failed: {err:#}"))?
         };
-        let bytes = anvil_core::export_assembly_with_layout(
-            target_asm,
-            path,
-            format,
-            include_payloads,
-            export_layout,
-            DEFAULT_PRINT_SPACING_MM,
-        )
-        .map_err(|err| format!("Export failed: {err:#}"))?;
         let kb = bytes as f64 / 1024.0;
         Ok(format!("Exported {} ({kb:.1} KB)", path.display()))
     }
@@ -1474,6 +1465,7 @@ impl AnvilApp {
             let had_new = !stress_results.is_empty();
             self.replace_agent_stress_results(stress_results);
             if had_new && self.follow_mcp {
+                self.stress_is_custom = false;
                 let target_idx = latest_label
                     .as_deref()
                     .and_then(|lbl| self.agent_stress_results.iter().position(|e| e.label == lbl))
@@ -2181,13 +2173,9 @@ impl AnvilApp {
             return;
         };
         let live = Placement::new(self.display_assembly(), Some(&sim.current_poses()), 0.0);
-        // Normal pokes gently nudge light parts without launching them; deliberately large user
-        // forces scale the speed cap upward so heavy impulses feel proportionally stronger.
-        let speed_cap = if self.poke_force_n <= 50.0 {
-            POKE_SPEED_M_S
-        } else {
-            POKE_SPEED_M_S * (self.poke_force_n / 50.0).sqrt().min(15.0)
-        };
+        // Scale the peak nudge speed monotonically with force so every slider/input change gives a
+        // proportionally stronger push without launching tiny printed parts off-screen.
+        let speed_cap = (0.25 * self.poke_force_n.sqrt()).clamp(0.15, 25.0);
         self.active_poke = Some(ActivePoke {
             part: name.clone(),
             local_point: to_local.transform_point3(designed_point),
