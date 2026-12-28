@@ -28,6 +28,9 @@ pub fn assembly(assembly: &Assembly) -> Map<String, Value> {
     if !assembly.bom.is_empty() {
         map.insert("bom".into(), without_nulls(json!(assembly.bom)));
     }
+    if !assembly.console.is_empty() {
+        map.insert("console".into(), json!(assembly.console));
+    }
     map
 }
 
@@ -71,9 +74,96 @@ pub fn bounds(bounds: &Aabb3) -> Value {
 
 /// Everything about a result except the poses of its keyframes.
 pub fn simulation(result: &SimResult) -> Map<String, Value> {
-    let mut events: Vec<&InterferenceEvent> = result.interference_events.iter().collect();
-    events.sort_by(|a, b| a.signed_distance_mm.total_cmp(&b.signed_distance_mm));
-    events.truncate(MAX_EVENTS);
+    struct PairAgg {
+        part_a: String,
+        part_b: String,
+        count: usize,
+        min_signed_distance_mm: f32,
+        first_time_s: f32,
+        worst_time_s: f32,
+        last_time_s: f32,
+        worst_idx: usize,
+    }
+    let mut by_pair: std::collections::BTreeMap<(String, String), PairAgg> =
+        std::collections::BTreeMap::new();
+    for (idx, ev) in result.interference_events.iter().enumerate() {
+        let key = if ev.part_a <= ev.part_b {
+            (ev.part_a.clone(), ev.part_b.clone())
+        } else {
+            (ev.part_b.clone(), ev.part_a.clone())
+        };
+        by_pair
+            .entry(key.clone())
+            .and_modify(|agg| {
+                agg.count += 1;
+                agg.first_time_s = agg.first_time_s.min(ev.time_s);
+                agg.last_time_s = agg.last_time_s.max(ev.time_s);
+                let better = ev.signed_distance_mm < agg.min_signed_distance_mm
+                    || (ev.signed_distance_mm == agg.min_signed_distance_mm
+                        && ev.time_s < agg.worst_time_s);
+                if better {
+                    agg.min_signed_distance_mm = ev.signed_distance_mm;
+                    agg.worst_time_s = ev.time_s;
+                    agg.worst_idx = idx;
+                }
+            })
+            .or_insert_with(|| PairAgg {
+                part_a: key.0,
+                part_b: key.1,
+                count: 1,
+                min_signed_distance_mm: ev.signed_distance_mm,
+                first_time_s: ev.time_s,
+                worst_time_s: ev.time_s,
+                last_time_s: ev.time_s,
+                worst_idx: idx,
+            });
+    }
+    let mut pair_list: Vec<PairAgg> = by_pair.into_values().collect();
+    pair_list.sort_by(|a, b| {
+        a.min_signed_distance_mm
+            .total_cmp(&b.min_signed_distance_mm)
+            .then_with(|| a.part_a.cmp(&b.part_a))
+            .then_with(|| a.part_b.cmp(&b.part_b))
+    });
+    let interference_by_pair: Vec<Value> = pair_list
+        .iter()
+        .map(|agg| {
+            json!({
+                "part_a": agg.part_a,
+                "part_b": agg.part_b,
+                "count": agg.count,
+                "min_signed_distance_mm": agg.min_signed_distance_mm,
+                "first_time_s": agg.first_time_s,
+                "worst_time_s": agg.worst_time_s,
+                "last_time_s": agg.last_time_s,
+            })
+        })
+        .collect();
+
+    // Pick the single worst event from each distinct pair first so one persistently overlapping
+    // pair cannot crowd out other pairs, then fill remaining slots with the next deepest events.
+    let mut picked = vec![false; result.interference_events.len()];
+    let mut selected_indices: Vec<usize> = Vec::with_capacity(MAX_EVENTS);
+    for agg in pair_list.iter().take(MAX_EVENTS) {
+        picked[agg.worst_idx] = true;
+        selected_indices.push(agg.worst_idx);
+    }
+    if selected_indices.len() < MAX_EVENTS {
+        let mut rest: Vec<usize> = (0..result.interference_events.len())
+            .filter(|&i| !picked[i])
+            .collect();
+        rest.sort_by(|&a, &b| {
+            let (ea, eb) = (&result.interference_events[a], &result.interference_events[b]);
+            ea.signed_distance_mm
+                .total_cmp(&eb.signed_distance_mm)
+                .then_with(|| ea.time_s.total_cmp(&eb.time_s))
+        });
+        selected_indices.extend(rest.into_iter().take(MAX_EVENTS - selected_indices.len()));
+    }
+    let mut events: Vec<&InterferenceEvent> = selected_indices
+        .into_iter()
+        .map(|i| &result.interference_events[i])
+        .collect();
     events.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
     object(json!({
         "test_name": result.test_name,
@@ -86,6 +176,7 @@ pub fn simulation(result: &SimResult) -> Map<String, Value> {
         "force_sweep": result.force_sweep,
         "interference_events": events,
         "interference_event_count": result.interference_events.len(),
+        "interference_by_pair": interference_by_pair,
         "min_observed_clearance_mm": result.min_observed_clearance_mm,
         "pair_clearances": result.pair_clearances,
         "clearance_snapshots": result.clearance_snapshots,
@@ -331,5 +422,57 @@ mod tests {
         assert_eq!(summary["warnings"], json!([]));
         assert_eq!(summary["failures"], json!([]));
         assert!(!summary.contains_key("keyframes"));
+    }
+
+    #[test]
+    fn interference_events_represent_every_pair_fairly_with_by_pair_summary() {
+        let mut events: Vec<InterferenceEvent> = (0..30)
+            .map(|i| InterferenceEvent {
+                time_s: i as f32 * 0.1,
+                part_a: "b".into(),
+                part_b: "a".into(),
+                signed_distance_mm: -5.0 - (i as f32) * 0.01,
+            })
+            .collect();
+        events.push(InterferenceEvent {
+            time_s: 1.2,
+            part_a: "c".into(),
+            part_b: "d".into(),
+            signed_distance_mm: -0.2,
+        });
+        let result = SimResult {
+            test_name: "multi_pair".into(),
+            duration_s: 3.0,
+            contact_mode: ContactMode::Hybrid,
+            status: SimStatus::Failed,
+            diverged: false,
+            summary: String::new(),
+            part_summaries: Vec::new(),
+            force_sweep: Vec::new(),
+            interference_events: events,
+            min_observed_clearance_mm: Some(-5.29),
+            pair_clearances: Vec::new(),
+            clearance_snapshots: 42,
+            resolved: anvil_core::SimResolvedInfo::default(),
+            warnings: Vec::new(),
+            failures: Vec::new(),
+            keyframes: Vec::new(),
+        };
+        let summary = simulation(&result);
+        let listed = summary["interference_events"].as_array().unwrap();
+        assert_eq!(listed.len(), MAX_EVENTS);
+        assert!(
+            listed.iter().any(|e| e["part_a"] == "c" && e["part_b"] == "d"),
+            "second pair must not be crowded out: {listed:?}"
+        );
+        let by_pair = summary["interference_by_pair"].as_array().unwrap();
+        assert_eq!(by_pair.len(), 2);
+        // Canonical ordering ("a", "b") sorted worst-first.
+        assert_eq!(by_pair[0]["part_a"], "a");
+        assert_eq!(by_pair[0]["part_b"], "b");
+        assert_eq!(by_pair[0]["count"], 30);
+        assert_eq!(by_pair[1]["part_a"], "c");
+        assert_eq!(by_pair[1]["part_b"], "d");
+        assert_eq!(by_pair[1]["count"], 1);
     }
 }

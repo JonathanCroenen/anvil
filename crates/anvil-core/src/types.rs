@@ -77,6 +77,12 @@ pub struct Material {
     pub friction: f32,
     pub restitution: f32,
     pub youngs_modulus_mpa: f32,
+    /// Optional tensile yield strength override in MPa (defaults to preset lookup by name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yield_strength_mpa: Option<f32>,
+    /// Optional FDM Z-layer yield strength ratio in `(0, 1]` (defaults to preset lookup by name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_yield_ratio: Option<f32>,
 }
 
 impl Material {
@@ -94,6 +100,8 @@ impl Material {
                 friction: 0.45,
                 restitution: 0.15,
                 youngs_modulus_mpa: 3500.0,
+                yield_strength_mpa: None,
+                layer_yield_ratio: None,
             },
             "petg" => Self {
                 name: "PETG".into(),
@@ -101,6 +109,8 @@ impl Material {
                 friction: 0.42,
                 restitution: 0.18,
                 youngs_modulus_mpa: 2100.0,
+                yield_strength_mpa: None,
+                layer_yield_ratio: None,
             },
             "abs" | "asa" => Self {
                 name: name.trim().to_ascii_uppercase(),
@@ -108,6 +118,8 @@ impl Material {
                 friction: 0.48,
                 restitution: 0.18,
                 youngs_modulus_mpa: 2300.0,
+                yield_strength_mpa: None,
+                layer_yield_ratio: None,
             },
             "tpu" => Self {
                 name: "TPU".into(),
@@ -115,6 +127,8 @@ impl Material {
                 friction: 0.85,
                 restitution: 0.35,
                 youngs_modulus_mpa: 60.0,
+                yield_strength_mpa: None,
+                layer_yield_ratio: None,
             },
             "rubber" | "silicone" => Self {
                 name: name.trim().into(),
@@ -122,6 +136,8 @@ impl Material {
                 friction: 0.95,
                 restitution: 0.30,
                 youngs_modulus_mpa: 10.0,
+                yield_strength_mpa: None,
+                layer_yield_ratio: None,
             },
             "aluminum" | "aluminium" => Self {
                 name: "Aluminum".into(),
@@ -129,6 +145,8 @@ impl Material {
                 friction: 0.35,
                 restitution: 0.25,
                 youngs_modulus_mpa: 69000.0,
+                yield_strength_mpa: None,
+                layer_yield_ratio: None,
             },
             "steel" => Self {
                 name: "Steel".into(),
@@ -136,6 +154,8 @@ impl Material {
                 friction: 0.30,
                 restitution: 0.30,
                 youngs_modulus_mpa: 200000.0,
+                yield_strength_mpa: None,
+                layer_yield_ratio: None,
             },
             _ => return None,
         };
@@ -149,12 +169,13 @@ impl Material {
             friction: 0.45,
             restitution: 0.15,
             youngs_modulus_mpa: 3000.0,
+            yield_strength_mpa: None,
+            layer_yield_ratio: None,
         })
     }
 
-    /// Approximate tensile yield strength (MPa) in the XY print plane (or isotropic bulk for metals).
-    pub fn yield_strength_mpa(&self) -> f32 {
-        match self.name.trim().to_ascii_lowercase().as_str() {
+    fn preset_yield_mpa(name: &str) -> f32 {
+        match name.trim().to_ascii_lowercase().as_str() {
             "pla" => 50.0,
             "petg" => 45.0,
             "abs" | "asa" => 40.0,
@@ -166,15 +187,31 @@ impl Material {
         }
     }
 
+    fn preset_layer_yield_ratio(name: &str) -> f32 {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "aluminum" | "aluminium" | "steel" | "rubber" | "silicone" => 1.0,
+            "tpu" => 0.70,
+            "petg" => 0.55,
+            _ => 0.45,
+        }
+    }
+
+    /// Approximate tensile yield strength (MPa) in the XY print plane (or isotropic bulk for metals).
+    pub fn yield_strength_mpa(&self) -> f32 {
+        self.yield_strength_mpa
+            .unwrap_or_else(|| Self::preset_yield_mpa(&self.name))
+    }
+
+    /// Effective FDM Z-layer yield strength ratio (`layer_yield / xy_yield`).
+    pub fn effective_layer_yield_ratio(&self) -> f32 {
+        self.layer_yield_ratio
+            .unwrap_or_else(|| Self::preset_layer_yield_ratio(&self.name))
+    }
+
     /// Approximate tensile yield strength (MPa) across FDM Z layer lines (~45% of XY for printed
     /// thermoplastics, equal to XY for isotropic metals/elastomers).
     pub fn layer_yield_strength_mpa(&self) -> f32 {
-        match self.name.trim().to_ascii_lowercase().as_str() {
-            "aluminum" | "aluminium" | "steel" | "rubber" | "silicone" => self.yield_strength_mpa(),
-            "tpu" => self.yield_strength_mpa() * 0.70,
-            "petg" => self.yield_strength_mpa() * 0.55,
-            _ => self.yield_strength_mpa() * 0.45,
-        }
+        self.yield_strength_mpa() * self.effective_layer_yield_ratio()
     }
 
     /// Effective FDM print density factoring in perimeters + top/bottom shells + infill.
@@ -346,6 +383,18 @@ pub struct JointDef {
     /// mechanical joints: `revolute`, `prismatic`, `spherical`). Defaults to `false`.
     #[serde(default)]
     pub contacts: bool,
+    /// Optional passive spring stiffness (`N·m/rad` for `revolute`, `N/mm` for `prismatic`, `>= 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stiffness: Option<f32>,
+    /// Optional passive viscous damping (`N·m·s/rad` for `revolute`, `N·s/mm` for `prismatic`, `>= 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damping: Option<f32>,
+    /// Optional spring rest coordinate relative to initial pose (`rad` for `revolute`, `mm` for `prismatic`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_pos: Option<f32>,
+    /// Optional passive Coulomb dry friction (`N·m` for `revolute`, `N` for `prismatic`, `>= 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friction: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -435,7 +484,7 @@ pub struct PairClearanceSummary {
 }
 
 /// Resolved physics setup reported alongside every simulation result for transparency.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SimResolvedInfo {
     /// Actual collider shape built for each part (`"trimesh"`, `"convex_hull"`,
     /// `"compound_convex"`, `"box"`, `"cylinder"`, `"vhacd"`, or `"none"`).
@@ -453,6 +502,26 @@ pub struct SimResolvedInfo {
     /// Resolved world Z height (mm) of the ground plane when `ground_plane` is enabled.
     #[serde(default)]
     pub ground_z_mm: Option<f32>,
+    /// Resolved world gravity vector `[gx, gy, gz]` in m/s² active in the simulation.
+    #[serde(default = "default_gravity_mps2")]
+    pub gravity_mps2: [f32; 3],
+}
+
+fn default_gravity_mps2() -> [f32; 3] {
+    [0.0, 0.0, -9.81]
+}
+
+impl Default for SimResolvedInfo {
+    fn default() -> Self {
+        Self {
+            colliders: BTreeMap::new(),
+            ignored_contact_pairs: Vec::new(),
+            default_motor_limits: Vec::new(),
+            sweep_push: None,
+            ground_z_mm: None,
+            gravity_mps2: default_gravity_mps2(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -466,9 +535,12 @@ pub struct SimTestDef {
     /// Physics step size in seconds.
     #[serde(default = "default_sim_dt")]
     pub dt_s: f32,
-    /// Whether gravity (-9.81 m/s^2 along Z) is enabled.
+    /// Whether gravity (-9.81 m/s^2 along Z, or `gravity_mps2` when given) is enabled.
     #[serde(default = "default_true")]
     pub gravity: bool,
+    /// Optional custom gravity vector `[gx, gy, gz]` in m/s² (used when `gravity` is true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gravity_mps2: Option<[f32; 3]>,
     /// Whether a horizontal build/ground plane is present.
     #[serde(default = "default_true")]
     pub ground_plane: bool,
@@ -542,6 +614,7 @@ impl Default for SimTestDef {
             duration_s: default_sim_duration(),
             dt_s: default_sim_dt(),
             gravity: true,
+            gravity_mps2: None,
             ground_plane: true,
             ground_z_mm: None,
             ground_friction: default_ground_friction(),
@@ -558,6 +631,13 @@ impl Default for SimTestDef {
             allow_overlap: Vec::new(),
             clearance_samples: None,
         }
+    }
+}
+
+impl SimTestDef {
+    /// Whether non-zero gravity is active in this test.
+    pub fn has_gravity(&self) -> bool {
+        self.gravity && self.gravity_mps2 != Some([0.0; 3])
     }
 }
 
@@ -667,9 +747,12 @@ pub struct PhysicsSceneDef {
     /// Optional short prompt explaining what to grab, poke, or watch in this scene.
     #[serde(default)]
     pub description: Option<String>,
-    /// Whether gravity (-9.81 m/s^2 along Z) is enabled.
+    /// Whether gravity (-9.81 m/s^2 along Z, or `gravity_mps2` when given) is enabled.
     #[serde(default = "default_true")]
     pub gravity: bool,
+    /// Optional custom gravity vector `[gx, gy, gz]` in m/s² (used when `gravity` is true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gravity_mps2: Option<[f32; 3]>,
     /// Whether a horizontal build/ground plane is present.
     #[serde(default = "default_true")]
     pub ground_plane: bool,
@@ -702,6 +785,7 @@ impl Default for PhysicsSceneDef {
             name: "Free Physics".into(),
             description: None,
             gravity: true,
+            gravity_mps2: None,
             ground_plane: true,
             ground_z_mm: None,
             ground_friction: default_ground_friction(),
@@ -720,6 +804,7 @@ impl PhysicsSceneDef {
         SimTestDef {
             name: self.name.clone(),
             gravity: self.gravity,
+            gravity_mps2: self.gravity_mps2,
             ground_plane: self.ground_plane,
             ground_z_mm: self.ground_z_mm,
             ground_friction: self.ground_friction,
@@ -748,6 +833,9 @@ pub struct Assembly {
     pub build_steps: Vec<AssemblyStep>,
     #[serde(default)]
     pub stress_cases: Vec<StressCaseDef>,
+    /// Recent `console.log` lines emitted while evaluating the script (capped at 20 lines).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub console: Vec<String>,
 }
 
 impl Assembly {

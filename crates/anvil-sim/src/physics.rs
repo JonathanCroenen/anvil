@@ -34,8 +34,8 @@ use rapier3d::parry::query;
 use rapier3d::prelude::{
     ActiveHooks, ColliderBuilder, ColliderHandle, ColliderSet, FrictionModel, GenericJoint,
     GenericJointBuilder, ImpulseJointHandle, IntegrationParameters, JointAxesMask, JointAxis,
-    NarrowPhase, PairFilterContext, PhysicsHooks, PhysicsWorld, RigidBodyBuilder, RigidBodyHandle,
-    RigidBodyType, SharedShape, SolverFlags, SpringCoefficients,
+    MotorModel, NarrowPhase, PairFilterContext, PhysicsHooks, PhysicsWorld, RigidBodyBuilder,
+    RigidBodyHandle, RigidBodyType, SharedShape, SolverFlags, SpringCoefficients,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -366,6 +366,8 @@ struct Plan {
     warnings: Vec<String>,
     /// Resolved physics setup reported alongside simulation results.
     resolved: SimResolvedInfo,
+    /// Resolved world gravity vector in m/s².
+    gravity: Vector,
     /// Ground height in meters.
     ground_z: Option<f32>,
     /// Whether the mechanism works through contact alone, so that the parts of it must not give way
@@ -415,6 +417,19 @@ impl Plan {
                 test.name
             );
         }
+        if let Some(g) = test.gravity_mps2
+            && !g.iter().all(|c| c.is_finite())
+        {
+            bail!(
+                "test '{}' gravity_mps2 must contain three finite numbers, got {g:?}",
+                test.name
+            );
+        }
+        let gravity = if !test.gravity {
+            Vector::ZERO
+        } else {
+            test.gravity_mps2.map(vector).unwrap_or(GRAVITY)
+        };
         for joint in &assembly.joints {
             if joint.contacts
                 && !matches!(
@@ -427,6 +442,7 @@ impl Plan {
                     joint.name
                 );
             }
+            validate_joint_passive(joint)?;
         }
         let assembly = &*with_test_overrides(assembly, &test)?;
 
@@ -529,7 +545,9 @@ impl Plan {
                 default_motor_limits,
                 sweep_push: None,
                 ground_z_mm,
+                gravity_mps2: gravity.to_array(),
             },
+            gravity,
             joints: assembly.joints.clone(),
             test,
             parts,
@@ -786,6 +804,52 @@ fn ignored_contacts(
     ignored
 }
 
+fn joint_has_passive(def: &JointDef) -> bool {
+    def.stiffness.is_some()
+        || def.damping.is_some()
+        || def.rest_pos.is_some()
+        || def.friction.is_some()
+}
+
+fn validate_joint_passive(joint: &JointDef) -> Result<()> {
+    let has_passive = joint_has_passive(joint);
+    if has_passive && !matches!(joint.kind, JointKind::Revolute | JointKind::Prismatic) {
+        bail!(
+            "joint '{}': stiffness, damping, rest_pos, and friction are only supported on revolute and prismatic joints",
+            joint.name
+        );
+    }
+    for (field, value) in [
+        ("stiffness", joint.stiffness),
+        ("damping", joint.damping),
+        ("friction", joint.friction),
+    ] {
+        if let Some(v) = value
+            && !(v.is_finite() && v >= 0.0)
+        {
+            bail!(
+                "joint '{}': {field} must be finite and >= 0, got {v}",
+                joint.name
+            );
+        }
+    }
+    if let Some(rest) = joint.rest_pos {
+        if !rest.is_finite() {
+            bail!("joint '{}': rest_pos must be finite, got {rest}", joint.name);
+        }
+        if !joint.stiffness.is_some_and(|k| k > 0.0) {
+            bail!("joint '{}': rest_pos requires stiffness > 0", joint.name);
+        }
+    }
+    if joint.motor_velocity.is_some() && has_passive {
+        bail!(
+            "joint '{}': motor_velocity cannot be combined with stiffness, damping, rest_pos, or friction",
+            joint.name
+        );
+    }
+    Ok(())
+}
+
 /// Static joint-configuration warnings collected once per test plan.
 fn joint_setup_warnings(
     joints: &[JointDef],
@@ -795,9 +859,9 @@ fn joint_setup_warnings(
     let mut warnings = Vec::new();
     for (link_idx, link) in topology.links.iter().enumerate() {
         let def = &joints[link.joint];
+        let driven_by_train = train.is_some_and(|t| t.drives(link_idx));
         match link.kind {
             JointKind::Revolute => {
-                let driven_by_train = train.is_some_and(|t| t.drives(link_idx));
                 if !driven_by_train
                     && let Some([low, high]) = limits_si(def)
                     && high.max(-low) >= std::f64::consts::PI
@@ -805,6 +869,20 @@ fn joint_setup_warnings(
                     warnings.push(format!(
                         "joint '{}': revolute limits [{:.2}, {:.2}] rad reach or exceed ±π and are not enforced",
                         def.name, low, high
+                    ));
+                }
+                if driven_by_train && joint_has_passive(def) {
+                    warnings.push(format!(
+                        "joint '{}': passive spring/damping/friction is overridden because this joint is driven by a coupled or motorized drivetrain chain",
+                        def.name
+                    ));
+                }
+            }
+            JointKind::Prismatic => {
+                if driven_by_train && joint_has_passive(def) {
+                    warnings.push(format!(
+                        "joint '{}': passive spring/damping/friction is overridden because this joint is driven by a coupled or motorized drivetrain chain",
+                        def.name
                     ));
                 }
             }
@@ -1225,8 +1303,9 @@ impl LiveSim {
                     .chain(&self.pokes)
                     .any(|p| p.body == i && (p.start_s..p.end_s).contains(&mid))
                 || self.plan.topology.links.iter().any(|l| {
+                    let j = &self.plan.joints[l.joint];
                     (l.child == i || l.parent == Some(i))
-                        && Motor::of(&self.plan.joints[l.joint]).is_some()
+                        && (Motor::of(j).is_some() || j.stiffness.is_some_and(|k| k > 0.0))
                 });
             if driven {
                 self.reach.set(i, f32::INFINITY);
@@ -1380,11 +1459,7 @@ type World = (
 fn build_world(plan: &Plan) -> World {
     let reach = BodyReach::new(plan.parts.len());
     let mut world = PhysicsWorld {
-        gravity: if plan.test.gravity {
-            GRAVITY
-        } else {
-            Vector::ZERO
-        },
+        gravity: plan.gravity,
         integration_parameters: integration_parameters(plan.stiff_contacts, plan.articulated),
         narrow_phase: NarrowPhase::with_query_dispatcher(MillimeterContacts::new(
             plan.parts
@@ -1454,9 +1529,13 @@ fn build_world(plan: &Plan) -> World {
         .enumerate()
         .map(|(index, link)| {
             let driven_by_train = plan.train.as_ref().is_some_and(|t| t.drives(index));
-            let joint = rapier_joint(plan, link, driven_by_train)?;
+            let (joint, aux_friction) = rapier_joint(plan, link, driven_by_train)?;
             let parent = link.parent.map_or(ground, |p| bodies[p]);
-            Some(world.insert_impulse_joint(parent, bodies[link.child], joint))
+            let handle = world.insert_impulse_joint(parent, bodies[link.child], joint);
+            if let Some(aux) = aux_friction {
+                world.insert_impulse_joint(parent, bodies[link.child], aux);
+            }
+            Some(handle)
         })
         .collect();
     (world, bodies, links, reach)
@@ -1514,8 +1593,13 @@ fn lighter_side(plan: &Plan, link: &Link) -> usize {
         .unwrap_or(link.child)
 }
 
-/// Builds the Rapier joint for a mechanical link; couplings have none.
-fn rapier_joint(plan: &Plan, link: &Link, driven_by_train: bool) -> Option<GenericJoint> {
+/// Builds the Rapier joint for a mechanical link (plus an optional auxiliary zero-locked-axes
+/// joint enforcing passive Coulomb friction alongside a spring/damper); couplings have none.
+fn rapier_joint(
+    plan: &Plan,
+    link: &Link,
+    driven_by_train: bool,
+) -> Option<(GenericJoint, Option<GenericJoint>)> {
     let (locked, axis) = match link.kind {
         JointKind::Fixed => (JointAxesMask::LOCKED_FIXED_AXES, None),
         JointKind::Revolute => (JointAxesMask::LOCKED_REVOLUTE_AXES, Some(JointAxis::AngX)),
@@ -1541,10 +1625,13 @@ fn rapier_joint(plan: &Plan, link: &Link, driven_by_train: bool) -> Option<Gener
         part.map_or(RPose::IDENTITY, |p| plan.parts[p].start)
             .inv_mul(&frame)
     };
+    let frame1 = local(link.parent);
+    let frame2 = local(Some(link.child));
     let mut joint = GenericJointBuilder::new(locked)
-        .local_frame1(local(link.parent))
-        .local_frame2(local(Some(link.child)))
+        .local_frame1(frame1)
+        .local_frame2(frame2)
         .contacts_enabled(def.contacts);
+    let mut aux_friction = None;
     if let Some(axis) = axis {
         if let Some([low, high]) = limits_si(def) {
             let full_turn = axis == JointAxis::AngX && high.max(-low) >= std::f64::consts::PI;
@@ -1560,9 +1647,52 @@ fn rapier_joint(plan: &Plan, link: &Link, driven_by_train: bool) -> Option<Gener
             joint = joint
                 .motor_velocity(axis, motor.velocity as f32, MOTOR_DAMPING)
                 .motor_max_force(axis, motor.max_force as f32);
+        } else if !driven_by_train {
+            let (k_si, c_si, rest_si, f_si) = match link.kind {
+                JointKind::Revolute => (
+                    def.stiffness.unwrap_or(0.0),
+                    def.damping.unwrap_or(0.0),
+                    def.rest_pos.unwrap_or(0.0),
+                    def.friction.unwrap_or(0.0),
+                ),
+                JointKind::Prismatic => (
+                    def.stiffness.unwrap_or(0.0) * 1000.0,
+                    def.damping.unwrap_or(0.0) * 1000.0,
+                    def.rest_pos.unwrap_or(0.0) * SCALE,
+                    def.friction.unwrap_or(0.0),
+                ),
+                _ => (0.0, 0.0, 0.0, 0.0),
+            };
+            let has_spring_damper = k_si > 0.0 || c_si > 0.0;
+            if has_spring_damper {
+                joint = joint
+                    .motor_model(axis, MotorModel::ForceBased)
+                    .set_motor(axis, rest_si, 0.0, k_si, c_si);
+            }
+            if f_si > 0.0 {
+                if has_spring_damper {
+                    // Attach a zero-locked-axes companion joint so Rapier's implicit PGS solver
+                    // enforces spring + damping + static/kinetic Coulomb friction simultaneously.
+                    aux_friction = Some(
+                        GenericJointBuilder::new(JointAxesMask::empty())
+                            .local_frame1(frame1)
+                            .local_frame2(frame2)
+                            .contacts_enabled(def.contacts)
+                            .motor_model(axis, MotorModel::ForceBased)
+                            .motor_velocity(axis, 0.0, MOTOR_DAMPING)
+                            .motor_max_force(axis, f_si)
+                            .build(),
+                    );
+                } else {
+                    joint = joint
+                        .motor_model(axis, MotorModel::ForceBased)
+                        .motor_velocity(axis, 0.0, MOTOR_DAMPING)
+                        .motor_max_force(axis, f_si);
+                }
+            }
         }
     }
-    Some(joint.build())
+    Some((joint.build(), aux_friction))
 }
 
 // ---------------------------------------------------------------------------------------------

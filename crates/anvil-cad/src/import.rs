@@ -4,7 +4,7 @@ use crate::geom::{self, Solid};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use glam::{DAffine3, DVec3};
 use manifold3d::{ExecutionContext, Manifold, MeshGL64};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::PathBuf;
@@ -14,10 +14,51 @@ use zip::ZipArchive;
 pub const MAX_IMPORT_BYTES: u64 = 25 * 1024 * 1024;
 /// Maximum decompressed XML size read from a 3MF archive (64 MiB), guarding against zip bombs.
 const MAX_3MF_XML_BYTES: u64 = 64 * 1024 * 1024;
-/// Vertex welding quantization scale (`1e-5 mm` grid).
-const WELD_SCALE: f64 = 1e5;
-/// Largest coordinate magnitude accepted so `v * WELD_SCALE` fits comfortably in `i64`.
+/// Default vertex welding tolerance in mm (`1e-5 mm`).
+const DEFAULT_WELD_TOL_MM: f64 = 1e-5;
+/// Smallest accepted vertex welding tolerance in mm.
+const MIN_WELD_TOL_MM: f64 = 1e-7;
+/// Largest accepted vertex welding tolerance in mm.
+const MAX_WELD_TOL_MM: f64 = 1.0;
+/// Largest coordinate magnitude accepted before accounting for `weld_tol_mm`.
 const MAX_COORD_ABS: f64 = 1e12;
+/// Maximum quantized integer magnitude safely representable in `i64` without saturation.
+const MAX_QUANTIZED_ABS: f64 = 4.5e18;
+
+/// Options controlling STL / 3MF mesh import scaling and vertex welding.
+#[derive(Debug, Clone, Copy)]
+pub struct ImportOptions {
+    /// Uniform scale factor applied to imported coordinates (default `1.0`).
+    pub scale: f64,
+    /// Vertex welding grid size in mm (default `1e-5`, range `1e-7..=1.0`).
+    pub weld_tol_mm: f64,
+}
+
+impl Default for ImportOptions {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            weld_tol_mm: DEFAULT_WELD_TOL_MM,
+        }
+    }
+}
+
+impl ImportOptions {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.scale.is_finite() && self.scale > 0.0,
+            "`scale` must be a finite number greater than 0, got {}",
+            self.scale
+        );
+        ensure!(
+            self.weld_tol_mm.is_finite()
+                && (MIN_WELD_TOL_MM..=MAX_WELD_TOL_MM).contains(&self.weld_tol_mm),
+            "`weld_tol_mm` must be between {MIN_WELD_TOL_MM:e} and {MAX_WELD_TOL_MM}, got {}",
+            self.weld_tol_mm
+        );
+        Ok(())
+    }
+}
 /// Maximum nesting depth for 3MF `<components>` references.
 const MAX_3MF_COMPONENT_DEPTH: usize = 32;
 /// 3MF core model relationship type URI.
@@ -78,8 +119,12 @@ fn expand_home(raw: &str) -> Result<PathBuf> {
     }
 }
 
-/// Welds coincident vertices on a `1e-5 mm` grid and builds a watertight [`Manifold`].
+/// Welds coincident vertices on a configurable grid and builds a watertight [`Manifold`].
 struct MeshBuilder {
+    coord_scale: f64,
+    weld_tol_mm: f64,
+    weld_scale: f64,
+    max_coord: f64,
     vert_map: HashMap<(i64, i64, i64), u64>,
     vert_props: Vec<f64>,
     tri_indices: Vec<u64>,
@@ -87,10 +132,16 @@ struct MeshBuilder {
 }
 
 impl MeshBuilder {
-    fn with_capacity(est_tris: usize) -> Self {
+    fn with_capacity(est_tris: usize, coord_scale: f64, weld_tol_mm: f64) -> Self {
         let est_tris = est_tris.min(geom::MAX_TRIANGLES);
         let est_verts = (est_tris / 2).max(16);
+        let weld_scale = 1.0 / weld_tol_mm;
+        let max_coord = MAX_COORD_ABS.min(MAX_QUANTIZED_ABS * weld_tol_mm);
         Self {
+            coord_scale,
+            weld_tol_mm,
+            weld_scale,
+            max_coord,
             vert_map: HashMap::with_capacity(est_verts),
             vert_props: Vec::with_capacity(est_verts * 3),
             tri_indices: Vec::with_capacity(est_tris * 3),
@@ -98,22 +149,30 @@ impl MeshBuilder {
         }
     }
 
-    fn quantize(p: [f64; 3], label: &str) -> Result<(i64, i64, i64)> {
+    fn scale_and_quantize(&self, raw: [f64; 3], label: &str) -> Result<([f64; 3], (i64, i64, i64))> {
+        let p = [
+            raw[0] * self.coord_scale,
+            raw[1] * self.coord_scale,
+            raw[2] * self.coord_scale,
+        ];
         for c in p {
             ensure!(
-                c.is_finite() && c.abs() <= MAX_COORD_ABS,
-                "{label}: vertex coordinate {c} is not finite or exceeds ±{MAX_COORD_ABS:.0} mm"
+                c.is_finite() && c.abs() <= self.max_coord,
+                "{label}: scaled vertex coordinate {c} is not finite or exceeds ±{:.3e} mm at weld_tol_mm={:.3e}",
+                self.max_coord,
+                self.weld_tol_mm
             );
         }
-        Ok((
-            (p[0] * WELD_SCALE).round() as i64,
-            (p[1] * WELD_SCALE).round() as i64,
-            (p[2] * WELD_SCALE).round() as i64,
-        ))
+        let key = (
+            (p[0] * self.weld_scale).round() as i64,
+            (p[1] * self.weld_scale).round() as i64,
+            (p[2] * self.weld_scale).round() as i64,
+        );
+        Ok((p, key))
     }
 
-    fn insert_vertex(&mut self, p: [f64; 3], label: &str) -> Result<u64> {
-        let key = Self::quantize(p, label)?;
+    fn insert_vertex(&mut self, raw: [f64; 3], label: &str) -> Result<u64> {
+        let (p, key) = self.scale_and_quantize(raw, label)?;
         if let Some(&idx) = self.vert_map.get(&key) {
             return Ok(idx);
         }
@@ -155,7 +214,7 @@ impl MeshBuilder {
                 ensure!(!exec.is_cancelled(), "the script ran out of time");
                 // Fall back to Manifold's edge-weld pass in case coincident vertices straddled a
                 // quantization boundary.
-                let merged = meshgl.merge(1.0 / WELD_SCALE);
+                let merged = meshgl.merge(self.weld_tol_mm);
                 Manifold::from_meshgl64_with_context(exec, &merged).map_err(|_| {
                     anyhow!(
                         "{label}: mesh is not a valid watertight manifold ({first_err}); repair open edges, self-intersections, or non-manifold faces before importing"
@@ -180,14 +239,20 @@ impl MeshBuilder {
 // ── STL import ──────────────────────────────────────────────────────
 
 /// Imports a binary or ASCII STL file as a watertight [`Solid`].
-pub fn import_stl(path: &str, exec: &ExecutionContext) -> Result<Solid> {
+pub fn import_stl(path: &str, opts: &ImportOptions, exec: &ExecutionContext) -> Result<Solid> {
+    opts.validate()?;
     let (resolved, bytes) = read_import_file(path)?;
     let label = format!("importStl({:?})", resolved.display());
-    let manifold = parse_stl(&bytes, exec, &label)?;
+    let manifold = parse_stl(&bytes, opts, exec, &label)?;
     Ok(Solid::from(manifold))
 }
 
-fn parse_stl(bytes: &[u8], exec: &ExecutionContext, label: &str) -> Result<Manifold> {
+fn parse_stl(
+    bytes: &[u8],
+    opts: &ImportOptions,
+    exec: &ExecutionContext,
+    label: &str,
+) -> Result<Manifold> {
     ensure!(!bytes.is_empty(), "{label}: STL file is empty");
     let exact_binary = is_exact_binary_stl(bytes);
     let looks_ascii = looks_like_ascii_stl(bytes);
@@ -195,25 +260,25 @@ fn parse_stl(bytes: &[u8], exec: &ExecutionContext, label: &str) -> Result<Manif
     if looks_ascii && exact_binary {
         // Rare coincidence where an ASCII STL has the exact length implied by bytes[80..84].
         if let Ok(text) = std::str::from_utf8(bytes)
-            && let Ok(m) = parse_ascii_stl(text, exec, label)
+            && let Ok(m) = parse_ascii_stl(text, opts, exec, label)
         {
             return Ok(m);
         }
-        return parse_binary_stl(bytes, exec, label);
+        return parse_binary_stl(bytes, opts, exec, label);
     }
     if looks_ascii {
         let text = std::str::from_utf8(bytes)
             .map_err(|_| anyhow!("{label}: ASCII STL is not valid UTF-8"))?;
-        return parse_ascii_stl(text, exec, label);
+        return parse_ascii_stl(text, opts, exec, label);
     }
     if exact_binary {
-        return parse_binary_stl(bytes, exec, label);
+        return parse_binary_stl(bytes, opts, exec, label);
     }
 
     if let Ok(text) = std::str::from_utf8(bytes)
         && starts_with_solid_keyword(text)
     {
-        return parse_ascii_stl(text, exec, label);
+        return parse_ascii_stl(text, opts, exec, label);
     }
     if bytes.len() < 84 {
         bail!(
@@ -275,7 +340,12 @@ fn looks_like_ascii_stl(bytes: &[u8]) -> bool {
         })
 }
 
-fn parse_binary_stl(bytes: &[u8], exec: &ExecutionContext, label: &str) -> Result<Manifold> {
+fn parse_binary_stl(
+    bytes: &[u8],
+    opts: &ImportOptions,
+    exec: &ExecutionContext,
+    label: &str,
+) -> Result<Manifold> {
     ensure!(bytes.len() >= 84, "{label}: truncated binary STL header");
     let tri_count = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
     ensure!(tri_count > 0, "{label}: binary STL contains 0 triangles");
@@ -291,7 +361,7 @@ fn parse_binary_stl(bytes: &[u8], exec: &ExecutionContext, label: &str) -> Resul
         bytes.len()
     );
 
-    let mut builder = MeshBuilder::with_capacity(tri_count);
+    let mut builder = MeshBuilder::with_capacity(tri_count, opts.scale, opts.weld_tol_mm);
     let read_vec3 = |chunk: &[u8]| -> [f64; 3] {
         [
             f64::from(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])),
@@ -313,8 +383,13 @@ fn parse_binary_stl(bytes: &[u8], exec: &ExecutionContext, label: &str) -> Resul
     builder.finish(exec, label)
 }
 
-fn parse_ascii_stl(text: &str, exec: &ExecutionContext, label: &str) -> Result<Manifold> {
-    let mut builder = MeshBuilder::with_capacity(256);
+fn parse_ascii_stl(
+    text: &str,
+    opts: &ImportOptions,
+    exec: &ExecutionContext,
+    label: &str,
+) -> Result<Manifold> {
+    let mut builder = MeshBuilder::with_capacity(256, opts.scale, opts.weld_tol_mm);
     let mut saw_solid = false;
     let mut in_solid = false;
     let mut in_facet = false;
@@ -413,15 +488,45 @@ fn parse_ascii_stl(text: &str, exec: &ExecutionContext, label: &str) -> Result<M
 // ── 3MF import ──────────────────────────────────────────────────────
 
 /// Imports a 3MF archive, unioning its build objects (with transforms) into a watertight [`Solid`].
-pub fn import_3mf(path: &str, exec: &ExecutionContext) -> Result<Solid> {
+pub fn import_3mf(path: &str, opts: &ImportOptions, exec: &ExecutionContext) -> Result<Solid> {
+    let mut parts = import_3mf_parts_labeled(path, opts, exec, "import3mf")?;
+    let combined = if parts.len() == 1 {
+        parts.pop().unwrap().1
+    } else {
+        let solids: Vec<Solid> = parts.into_iter().map(|(_, s)| s).collect();
+        Solid::union_all(&solids)
+    };
+    ensure!(
+        !combined.is_empty(),
+        "import3mf({path:?}): 3MF union produced an empty solid"
+    );
+    Ok(combined)
+}
+
+/// Imports a 3MF archive as separate named [`Solid`] parts (one per build item / model object).
+pub fn import_3mf_parts(
+    path: &str,
+    opts: &ImportOptions,
+    exec: &ExecutionContext,
+) -> Result<Vec<(String, Solid)>> {
+    import_3mf_parts_labeled(path, opts, exec, "import3mfParts")
+}
+
+fn import_3mf_parts_labeled(
+    path: &str,
+    opts: &ImportOptions,
+    exec: &ExecutionContext,
+    fn_name: &str,
+) -> Result<Vec<(String, Solid)>> {
+    opts.validate()?;
     let (resolved, bytes) = read_import_file(path)?;
-    let label = format!("import3mf({:?})", resolved.display());
+    let label = format!("{fn_name}({:?})", resolved.display());
     let mut archive = ZipArchive::new(Cursor::new(bytes))
         .with_context(|| format!("{label}: file is not a valid 3MF ZIP archive"))?;
 
     let model_path = locate_3mf_model_path(&mut archive)?;
     let mut model_cache: HashMap<String, Parsed3mfModel> = HashMap::new();
-    let main_model = load_3mf_model(&mut archive, &model_path, exec, &label)?;
+    let main_model = load_3mf_model(&mut archive, &model_path, opts.scale, exec, &label)?;
     model_cache.insert(model_path.clone(), main_model);
 
     let main_items: Vec<(String, DAffine3)> = {
@@ -454,10 +559,20 @@ pub fn import_3mf(path: &str, exec: &ExecutionContext) -> Result<Solid> {
     );
 
     let mut manifold_cache: HashMap<(String, String), Manifold> = HashMap::new();
-    let mut solids: Vec<Solid> = Vec::new();
+    let mut named_parts: Vec<(String, Solid)> = Vec::new();
+    let mut used_names: HashSet<String> = HashSet::new();
     let mut total_tris: usize = 0;
 
     for (object_id, transform) in main_items {
+        let base_name = model_cache[&model_path]
+            .objects
+            .get(&object_id)
+            .and_then(|o| o.name.as_deref())
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("object_{object_id}"));
+        let mut item_solids: Vec<Solid> = Vec::new();
         instantiate_3mf_object(
             &mut archive,
             &mut model_cache,
@@ -466,27 +581,46 @@ pub fn import_3mf(path: &str, exec: &ExecutionContext) -> Result<Solid> {
             &object_id,
             transform,
             0,
+            opts,
             exec,
             &label,
-            &mut solids,
+            &mut item_solids,
             &mut total_tris,
         )?;
+        if item_solids.is_empty() {
+            continue;
+        }
+        let part_solid = if item_solids.len() == 1 {
+            item_solids.pop().unwrap()
+        } else {
+            Solid::union_all(&item_solids)
+        };
+        if part_solid.is_empty() {
+            continue;
+        }
+        let name = unique_part_name(&base_name, &mut used_names);
+        named_parts.push((name, part_solid));
     }
 
     ensure!(
-        !solids.is_empty(),
+        !named_parts.is_empty(),
         "{label}: 3MF build produced no solid geometry"
     );
-    let combined = if solids.len() == 1 {
-        solids.pop().unwrap()
-    } else {
-        Solid::union_all(&solids)
-    };
-    ensure!(
-        !combined.is_empty(),
-        "{label}: 3MF union produced an empty solid"
-    );
-    Ok(combined)
+    Ok(named_parts)
+}
+
+fn unique_part_name(base: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -498,6 +632,7 @@ fn instantiate_3mf_object(
     object_id: &str,
     transform: DAffine3,
     depth: usize,
+    opts: &ImportOptions,
     exec: &ExecutionContext,
     label: &str,
     out: &mut Vec<Solid>,
@@ -510,7 +645,7 @@ fn instantiate_3mf_object(
     );
 
     if !model_cache.contains_key(model_path) {
-        let loaded = load_3mf_model(archive, model_path, exec, label)?;
+        let loaded = load_3mf_model(archive, model_path, opts.scale, exec, label)?;
         model_cache.insert(model_path.to_string(), loaded);
     }
 
@@ -530,7 +665,7 @@ fn instantiate_3mf_object(
             let model = &model_cache[model_path];
             let mesh = model.objects[object_id].mesh.as_ref().unwrap();
             let obj_label = format!("{label} object {object_id:?}");
-            let m = build_3mf_mesh(mesh, exec, &obj_label)?;
+            let m = build_3mf_mesh(mesh, opts.weld_tol_mm, exec, &obj_label)?;
             manifold_cache.insert(cache_key, m.clone());
             m
         };
@@ -563,6 +698,7 @@ fn instantiate_3mf_object(
             &comp.object_id,
             combined_xform,
             depth + 1,
+            opts,
             exec,
             label,
             out,
@@ -573,8 +709,13 @@ fn instantiate_3mf_object(
     Ok(())
 }
 
-fn build_3mf_mesh(mesh: &Raw3mfMesh, exec: &ExecutionContext, label: &str) -> Result<Manifold> {
-    let mut builder = MeshBuilder::with_capacity(mesh.triangles.len());
+fn build_3mf_mesh(
+    mesh: &Raw3mfMesh,
+    weld_tol_mm: f64,
+    exec: &ExecutionContext,
+    label: &str,
+) -> Result<Manifold> {
+    let mut builder = MeshBuilder::with_capacity(mesh.triangles.len(), 1.0, weld_tol_mm);
     for (idx, &[v1, v2, v3]) in mesh.triangles.iter().enumerate() {
         if idx % 4096 == 0 && exec.is_cancelled() {
             bail!("the script ran out of time");
@@ -697,6 +838,7 @@ struct Component3mf {
 }
 
 struct Object3mf {
+    name: Option<String>,
     object_type: Option<String>,
     mesh: Option<Raw3mfMesh>,
     components: Vec<Component3mf>,
@@ -716,11 +858,12 @@ struct Parsed3mfModel {
 fn load_3mf_model(
     archive: &mut ZipArchive<Cursor<Vec<u8>>>,
     model_path: &str,
+    extra_scale: f64,
     exec: &ExecutionContext,
     label: &str,
 ) -> Result<Parsed3mfModel> {
     let xml = read_zip_entry_string(archive, model_path, MAX_3MF_XML_BYTES, label)?;
-    parse_3mf_model_xml(&xml, exec, label)
+    parse_3mf_model_xml(&xml, extra_scale, exec, label)
 }
 
 fn parse_3mf_unit_scale(unit: Option<&str>, label: &str) -> Result<f64> {
@@ -782,10 +925,11 @@ fn attr<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
 
 fn parse_3mf_model_xml(
     xml: &str,
+    extra_scale: f64,
     exec: &ExecutionContext,
     label: &str,
 ) -> Result<Parsed3mfModel> {
-    let mut unit_scale = 1.0_f64;
+    let mut unit_scale = extra_scale;
     let mut objects: HashMap<String, Object3mf> = HashMap::new();
     let mut object_order: Vec<String> = Vec::new();
     let mut build_items: Vec<BuildItem3mf> = Vec::new();
@@ -808,12 +952,13 @@ fn parse_3mf_model_xml(
                 self_closing,
             } => {
                 if name.eq_ignore_ascii_case("model") {
-                    unit_scale = parse_3mf_unit_scale(attr(&attrs, "unit"), label)?;
+                    unit_scale = parse_3mf_unit_scale(attr(&attrs, "unit"), label)? * extra_scale;
                 } else if name.eq_ignore_ascii_case("object") {
                     let id = attr(&attrs, "id")
                         .ok_or_else(|| anyhow!("{label}: <object> missing `id` attribute"))?
                         .to_string();
                     let obj = Object3mf {
+                        name: attr(&attrs, "name").map(str::to_string),
                         object_type: attr(&attrs, "type").map(str::to_string),
                         mesh: None,
                         components: Vec::new(),
@@ -1252,7 +1397,13 @@ endsolid cube
     #[test]
     fn ascii_stl_parses_and_welds_into_watertight_manifold() {
         let exec = ExecutionContext::new();
-        let m = parse_stl(unit_cube_ascii_stl().as_bytes(), &exec, "cube.stl").unwrap();
+        let m = parse_stl(
+            unit_cube_ascii_stl().as_bytes(),
+            &ImportOptions::default(),
+            &exec,
+            "cube.stl",
+        )
+        .unwrap();
         assert!((m.volume() - 1000.0).abs() < 1e-4, "vol={}", m.volume());
     }
 
@@ -1280,7 +1431,7 @@ endsolid cube
             buf.extend_from_slice(&0u16.to_le_bytes());
         }
         let exec = ExecutionContext::new();
-        let m = parse_stl(&buf, &exec, "tet.stl").unwrap();
+        let m = parse_stl(&buf, &ImportOptions::default(), &exec, "tet.stl").unwrap();
         let expected_vol = 1000.0 / 6.0;
         assert!(
             (m.volume() - expected_vol).abs() < 1e-3,
@@ -1297,10 +1448,49 @@ endsolid cube
             "",
         );
         let exec = ExecutionContext::new();
-        let err = parse_stl(open.as_bytes(), &exec, "open.stl")
-            .unwrap_err()
-            .to_string();
+        let err = parse_stl(
+            open.as_bytes(),
+            &ImportOptions::default(),
+            &exec,
+            "open.stl",
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("watertight manifold"), "{err}");
+    }
+
+    #[test]
+    fn stl_scale_and_weld_quantization_guard_work() {
+        let exec = ExecutionContext::new();
+        let scaled = parse_stl(
+            unit_cube_ascii_stl().as_bytes(),
+            &ImportOptions {
+                scale: 2.0,
+                weld_tol_mm: 1e-3,
+            },
+            &exec,
+            "scaled.stl",
+        )
+        .unwrap();
+        assert!(
+            (scaled.volume() - 8000.0).abs() < 1e-2,
+            "vol={}",
+            scaled.volume()
+        );
+
+        // Huge scale at fine weld tolerance trips the dynamic i64 overflow guard cleanly.
+        let huge = parse_stl(
+            unit_cube_ascii_stl().as_bytes(),
+            &ImportOptions {
+                scale: 1e12,
+                weld_tol_mm: 1e-7,
+            },
+            &exec,
+            "huge.stl",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(huge.contains("exceeds"), "{huge}");
     }
 
     #[test]

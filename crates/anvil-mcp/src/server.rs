@@ -291,10 +291,6 @@ impl AnvilMcpServer {
         state.design.clone().context(NO_DESIGN)
     }
 
-    async fn assembly(&self) -> Result<Arc<Assembly>> {
-        Ok(self.design().await?.assembly)
-    }
-
     async fn sync_fields(
         &self,
         fields: &mut Map<String, Value>,
@@ -931,8 +927,10 @@ impl AnvilMcpServer {
                        explicit cameras, section cuts, exploded views, part hiding (`hidden_parts`), \
                        per-part transparency (`part_opacity`), part highlighting and an overhang \
                        heatmap. `scene_name` previews a `.scene()` of the script with its own \
-                       `params` (`params_applied`), `view` and ground, which leaves the current \
-                       design as it is. When the Anvil GUI has Follow enabled, the viewport tracks \
+                       `params` (`params_applied`), `view` and ground, and optional `params` \
+                       overrides parameters on a throwaway copy (layering on top of `scene_name` \
+                       when both are given) without changing the loaded design. When the Anvil GUI \
+                       has Follow enabled and parameters were not overridden, the viewport tracks \
                        this view.",
         annotations(
             title = "Render views",
@@ -948,16 +946,33 @@ impl AnvilMcpServer {
     ) -> ToolResult {
         let design = self.design().await?;
         let scene_name = request.scene_name.clone();
+        let req_params = request.params.clone();
         let (plan, staged) = match &scene_name {
             Some(name) => {
-                let params = &find_scene(&design.assembly, name)?.params;
-                let staged = design.evaluate_for_case_params(params).await?;
-                let scene = find_scene(&staged.assembly, name)
-                    .with_context(|| under_own_params("scene", name))?;
+                let mut merged = find_scene(&design.assembly, name)?.params.clone();
+                if let Some(extra) = &req_params {
+                    merged.extend(extra.clone());
+                }
+                let staged = design.evaluate_for_case_params(&merged).await?;
+                let scene = find_scene(&staged.assembly, name).with_context(|| {
+                    if req_params.is_some() {
+                        format!(
+                            "the script no longer declares scene '{name}' once the requested params apply"
+                        )
+                    } else {
+                        under_own_params("scene", name)
+                    }
+                })?;
                 let plan = ViewPlan::for_scene(request, &staged.assembly, scene)?;
                 (plan, Some(staged))
             }
-            None => (ViewPlan::new(request)?, None),
+            None => {
+                let staged = match &req_params {
+                    Some(params) => Some(design.evaluate_for_case_params(params).await?),
+                    None => None,
+                };
+                (ViewPlan::new(request)?, staged)
+            }
         };
         let params_changed = staged.as_ref().is_some_and(|staged| staged.params_changed);
         let view_sync = plan.bridge_view_sync(Some(design.fingerprint()));
@@ -992,8 +1007,10 @@ impl AnvilMcpServer {
                        distance, closest surface points, and topological `relation` (`fixed`, \
                        `coupled`, `jointed`, or `unrelated`) between them. Without, returns the \
                        same for every pair of parts plus the overall size and printed mass. \
-                       Distances are in mm; negative ones are overlaps. Always includes bounds, \
-                       size, volume, mass and center of mass of the parts involved.",
+                       Distances are in mm; negative ones are overlaps. Optional `params` evaluates \
+                       on a throwaway copy (`params_applied`) without changing the loaded design. \
+                       Always includes bounds, size, volume, mass and center of mass of the parts \
+                       involved.",
         annotations(title = "Measure", read_only_hint = true, open_world_hint = false)
     )]
     pub async fn measure(&self, Parameters(request): Parameters<MeasureRequest>) -> ToolResult {
@@ -1009,12 +1026,22 @@ impl AnvilMcpServer {
                 return Err(error.into());
             }
         };
-        let assembly = self.assembly().await?;
-        let fields = blocking(move || match pair {
+        let design = self.design().await?;
+        let staged = match &request.params {
+            Some(params) => Some(design.evaluate_for_case_params(params).await?),
+            None => None,
+        };
+        let assembly = staged
+            .as_ref()
+            .map_or_else(|| design.assembly.clone(), |s| s.assembly.clone());
+        let mut fields = blocking(move || match pair {
             Some((a, b)) => measure_pair(&assembly, &a, &b, min_clearance),
             None => Ok(measure_all(&assembly, min_clearance)),
         })
         .await?;
+        if let Some(staged) = staged {
+            staged.insert_fields(&mut fields);
+        }
         Ok(success(fields, []))
     }
 
@@ -1026,8 +1053,9 @@ impl AnvilMcpServer {
                        relations), with concrete warnings. Parts are checked as designed in \
                        `print_mode: \"separate\"` (default, each on its own bed plane) or \
                        `\"in_place\"` (shared global bed plane), or turned onto their best print \
-                       face with `auto_orient: true`. Attaches a view from below in which faces \
-                       that need support are colored yellow to red.",
+                       face with `auto_orient: true`. Optional `params` evaluates on a throwaway \
+                       copy (`params_applied`, skipping GUI sync when changed). Attaches a view \
+                       from below in which faces that need support are colored yellow to red.",
         annotations(
             title = "Analyze printability",
             read_only_hint = false,
@@ -1059,8 +1087,15 @@ impl AnvilMcpServer {
         }
 
         let design = self.design().await?;
+        let staged = match &request.params {
+            Some(params) => Some(design.evaluate_for_case_params(params).await?),
+            None => None,
+        };
+        let params_changed = staged.as_ref().is_some_and(|s| s.params_changed);
         let design_hash = design.fingerprint();
-        let assembly = design.assembly.clone();
+        let assembly = staged
+            .as_ref()
+            .map_or_else(|| design.assembly.clone(), |s| s.assembly.clone());
         let renderer = self.renderer.clone();
         let (report, heatmap) = blocking(move || {
             let print_poses = auto_orient.then(|| {
@@ -1098,20 +1133,27 @@ impl AnvilMcpServer {
             return Err(anyhow!("the report is not a JSON object").into());
         };
         fields.insert("auto_orient".into(), auto_orient.into());
-        let synced = self
-            .send_view_sync(
-                &design,
-                BridgeCommand::SetView(BridgeViewSync {
-                    mode: Some("print".into()),
-                    overhang_heatmap: Some(true),
-                    overhang_angle_deg: Some(overhang_angle),
-                    auto_orient: Some(auto_orient),
-                    expected_design_hash: Some(design_hash),
-                    ..BridgeViewSync::default()
-                }),
-            )
-            .await;
-        self.sync_fields(&mut fields, synced).await;
+        if let Some(staged) = staged {
+            staged.insert_fields(&mut fields);
+        }
+        if params_changed {
+            fields.insert("bridge_synced".into(), false.into());
+        } else {
+            let synced = self
+                .send_view_sync(
+                    &design,
+                    BridgeCommand::SetView(BridgeViewSync {
+                        mode: Some("print".into()),
+                        overhang_heatmap: Some(true),
+                        overhang_angle_deg: Some(overhang_angle),
+                        auto_orient: Some(auto_orient),
+                        expected_design_hash: Some(design_hash),
+                        ..BridgeViewSync::default()
+                    }),
+                )
+                .await;
+            self.sync_fields(&mut fields, synced).await;
+        }
         let mut image = None;
         match heatmap {
             Some(Ok(png)) => {
@@ -1264,8 +1306,9 @@ impl AnvilMcpServer {
                        colors) or .stl (one merged mesh). Use `layout: \"print\"` to orient \
                        printable parts onto Z = 0 (honouring `print_up`, auto-orienting by \
                        default for `overhang_angle_deg` and `bed_size_mm`) and pack them \
-                       side-by-side, returning `packed_bounds_mm`. An existing file is \
-                       overwritten.",
+                       side-by-side, returning `packed_bounds_mm`. Optional `params` exports a \
+                       throwaway copy (`params_applied`) without changing the loaded design. An \
+                       existing file is overwritten.",
         annotations(
             title = "Export model",
             destructive_hint = true,
@@ -1287,8 +1330,15 @@ impl AnvilMcpServer {
             positive("bed_size_mm", side)?;
         }
         let overhang_angle = images::overhang_angle(request.overhang_angle_deg)?;
-        let assembly = self.assembly().await?;
-        let fields = blocking(move || {
+        let design = self.design().await?;
+        let staged = match &request.params {
+            Some(params) => Some(design.evaluate_for_case_params(params).await?),
+            None => None,
+        };
+        let assembly = staged
+            .as_ref()
+            .map_or_else(|| design.assembly.clone(), |s| s.assembly.clone());
+        let mut fields = blocking(move || {
             export(
                 &assembly,
                 path,
@@ -1302,6 +1352,9 @@ impl AnvilMcpServer {
             )
         })
         .await?;
+        if let Some(staged) = staged {
+            staged.insert_fields(&mut fields);
+        }
         Ok(success(fields, []))
     }
 
@@ -1413,8 +1466,10 @@ impl AnvilMcpServer {
                        (material, infill, size, mass), hardware BOM, ordered assembly steps \
                        (using explicit asm.step() entries or auto-generated from topology), \
                        printable Markdown, and an optional step-by-step visual assembly sheet PNG. \
+                       `steps` selects specific 1-based step numbers (up to 8) for the PNG sheet. \
                        `step_progress` below 1 shows the parts on their way in, with dashed lines \
-                       to where they go.",
+                       to where they go. Optional `params` evaluates on a throwaway copy \
+                       (`params_applied`, skipping GUI sync when changed).",
         annotations(
             title = "Get build guide",
             read_only_hint = false,
@@ -1428,10 +1483,15 @@ impl AnvilMcpServer {
         Parameters(request): Parameters<GetBuildGuideRequest>,
     ) -> ToolResult {
         images::step_progress(request.step_progress)?;
+        let selected_steps = request
+            .steps
+            .as_deref()
+            .map(images::validate_step_selection)
+            .transpose()?;
         let render_plan = request
             .render_steps
             .unwrap_or(true)
-            .then(|| BuildStepsPlan::new(&request))
+            .then(|| BuildStepsPlan::new(&request, selected_steps.clone()))
             .transpose()?;
         let save_md = request
             .save_markdown_to
@@ -1439,11 +1499,29 @@ impl AnvilMcpServer {
             .map(images::markdown_path)
             .transpose()?;
         let design = self.design().await?;
+        let staged = match &request.params {
+            Some(params) => Some(design.evaluate_for_case_params(params).await?),
+            None => None,
+        };
+        let params_changed = staged.as_ref().is_some_and(|s| s.params_changed);
         let design_hash = design.fingerprint();
-        let assembly = design.assembly.clone();
+        let assembly = staged
+            .as_ref()
+            .map_or_else(|| design.assembly.clone(), |s| s.assembly.clone());
         let renderer = self.renderer.clone();
         let (mut fields, image) = blocking(move || {
             let steps = assembly.effective_build_steps();
+            if let Some(indices) = &selected_steps {
+                for &idx in indices {
+                    if idx >= steps.len() {
+                        bail!(
+                            "requested step {} is out of range (assembly has {} step(s))",
+                            idx + 1,
+                            steps.len()
+                        );
+                    }
+                }
+            }
             let markdown = assembly.build_guide_markdown();
             if let Some(path) = &save_md {
                 if let Some(parent) = path.parent() {
@@ -1516,18 +1594,25 @@ impl AnvilMcpServer {
         if fields.get("name").and_then(Value::as_str) == Some("") {
             fields.insert("name".into(), json!("Anvil Assembly"));
         }
-        let synced = self
-            .send_view_sync(
-                &design,
-                BridgeCommand::SetView(BridgeViewSync {
-                    mode: Some("assembly".into()),
-                    build_step: Some(0),
-                    expected_design_hash: Some(design_hash),
-                    ..BridgeViewSync::default()
-                }),
-            )
-            .await;
-        self.sync_fields(&mut fields, synced).await;
+        if let Some(staged) = staged {
+            staged.insert_fields(&mut fields);
+        }
+        if params_changed {
+            fields.insert("bridge_synced".into(), false.into());
+        } else {
+            let synced = self
+                .send_view_sync(
+                    &design,
+                    BridgeCommand::SetView(BridgeViewSync {
+                        mode: Some("assembly".into()),
+                        build_step: Some(0),
+                        expected_design_hash: Some(design_hash),
+                        ..BridgeViewSync::default()
+                    }),
+                )
+                .await;
+            self.sync_fields(&mut fields, synced).await;
+        }
         Ok(success(fields, image))
     }
 }

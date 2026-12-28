@@ -3,7 +3,7 @@
 use crate::args::{Args, Opts};
 use crate::bindings::{Entry, JsSolid, define, script_class};
 use crate::check::validate_sim_check;
-use crate::geom::{MAX_COMPOUND_UNION_HULLS, Solid, convex_hull_points, rotation_xyz_deg};
+use crate::geom::{MAX_COLLIDER_HULLS, Solid, convex_hull_points, rotation_xyz_deg};
 use crate::runtime::HostRef;
 use anvil_core::{
     Assembly, AssemblyStep, BomItem, ColliderHint, JointDef, JointKind, LoadCase, Material,
@@ -61,7 +61,7 @@ pub const ASSEMBLY_METHODS: &[Entry] = &[
         add_part(a, "payload", true)
     }),
     (
-        "joint({ name, kind, parent, child, anchor, axis, limits?, motor_velocity?, motor_max_force?, gear_ratio?, contacts? })",
+        "joint({ name, kind, parent, child, anchor, axis, limits?, motor_velocity?, motor_max_force?, gear_ratio?, contacts?, stiffness?, damping?, rest_pos?, friction? })",
         add_joint,
     ),
     ("test(name, opts?)", add_test),
@@ -233,9 +233,9 @@ fn append_collider_solid(
     }
     match &piece.collider_hint {
         Some(ColliderHint::CompoundConvex(hulls)) => {
-            if out.len().saturating_add(hulls.len()) > MAX_COMPOUND_UNION_HULLS {
+            if out.len().saturating_add(hulls.len()) > MAX_COLLIDER_HULLS {
                 return Err(o.error(format!(
-                    "`collider` exceeds the maximum of {MAX_COMPOUND_UNION_HULLS} convex pieces"
+                    "`collider` exceeds the maximum of {MAX_COLLIDER_HULLS} convex pieces"
                 )));
             }
             out.extend(hulls.iter().cloned());
@@ -248,9 +248,9 @@ fn append_collider_solid(
                      or a `union()` of convex solids"
                 )));
             };
-            if out.len().saturating_add(1) > MAX_COMPOUND_UNION_HULLS {
+            if out.len().saturating_add(1) > MAX_COLLIDER_HULLS {
                 return Err(o.error(format!(
-                    "`collider` exceeds the maximum of {MAX_COMPOUND_UNION_HULLS} convex pieces"
+                    "`collider` exceeds the maximum of {MAX_COLLIDER_HULLS} convex pieces"
                 )));
             }
             out.push(pts);
@@ -355,15 +355,7 @@ fn add_part<'js>(a: &Args<'js>, method: &str, is_payload: bool) -> Result<Value<
         return Err(o.error("a part with this name already exists"));
     }
 
-    let material = match o.string("material")? {
-        None => Material::default(),
-        Some(mat) => Material::try_preset(&mat).ok_or_else(|| {
-            o.error(format!(
-                "unknown material {mat:?}; known materials: {}",
-                Material::KNOWN_PRESETS.join(", ")
-            ))
-        })?,
-    };
+    let material = parse_material(a, &o)?;
     let [rx, ry, rz] = o.vector("rot")?.unwrap_or_default();
     let rotation = DQuat::from_mat3(&rotation_xyz_deg(rx, ry, rz)).normalize();
     let infill = o.number_in(
@@ -425,6 +417,105 @@ fn add_part<'js>(a: &Args<'js>, method: &str, is_payload: bool) -> Result<Value<
     Ok(a.this.clone())
 }
 
+fn parse_material<'js>(a: &Args<'js>, o: &Opts<'js>) -> Result<Material> {
+    let Some(val) = o.get("material")? else {
+        return Ok(Material::default());
+    };
+    if let Some(s) = val.as_string() {
+        let name = s.to_string()?;
+        return Material::try_preset(&name).ok_or_else(|| {
+            o.error(format!(
+                "unknown material {name:?}; known materials: {}",
+                Material::KNOWN_PRESETS.join(", ")
+            ))
+        });
+    }
+    if val.is_array() || !val.is_object() {
+        return Err(o.error(
+            "`material` must be a preset name (e.g. \"PLA\") or an object \
+             `{ base?, name?, density_g_cm3?, friction?, restitution?, youngs_modulus_mpa?, \
+             yield_strength_mpa?, layer_yield_ratio? }`",
+        ));
+    }
+    let keys = &[
+        "base",
+        "name",
+        "density_g_cm3",
+        "friction",
+        "restitution",
+        "youngs_modulus_mpa",
+        "yield_strength_mpa",
+        "layer_yield_ratio",
+    ];
+    let mo = Opts::from_value(&a.ctx, "material".into(), Some(val), keys)?;
+    let base_name = mo.string("base")?;
+    let mut mat = match base_name.as_deref() {
+        Some(base) => Material::try_preset(base).ok_or_else(|| {
+            mo.error(format!(
+                "unknown base material {base:?}; known materials: {}",
+                Material::KNOWN_PRESETS.join(", ")
+            ))
+        })?,
+        None => Material::default(),
+    };
+    let base_yield = mat.yield_strength_mpa();
+    let base_ratio = mat.effective_layer_yield_ratio();
+    let orig_name = mat.name.clone();
+
+    if let Some(custom_name) = mo.string("name")? {
+        if custom_name.trim().is_empty() {
+            return Err(mo.error("`name` must not be empty"));
+        }
+        mat.name = custom_name;
+    } else if base_name.is_none() {
+        mat.name = "Custom".into();
+    }
+    if let Some(d) = f32_positive(&mo, "density_g_cm3")? {
+        mat.density_g_cm3 = d;
+    }
+    if let Some(f) = f32_non_neg(&mo, "friction")? {
+        mat.friction = f;
+    }
+    if let Some(r) = mo.number_in("restitution", 0.0..=1.0, "between 0 and 1")? {
+        mat.restitution = r as f32;
+    }
+    if let Some(e) = f32_positive(&mo, "youngs_modulus_mpa")? {
+        mat.youngs_modulus_mpa = e;
+    }
+    let yield_override = f32_positive(&mo, "yield_strength_mpa")?;
+    let ratio_override = match f32_positive(&mo, "layer_yield_ratio")? {
+        Some(r) if r > 1.0 => {
+            return Err(mo.error(format!(
+                "`layer_yield_ratio` must be in (0, 1], got {r}"
+            )));
+        }
+        other => other,
+    };
+    let renamed = mat.name != orig_name;
+    mat.yield_strength_mpa = yield_override.or_else(|| renamed.then_some(base_yield));
+    mat.layer_yield_ratio = ratio_override.or_else(|| renamed.then_some(base_ratio));
+    Ok(mat)
+}
+
+fn parse_gravity(o: &Opts<'_>) -> Result<(bool, Option<[f32; 3]>)> {
+    let Some(val) = o.get("gravity")? else {
+        return Ok((true, None));
+    };
+    if let Some(b) = val.as_bool() {
+        return Ok((b, None));
+    }
+    if val.is_array() {
+        let Some(v) = f32_vec(o, "gravity")? else {
+            return Err(o.error("`gravity` must be a boolean or a 3-number vector [gx, gy, gz] in m/s^2"));
+        };
+        if v == [0.0; 3] {
+            return Ok((false, None));
+        }
+        return Ok((true, Some(v)));
+    }
+    Err(o.error("`gravity` must be a boolean or a 3-number vector [gx, gy, gz] in m/s^2"))
+}
+
 fn add_joint<'js>(a: &Args<'js>) -> Result<Value<'js>> {
     let keys = &[
         "name",
@@ -438,6 +529,10 @@ fn add_joint<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         "motor_max_force",
         "gear_ratio",
         "contacts",
+        "stiffness",
+        "damping",
+        "rest_pos",
+        "friction",
     ];
     let unnamed = a.opts(0, "joint()", keys)?;
     let name = unnamed.require("name", unnamed.string("name")?)?;
@@ -453,6 +548,28 @@ fn add_joint<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         return Err(o.error(
             "`contacts: true` is only supported on \"revolute\", \"prismatic\", and \"spherical\" joints \
              (use `contact_mode: \"full_contact\"` for tooth contact on gears/racks)",
+        ));
+    }
+    let motor_velocity = f32_opt(&o, "motor_velocity")?;
+    let stiffness = f32_non_neg(&o, "stiffness")?;
+    let damping = f32_non_neg(&o, "damping")?;
+    let rest_pos = f32_opt(&o, "rest_pos")?;
+    let friction = f32_non_neg(&o, "friction")?;
+    let has_passive =
+        stiffness.is_some() || damping.is_some() || rest_pos.is_some() || friction.is_some();
+    if has_passive && !matches!(kind, JointKind::Revolute | JointKind::Prismatic) {
+        return Err(o.error(
+            "`stiffness`, `damping`, `rest_pos`, and `friction` are only supported on \
+             \"revolute\" and \"prismatic\" joints",
+        ));
+    }
+    if rest_pos.is_some() && !stiffness.is_some_and(|k| k > 0.0) {
+        return Err(o.error("`rest_pos` requires `stiffness` > 0"));
+    }
+    if motor_velocity.is_some() && has_passive {
+        return Err(o.error(
+            "`motor_velocity` cannot be combined with `stiffness`, `damping`, `rest_pos`, or \
+             `friction` on the same joint",
         ));
     }
 
@@ -480,10 +597,14 @@ fn add_joint<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         anchor: o.require("anchor", anchor)?,
         axis: o.require("axis", axis)?,
         limits,
-        motor_velocity: f32_opt(&o, "motor_velocity")?,
+        motor_velocity,
         motor_max_force: f32_non_neg(&o, "motor_max_force")?,
         gear_ratio: f32_opt(&o, "gear_ratio")?,
         contacts,
+        stiffness,
+        damping,
+        rest_pos,
+        friction,
         name,
     };
     let mut assembly = a.host.assembly.borrow_mut();
@@ -651,11 +772,13 @@ fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         .map(|source| validate_sim_check(&source).map_err(|e| o.error(e)))
         .transpose()?;
     let params = parse_param_overrides(&o)?;
+    let (gravity, gravity_mps2) = parse_gravity(&o)?;
     let d = SimTestDef::default();
     let test = SimTestDef {
         duration_s: f32_positive(&o, "duration_s")?.unwrap_or(d.duration_s),
         dt_s: f32_positive(&o, "dt_s")?.unwrap_or(d.dt_s),
-        gravity: o.boolean("gravity")?.unwrap_or(d.gravity),
+        gravity,
+        gravity_mps2,
         ground_plane: o.boolean("ground_plane")?.unwrap_or(d.ground_plane),
         ground_z_mm: f32_opt(&o, "ground_z_mm")?,
         ground_friction: f32_non_neg(&o, "ground_friction")?.unwrap_or(d.ground_friction),
@@ -701,10 +824,12 @@ fn add_scene<'js>(a: &Args<'js>) -> Result<Value<'js>> {
     if name.trim().is_empty() {
         return Err(o.error("`name` must not be empty"));
     }
+    let (gravity, gravity_mps2) = parse_gravity(&o)?;
     let d = PhysicsSceneDef::default();
     let scene = PhysicsSceneDef {
         description: o.string("description")?,
-        gravity: o.boolean("gravity")?.unwrap_or(d.gravity),
+        gravity,
+        gravity_mps2,
         ground_plane: o.boolean("ground_plane")?.unwrap_or(d.ground_plane),
         ground_z_mm: f32_opt(&o, "ground_z_mm")?,
         ground_friction: f32_non_neg(&o, "ground_friction")?.unwrap_or(d.ground_friction),
