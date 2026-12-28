@@ -2332,10 +2332,22 @@ assembly("pip_and_sim")
             .await,
     );
     assert_eq!(sim["status"], "passed", "{sim}");
-    assert!(sim["clearance_snapshots"].as_u64().unwrap() >= 2);
+    assert_eq!(sim["clearance_snapshots"].as_u64(), Some(10));
     assert_eq!(sim["resolved"]["colliders"]["base"], "convex_hull");
     assert_eq!(sim["resolved"]["default_motor_limits"], json!(["slide"]));
     assert!(sim["pair_clearances"].is_array());
+
+    // measure also tags ClearancePair.relation consistently.
+    let measured = json(
+        server
+            .measure(Parameters(MeasureRequest {
+                part_a: Some("base".into()),
+                part_b: Some("captive".into()),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(measured["clearance"]["relation"], "jointed", "{measured}");
 
     // analyze_printability supports print_mode: "in_place" and rejects in_place + auto_orient.
     let (pip, imgs) = unpack(

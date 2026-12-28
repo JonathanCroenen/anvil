@@ -388,7 +388,11 @@ pub fn overhang_heatmap(
     let assembly = &match print_poses {
         Some(poses) => posed(assembly, poses),
         None if in_place => {
-            let bounds = assembly.printable_bounds();
+            let bounds = assembly
+                .printable_parts()
+                .fold(anvil_core::Aabb3::empty(), |acc, part| {
+                    acc.union(&part.mesh.transformed(part.initial_pose.to_mat4()).bounds())
+                });
             let shift_z = if bounds.is_valid() { -bounds.min[2] } else { 0.0 };
             let shifted: BTreeMap<String, Pose> = assembly
                 .printable_parts()

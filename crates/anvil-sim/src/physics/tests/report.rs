@@ -396,7 +396,7 @@ fn joint_contacts_enables_parent_child_backstop_collision() {
         hinge.anchor = [0.0, 6.0, 6.0];
         hinge.axis = [1.0, 0.0, 0.0];
         hinge.motor_velocity = Some(1.5);
-        hinge.motor_max_force = Some(0.005);
+        hinge.motor_max_force = Some(0.002);
         hinge.contacts = contacts;
         let test = SimTestDef {
             duration_s: 1.0,
@@ -414,9 +414,10 @@ fn joint_contacts_enables_parent_child_backstop_collision() {
     assert!(motion(&ghost, "lid").total_rotation_deg > 70.0, "{}", ghost.summary);
 
     // With contacts: true, the lid collides with the backstop and stops well before 45°, in both
-    // Hybrid and KinematicCoupled modes, without emitting false touching events.
+    // Hybrid and KinematicCoupled modes, without jamming.
     for mode in [ContactMode::Hybrid, ContactMode::KinematicCoupled] {
         let stopped = build(true, mode);
+        assert!(!stopped.is_failed(), "{mode:?}: {}", stopped.summary);
         assert!(
             motion(&stopped, "lid").total_rotation_deg < 45.0,
             "{mode:?}: lid should stop on backstop, got {}",
@@ -435,6 +436,41 @@ fn joint_contacts_enables_parent_child_backstop_collision() {
         assert!(pair.contact_enabled);
         assert!(pair.start_distance_mm > 1.0);
     }
+
+    // contacts: true on ("base", "lid") does NOT leak across world_group to an unrelated fixed part
+    // under KinematicCoupled mode.
+    let mut other_fixed = part("other_fixed", box_mesh([40.0, 0.0, 0.0], [50.0, 10.0, 10.0]));
+    other_fixed.fixed = true;
+    let mut hinge = joint("hinge", JointKind::Revolute, "base", "lid");
+    hinge.anchor = [0.0, 6.0, 6.0];
+    hinge.axis = [1.0, 0.0, 0.0];
+    hinge.contacts = true;
+    let kc = run_simulation(
+        &assembly(vec![base, lid, other_fixed], vec![hinge]),
+        None,
+        Some(SimTestDef {
+            duration_s: 0.2,
+            gravity: false,
+            ground_plane: false,
+            contact_mode: ContactMode::KinematicCoupled,
+            ..SimTestDef::default()
+        }),
+    )
+    .unwrap();
+    assert!(
+        kc.resolved
+            .ignored_contact_pairs
+            .contains(&["lid".to_string(), "other_fixed".to_string()]),
+        "unrelated fixed part should stay ignored in KinematicCoupled: {:?}",
+        kc.resolved.ignored_contact_pairs
+    );
+    assert!(
+        !kc.resolved
+            .ignored_contact_pairs
+            .contains(&["base".to_string(), "lid".to_string()]),
+        "explicit contacts: true pair must stay active: {:?}",
+        kc.resolved.ignored_contact_pairs
+    );
 }
 
 #[test]
@@ -447,7 +483,7 @@ fn allow_overlap_clearance_samples_and_resolved_info_work_end_to_end() {
     let mut rail = joint("rail", JointKind::Prismatic, "a", "b");
     rail.axis = [0.0, 1.0, 0.0];
     rail.motor_velocity = Some(5.0);
-    let scene = assembly(vec![a, b], vec![rail]);
+    let scene = assembly(vec![a.clone(), b.clone()], vec![rail.clone()]);
 
     // Default test jams at 0.08 mm overlap, emits dynamic trimesh fallback warning, and records resolved info.
     let default_res = run_simulation(&scene, None, Some(mechanism_test())).unwrap();
@@ -461,9 +497,10 @@ fn allow_overlap_clearance_samples_and_resolved_info_work_end_to_end() {
     );
     assert_eq!(default_res.resolved.default_motor_limits, vec!["rail".to_string()]);
     assert_eq!(default_res.resolved.ground_z_mm, None);
-    assert!(default_res.clearance_snapshots >= 40);
+    assert_eq!(default_res.clearance_snapshots, 42);
 
-    // With allow_overlap: 0.15 mm and custom clearance_samples: 12, the press-fit completes cleanly.
+    // With allow_overlap: 0.15 mm and custom clearance_samples: 12, the press-fit completes cleanly
+    // with exact snapshot count.
     let allowed = SimTestDef {
         allow_overlap: vec![anvil_core::OverlapAllowance {
             a: "b".into(),
@@ -473,14 +510,10 @@ fn allow_overlap_clearance_samples_and_resolved_info_work_end_to_end() {
         clearance_samples: Some(12),
         ..mechanism_test()
     };
-    let ok_res = run_simulation(&scene, None, Some(allowed)).unwrap();
+    let ok_res = run_simulation(&scene, None, Some(allowed.clone())).unwrap();
     assert_eq!(ok_res.status, SimStatus::Completed, "{}", ok_res.summary);
     assert!(ok_res.interference_events.is_empty(), "{:?}", ok_res.interference_events);
-    assert!(
-        (2..=12).contains(&ok_res.clearance_snapshots),
-        "got {}",
-        ok_res.clearance_snapshots
-    );
+    assert_eq!(ok_res.clearance_snapshots, 12);
     let summary = ok_res
         .pair_clearances
         .iter()
@@ -491,26 +524,64 @@ fn allow_overlap_clearance_samples_and_resolved_info_work_end_to_end() {
     assert!(summary.max_overlap_growth_mm < 0.01, "{summary:?}");
     assert!(!summary.contact_enabled);
 
-    // Full-contact idle teeth summary reports sample count honestly.
+    // Unrelated 3rd part jamming is still caught even when (a, b) has allow_overlap.
+    let mut blocker = part("blocker", box_mesh([9.92, 12.0, 0.0], [19.92, 22.0, 10.0]));
+    blocker.fixed = true;
+    let blocked_scene = assembly(vec![a, b, blocker], vec![rail]);
+    let blocked = run_simulation(
+        &blocked_scene,
+        None,
+        Some(SimTestDef {
+            contact_mode: ContactMode::KinematicCoupled,
+            ..allowed
+        }),
+    )
+    .unwrap();
+    assert!(blocked.is_failed(), "{}", blocked.summary);
+    let pair_bc = blocked
+        .pair_clearances
+        .iter()
+        .find(|p| p.part_a == "b" && p.part_b == "blocker")
+        .expect("b-blocker pair missing");
+    assert!(pair_bc.start_distance_mm > 1.5, "{pair_bc:?}");
+    assert!(pair_bc.max_overlap_growth_mm > 0.5, "{pair_bc:?}");
+
+    // check_interference: false records 0 snapshots; sweep_forces_n populates resolved.sweep_push & ground_z_mm.
+    let sweep_res = run_simulation(
+        &assembly(vec![tall_block()], vec![]),
+        None,
+        Some(SimTestDef {
+            duration_s: 0.2,
+            check_interference: false,
+            sweep_forces_n: Some(vec![0.5]),
+            ..SimTestDef::default()
+        }),
+    )
+    .unwrap();
+    assert_eq!(sweep_res.clearance_snapshots, 0);
+    assert_eq!(sweep_res.resolved.ground_z_mm, Some(0.0));
+    assert_eq!(
+        sweep_res.resolved.sweep_push.as_ref().map(|p| p.target.as_str()),
+        Some("block")
+    );
+
+    // Full-contact idle teeth summary reports exact requested sample count.
     let mut gear_scene = vise(100.0);
-    gear_scene.joints[0].motor_velocity = Some(0.1);
+    gear_scene.joints[0].motor_velocity = Some(0.05);
     let gear_res = run_simulation(
         &gear_scene,
         None,
         Some(SimTestDef {
+            duration_s: 0.3,
             clearance_samples: Some(15),
             ..full_contact_test()
         }),
     )
     .unwrap();
+    assert_eq!(gear_res.clearance_snapshots, 15);
     assert!(
-        gear_res.summary.contains("samples") || gear_res.summary.contains("tooth overlap"),
+        gear_res.summary.contains("in 15 samples") || gear_res.summary.contains("tooth overlap"),
         "{}",
         gear_res.summary
-    );
-    assert!(
-        (2..=15).contains(&gear_res.clearance_snapshots),
-        "got {}",
-        gear_res.clearance_snapshots
     );
 }

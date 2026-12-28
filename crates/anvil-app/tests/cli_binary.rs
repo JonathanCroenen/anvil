@@ -192,6 +192,53 @@ fn binary_check_fails_for_intrinsic_defects_and_opt_in_rules() {
         "{conflict:?}"
     );
 
+    // Wide two-part layout fits individually (exit 0) but fails with --fail-on layout (exit 1).
+    let wide = dir.join("wide.js");
+    std::fs::write(
+        &wide,
+        r#"assembly("w").part("a", box(40, 20, 4)).part("b", box(40, 20, 4).translate(80, 0, 0));"#,
+    )
+    .unwrap();
+    let wide_ok = Command::new(anvil_bin())
+        .args(["check", wide.to_str().unwrap(), "--bed", "100,100,100"])
+        .output()
+        .unwrap();
+    assert_eq!(wide_ok.status.code(), Some(0), "{wide_ok:?}");
+    assert!(String::from_utf8_lossy(&wide_ok.stdout).contains("[LAYOUT EXCEEDS BED]"));
+    let wide_fail = Command::new(anvil_bin())
+        .args([
+            "check",
+            wide.to_str().unwrap(),
+            "--bed",
+            "100,100,100",
+            "--fail-on",
+            "layout",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(wide_fail.status.code(), Some(1), "{wide_fail:?}");
+    assert!(String::from_utf8_lossy(&wide_fail.stdout).contains("Check failed:"));
+
+    // --auto-orient flattens a tilted plate onto the bed cleanly.
+    let tilted = dir.join("tilted.js");
+    std::fs::write(
+        &tilted,
+        r#"assembly("t").part("plate", box(60, 40, 4).rotate(30, 0, 0));"#,
+    )
+    .unwrap();
+    let oriented = Command::new(anvil_bin())
+        .args(["check", tilted.to_str().unwrap(), "--auto-orient", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(oriented.status.code(), Some(0), "{oriented:?}");
+    let oriented_json: serde_json::Value = serde_json::from_slice(&oriented.stdout).unwrap();
+    assert!(
+        oriented_json["parts"][0]["overhang_area_mm2"]
+            .as_f64()
+            .unwrap()
+            < 1.0
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

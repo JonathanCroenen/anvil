@@ -326,7 +326,7 @@ fn clearance_steps(steps: usize, requested: Option<usize>) -> BTreeSet<usize> {
         return BTreeSet::from([0, steps]);
     }
     let inner = (0..inner_count).map(|k| {
-        let offset = (k as f64 * GOLDEN).fract();
+        let offset = ((k + 1) as f64 * GOLDEN).fract();
         ((k as f64 + offset) * steps as f64 / inner_count as f64) as usize
     });
     inner.chain([0, steps]).collect()
@@ -360,8 +360,8 @@ struct Plan {
     /// Pairs whose contact is disabled by a physical joint, coupling, weld, or starting overlap
     /// (used by `ClearanceMonitor` to apply the strict penetration limit).
     joint_disabled_contacts: HashSet<(usize, usize)>,
-    /// Ordered rigid-group pairs explicitly opted into physical contact via `JointDef::contacts`.
-    explicit_contact_groups: HashSet<(usize, usize)>,
+    /// Ordered part pairs explicitly opted into physical contact via `JointDef::contacts`.
+    explicit_contact_pairs: HashSet<(usize, usize)>,
     /// Static setup warnings collected once for the test (e.g. unsupported joint limits, collider fallbacks).
     warnings: Vec<String>,
     /// Resolved physics setup reported alongside simulation results.
@@ -480,20 +480,20 @@ impl Plan {
             .ground_plane
             .then(|| test.ground_z_mm.unwrap_or_else(|| lowest_point_mm(assembly)));
         let ground_z = ground_z_mm.map(|z| z * SCALE);
-        let explicit_contact_groups = explicit_contact_groups(&assembly.joints, &topology);
+        let explicit_contact_pairs = explicit_contact_pairs(&assembly.joints, &topology);
         let joint_disabled_contacts = joint_disabled_contacts(
             &parts,
             &assembly.joints,
             &topology,
             test.contact_mode,
-            &explicit_contact_groups,
+            &explicit_contact_pairs,
         );
         let ignored_contacts = ignored_contacts(
             &parts,
             &topology,
             test.contact_mode,
             &joint_disabled_contacts,
-            &explicit_contact_groups,
+            &explicit_contact_pairs,
         );
         warnings.extend(joint_setup_warnings(
             &assembly.joints,
@@ -521,7 +521,7 @@ impl Plan {
         let mut plan = Self {
             ignored_contacts,
             joint_disabled_contacts,
-            explicit_contact_groups,
+            explicit_contact_pairs,
             warnings,
             resolved: SimResolvedInfo {
                 colliders,
@@ -700,22 +700,19 @@ fn validate_allow_overlap(
     Ok(())
 }
 
-/// Ordered rigid-group pairs connected by a mechanical joint whose `contacts` flag is `true`.
-fn explicit_contact_groups(joints: &[JointDef], topology: &Topology) -> HashSet<(usize, usize)> {
+/// Ordered `(parent, child)` part pairs connected by a mechanical joint whose `contacts` flag is `true`.
+fn explicit_contact_pairs(joints: &[JointDef], topology: &Topology) -> HashSet<(usize, usize)> {
     let ordered = |a: usize, b: usize| (a.min(b), a.max(b));
-    let mut groups = HashSet::new();
+    let mut pairs = HashSet::new();
     for link in &topology.links {
-        if !link.is_coupling() && joints[link.joint].contacts {
-            let parent_group = link
-                .parent
-                .map_or(topology.world_group, |p| topology.group_of[p]);
-            let child_group = topology.group_of[link.child];
-            if parent_group != child_group {
-                groups.insert(ordered(parent_group, child_group));
-            }
+        if !link.is_coupling()
+            && joints[link.joint].contacts
+            && let Some(parent) = link.parent
+        {
+            pairs.insert(ordered(parent, link.child));
         }
     }
-    groups
+    pairs
 }
 
 /// Pairs that do not push on each other because a physical joint, coupling, weld, or initial
@@ -725,7 +722,7 @@ fn joint_disabled_contacts(
     joints: &[JointDef],
     topology: &Topology,
     mode: ContactMode,
-    explicit_groups: &HashSet<(usize, usize)>,
+    explicit_pairs: &HashSet<(usize, usize)>,
 ) -> HashSet<(usize, usize)> {
     let ordered = |a: usize, b: usize| (a.min(b), a.max(b));
     let mut ignored = HashSet::new();
@@ -746,7 +743,7 @@ fn joint_disabled_contacts(
             let (ga, gb) = (topology.group_of[a], topology.group_of[b]);
             if ga == gb {
                 ignored.insert((a, b));
-            } else if !explicit_groups.contains(&ordered(ga, gb))
+            } else if !explicit_pairs.contains(&(a, b))
                 && topology.adjacent(ga, gb)
                 && start_overlapping(&parts[a], &parts[b])
             {
@@ -768,15 +765,13 @@ fn ignored_contacts(
     topology: &Topology,
     mode: ContactMode,
     joint_disabled: &HashSet<(usize, usize)>,
-    explicit_groups: &HashSet<(usize, usize)>,
+    explicit_pairs: &HashSet<(usize, usize)>,
 ) -> HashSet<(usize, usize)> {
-    let ordered = |a: usize, b: usize| (a.min(b), a.max(b));
     let mut ignored = joint_disabled.clone();
     if mode == ContactMode::KinematicCoupled {
         for a in 0..parts.len() {
             for b in a + 1..parts.len() {
-                let (ga, gb) = (topology.group_of[a], topology.group_of[b]);
-                if explicit_groups.contains(&ordered(ga, gb)) {
+                if explicit_pairs.contains(&(a, b)) {
                     continue;
                 }
                 let mech_pair = (topology.jointed[a] && topology.jointed[b])

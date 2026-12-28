@@ -1162,7 +1162,17 @@ pub fn format_printability_report(
     fail_on: &[CheckFailRule],
 ) -> String {
     let mut out = String::new();
-    let bed_badge = if report.fits_bed { "FITS BED" } else { "EXCEEDS BED" };
+    let all_parts_fit = report
+        .parts
+        .iter()
+        .all(|p| anvil_sim::part_fits_bed(p.size_mm, report.bed_size_mm));
+    let bed_badge = if !all_parts_fit {
+        "EXCEEDS BED"
+    } else if !report.layout_fits_bed {
+        "LAYOUT EXCEEDS BED"
+    } else {
+        "FITS BED"
+    };
     let mode_tag = match report.print_mode {
         PrintMode::Separate => "separate",
         PrintMode::InPlace => "in-place",

@@ -232,7 +232,7 @@ is simulated but not printed, such as a phone. Options:
   `"hybrid"`, `gear` and `rack_and_pinion` couplings are driven kinematically while non-coupled
   parts still collide. In `"kinematic_coupled"`, inter-part contact impulses among jointed and
   fixed-vs-jointed mechanism parts are also disabled for jitter-free kinematic previews (free
-  bodies and payloads still collide). In `"full_contact"` mode, `gear` and `rack_and_pinion`
+  bodies, payloads, and explicit `contacts: true` joints still collide). In `"full_contact"` mode, `gear` and `rack_and_pinion`
   couplings are driven by actual tooth collision rather than kinematic ratios (keep
   `compound_convex` colliders on meshing gears/racks)
 - `fixed_parts: ["base", ...]` (none): names of parts pinned in space for this test only. They stay

@@ -2,7 +2,7 @@
 
 use super::Plan;
 use super::motion::angle_between;
-use crate::convert::{SCALE, pose_mm};
+use crate::convert::pose_mm;
 use crate::geometry::{Solid, bounds_gap, signed_distance};
 use crate::measure::{TOUCHING_MM, is_tight};
 use anvil_core::{Assembly, ContactMode, InterferenceEvent, PairClearanceSummary, Pose};
@@ -121,9 +121,7 @@ impl ClearanceMonitor {
                 let is_free = |i: usize| !plan.parts[i].fixed && !topology.jointed[i];
                 let pushes_apart = !plan.joint_disabled_contacts.contains(&(a, b));
                 let (ga, gb) = (topology.group_of[a], topology.group_of[b]);
-                let explicit_contact = plan
-                    .explicit_contact_groups
-                    .contains(&(ga.min(gb), ga.max(gb)));
+                let explicit_contact = plan.explicit_contact_pairs.contains(&(a, b));
                 let relation = if is_free(a) || is_free(b) {
                     Relation::Resting
                 } else if pushes_apart && (full_contact || explicit_contact) {
@@ -157,10 +155,10 @@ impl ClearanceMonitor {
                 });
             }
         }
-        let initial_poses = plan
+        let initial_poses = assembly
             .parts
             .iter()
-            .map(|p| RPose::from_parts(p.start.translation / SCALE, p.start.rotation))
+            .map(|p| pose_mm(&p.initial_pose))
             .collect();
         Self {
             names: plan.parts.iter().map(|p| p.name.clone()).collect(),

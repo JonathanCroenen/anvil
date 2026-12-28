@@ -989,10 +989,11 @@ impl AnvilMcpServer {
     /// Measures distances, sizes and masses.
     #[tool(
         description = "Measure the current design. With `part_a` and `part_b`, returns the exact \
-                       distance between them. Without, returns the distance between every pair of \
-                       parts, the overall size and the printed mass. Distances are in mm; negative \
-                       ones are overlaps. Always includes bounds, size, volume, mass and center of \
-                       mass of the parts involved.",
+                       distance, closest surface points, and topological `relation` (`fixed`, \
+                       `coupled`, `jointed`, or `unrelated`) between them. Without, returns the \
+                       same for every pair of parts plus the overall size and printed mass. \
+                       Distances are in mm; negative ones are overlaps. Always includes bounds, \
+                       size, volume, mass and center of mass of the parts involved.",
         annotations(title = "Measure", read_only_hint = true, open_world_hint = false)
     )]
     pub async fn measure(&self, Parameters(request): Parameters<MeasureRequest>) -> ToolResult {
@@ -1132,13 +1133,16 @@ impl AnvilMcpServer {
                        motors, gears and joints. Reports `status` (`passed`, `failed`, or \
                        `completed` when no explicit `expect`/`check` assertions are declared), \
                        world and local per-part motion telemetry, `force_sweep` entries, \
-                       `failures`, `warnings`, and interference events between moving parts. \
-                       `override_test.check` accepts a JS function string such as \
-                       `\"(res, params) => ...\"` or `\"check(res, params) { ... }\"`. Attaches \
-                       an image of evenly spaced moments. `timeout_s` limits computing time \
-                       (default 30 s). A test with `params` runs on a rebuilt copy \
-                       (`params_applied`), leaving the current design unchanged. Other results \
-                       also play in the Anvil window when one is open.",
+                       `pair_clearances`, `clearance_snapshots`, `resolved` (actual built \
+                       colliders, ignored contacts, default motor limits, sweep push and ground \
+                       Z), `failures`, `warnings`, and interference events between moving parts. \
+                       `override_test` also supports `allow_overlap`, `clearance_samples`, and a \
+                       JS `check` function string such as `\"(res, params) => ...\"` or \
+                       `\"check(res, params) { ... }\"`. Attaches an image of evenly spaced \
+                       moments. `timeout_s` limits computing time (default 30 s). A test with \
+                       `params` runs on a rebuilt copy (`params_applied`), leaving the current \
+                       design unchanged. Other results also play in the Anvil window when one is \
+                       open.",
         annotations(
             title = "Run simulation",
             read_only_hint = false,

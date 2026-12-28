@@ -147,6 +147,9 @@ pub fn analyze_printability_with_mode(
                 "the part's current bed orientation exceeds bed bounds (enable Auto-Orient or rotate 90°)"
                     .to_string()
             }
+        } else if print_mode == PrintMode::InPlace {
+            "the parts fit the bed one by one, but the print-in-place assembly exceeds bed bounds"
+                .to_string()
         } else {
             "the parts fit the bed one by one, but not in their assembled layout".to_string()
         });
@@ -171,7 +174,8 @@ pub fn analyze_printability_with_mode(
         overhang_angle_deg,
         bed_size_mm,
         print_mode,
-        fits_bed: all_parts_fit && (poses.is_none() || layout_fits),
+        fits_bed: all_parts_fit
+            && ((poses.is_none() && print_mode == PrintMode::Separate) || layout_fits),
         layout_fits_bed: all_parts_fit && layout_fits,
         total_filament_g: parts.iter().map(|p| p.mass_g).sum(),
         parts,
@@ -786,10 +790,12 @@ fn is_bridged(solid: &Solid, point: Vector, normal: Vector) -> bool {
             return false;
         }
         let reach = |direction| distance_to_wall(solid, point, normal, direction);
+        let horiz = |n: Vector| Vector::new(n.x, n.y, 0.0).normalize_or_zero();
         reach(along)
             .zip(reach(-along))
             .is_some_and(|((ahead, n_ahead), (behind, n_behind))| {
-                ahead + behind <= MAX_BRIDGE_MM + TOLERANCE_MM && n_ahead.dot(n_behind) < -0.5
+                ahead + behind <= MAX_BRIDGE_MM + TOLERANCE_MM
+                    && horiz(n_ahead).dot(horiz(n_behind)) < -0.5
             })
     })
 }
@@ -1474,5 +1480,72 @@ mod tests {
             .find(|c| c.part_a == "base" && c.part_b == "captive")
             .unwrap();
         assert_eq!(bc.relation.as_deref(), Some("unrelated"));
+
+        // InPlace marks fits_bed false when the assembled layout exceeds the bed even though
+        // individual parts fit.
+        let wide = assembly(
+            vec![
+                part_at("left", box_mesh([0.0; 3], [60.0, 20.0, 4.0]), [0.0; 3]),
+                part_at("right", box_mesh([180.0, 0.0, 0.0], [240.0, 20.0, 4.0]), [0.0; 3]),
+            ],
+            vec![],
+        );
+        let wide_pip =
+            analyze_printability_with_mode(&wide, None, PrintMode::InPlace, 0.4, 45.0, BED, 0.2);
+        assert!(!wide_pip.fits_bed);
+        assert!(!wide_pip.layout_fits_bed);
+        assert!(wide_pip.warnings.iter().any(|w| w.contains("print-in-place")));
+    }
+
+    #[test]
+    fn flat_ceiling_between_opposing_sloped_walls_is_still_a_bridge() {
+        // Two 45°-drafted opposing walls (normals (-0.707, 0, +0.707) and (+0.707, 0, +0.707))
+        // framing a 10 mm flat ceiling at z = 10..12.
+        let wall_l = anvil_core::MeshData::new(
+            vec![
+                [0.0, 0.0, 0.0],
+                [10.0, 0.0, 0.0],
+                [10.0, 20.0, 0.0],
+                [0.0, 20.0, 0.0],
+                [0.0, 0.0, 10.0],
+                [5.0, 0.0, 10.0],
+                [5.0, 20.0, 10.0],
+                [0.0, 20.0, 10.0],
+            ],
+            vec![
+                [0, 2, 1], [0, 3, 2],
+                [4, 5, 6], [4, 6, 7],
+                [0, 1, 5], [0, 5, 4],
+                [2, 3, 7], [2, 7, 6],
+                [0, 4, 7], [0, 7, 3],
+                [1, 2, 6], [1, 6, 5],
+            ],
+        );
+        let wall_r = anvil_core::MeshData::new(
+            vec![
+                [12.0, 0.0, 0.0],
+                [22.0, 0.0, 0.0],
+                [22.0, 20.0, 0.0],
+                [12.0, 20.0, 0.0],
+                [17.0, 0.0, 10.0],
+                [22.0, 0.0, 10.0],
+                [22.0, 20.0, 10.0],
+                [17.0, 20.0, 10.0],
+            ],
+            vec![
+                [0, 2, 1], [0, 3, 2],
+                [4, 5, 6], [4, 6, 7],
+                [0, 1, 5], [0, 5, 4],
+                [2, 3, 7], [2, 7, 6],
+                [0, 4, 7], [0, 7, 3],
+                [1, 2, 6], [1, 6, 5],
+            ],
+        );
+        let cap = box_mesh([0.0, 0.0, 10.0], [22.0, 20.0, 14.0]);
+        let report = single(merged([wall_l, wall_r, cap]));
+        assert!(
+            report.bridge_area_mm2 > 200.0,
+            "expected ceiling between 45° sloped walls to bridge, got {report:?}"
+        );
     }
 }

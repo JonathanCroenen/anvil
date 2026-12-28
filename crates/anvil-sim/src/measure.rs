@@ -268,6 +268,45 @@ mod tests {
         assert!(measure_between_parts(&scene, "a", "a").is_err());
     }
 
+    #[test]
+    fn clearances_and_measurements_tag_pair_relations_by_precedence() {
+        use crate::test_meshes::joint;
+        let scene = assembly(
+            vec![
+                cube("a", 0.0),
+                cube("b", 12.0),
+                cube("c", 24.0),
+                cube("d", 36.0),
+                cube("e", 48.0),
+            ],
+            vec![
+                joint("w1", JointKind::Fixed, "a", "b"),
+                joint("w2", JointKind::Fixed, "b", "c"),
+                joint("g", JointKind::Gear, "c", "d"),
+                joint("h", JointKind::Revolute, "d", "e"),
+            ],
+        );
+        let pairs = check_clearances(&scene, 0.2);
+        let rel = |x: &str, y: &str| {
+            pairs
+                .iter()
+                .find(|p| p.part_a == x && p.part_b == y)
+                .and_then(|p| p.relation.as_deref())
+        };
+        assert_eq!(rel("a", "b"), Some("fixed"));
+        assert_eq!(rel("a", "c"), Some("fixed")); // transitive fixed weld
+        assert_eq!(rel("c", "d"), Some("coupled"));
+        assert_eq!(rel("d", "e"), Some("jointed"));
+        assert_eq!(rel("a", "e"), Some("unrelated"));
+        assert_eq!(
+            measure_between_parts(&scene, "c", "d")
+                .unwrap()
+                .relation
+                .as_deref(),
+            Some("coupled")
+        );
+    }
+
     /// The closest points of two parts after checking that they are on their surfaces, at the
     /// reported distance from each other.
     fn witnesses(scene: &Assembly, a: &str, b: &str) -> ([f32; 3], [f32; 3]) {
