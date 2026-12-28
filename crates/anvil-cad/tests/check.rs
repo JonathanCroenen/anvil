@@ -70,6 +70,7 @@ fn input() -> SimCheckInput {
             default_motor_limits: Vec::new(),
             sweep_push: None,
             ground_z_mm: Some(0.0),
+            gravity_mps2: [0.0, 0.0, -9.81],
         },
         warnings: vec!["careful".into()],
         params: ParamOverrides::from([("angle".into(), 65.0), ("width".into(), 40.0)]),

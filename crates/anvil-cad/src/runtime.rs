@@ -264,7 +264,9 @@ fn run(
             .map(drop)
             .map_err(|e| anyhow!(report(script, &e, &host.console, limits)))
     })?;
-    Ok(host.assembly.take())
+    let mut assembly = host.assembly.take();
+    assembly.console = host.console.take();
+    Ok(assembly)
 }
 
 fn install(ctx: &Ctx<'_>, host: &Rc<Host>) -> rquickjs::Result<()> {

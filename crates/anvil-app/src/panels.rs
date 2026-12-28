@@ -779,8 +779,8 @@ impl AnvilApp {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 for (label, enabled) in [("On", true), ("Off", false)] {
-                                    if dock_toggle(ui, sim_test.gravity == enabled, label)
-                                        .on_hover_text("Enable or disable -9.81 m/s² gravity")
+                                    if dock_toggle(ui, sim_test.has_gravity() == enabled, label)
+                                        .on_hover_text("Enable or disable gravity")
                                         .clicked()
                                     {
                                         self.set_sim_gravity(enabled);

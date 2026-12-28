@@ -678,7 +678,39 @@ pub struct BuildStepsPlan {
     height: Option<u32>,
     /// How far each step has progressed, from the start of its motion at 0 to its end at 1.
     pub step_progress: f32,
+    /// Optional 0-based step indices chosen by the caller (in caller order).
+    selected_steps: Option<Vec<usize>>,
     save_to: Option<PathBuf>,
+}
+
+/// Validates a caller's 1-based `steps` selection (1..=8 unique positive step numbers) and returns
+/// the corresponding 0-based indices in caller order.
+pub fn validate_step_selection(steps: &[usize]) -> Result<Vec<usize>> {
+    ensure!(
+        !steps.is_empty(),
+        "steps must list at least 1 step number (or omit steps to spread up to {})",
+        KEYFRAME_RANGE.end()
+    );
+    ensure!(
+        steps.len() <= *KEYFRAME_RANGE.end(),
+        "steps may list at most {} step numbers per sheet, got {}",
+        KEYFRAME_RANGE.end(),
+        steps.len()
+    );
+    let mut seen = std::collections::HashSet::with_capacity(steps.len());
+    let mut indices = Vec::with_capacity(steps.len());
+    for &step in steps {
+        ensure!(
+            step >= 1,
+            "step numbers in `steps` are 1-based (must be >= 1), got {step}"
+        );
+        ensure!(
+            seen.insert(step),
+            "step number {step} is listed more than once in `steps`"
+        );
+        indices.push(step - 1);
+    }
+    Ok(indices)
 }
 
 pub struct BuildStepsSheet {
@@ -690,7 +722,10 @@ pub struct BuildStepsSheet {
 }
 
 impl BuildStepsPlan {
-    pub fn new(request: &GetBuildGuideRequest) -> Result<Self> {
+    pub fn new(
+        request: &GetBuildGuideRequest,
+        selected_steps: Option<Vec<usize>>,
+    ) -> Result<Self> {
         let view: ViewPreset = request.view.as_deref().unwrap_or("iso").parse()?;
         // Validate explicit dimensions up front against a single-cell grid.
         image_size(request.width, request.height, Grid::for_count(1))?;
@@ -701,6 +736,7 @@ impl BuildStepsPlan {
             width: request.width,
             height: request.height,
             step_progress: step_progress(request.step_progress)?,
+            selected_steps,
             save_to,
         })
     }
@@ -712,7 +748,10 @@ impl BuildStepsPlan {
         assembly: &Assembly,
         steps: &[AssemblyStep],
     ) -> Result<BuildStepsSheet> {
-        let chosen_indices = spread(steps.len(), steps.len().min(*KEYFRAME_RANGE.end()));
+        let chosen_indices = match &self.selected_steps {
+            Some(indices) => indices.clone(),
+            None => spread(steps.len(), steps.len().min(*KEYFRAME_RANGE.end())),
+        };
         let grid = Grid::for_count(chosen_indices.len());
         let sheet_size = image_size(self.width, self.height, grid)?;
 

@@ -1671,7 +1671,7 @@ impl AnvilApp {
     pub(crate) fn set_sim_gravity(&mut self, enabled: bool) {
         let base_gravity = self
             .declared_live_scenario()
-            .map_or_else(|| SimTestDef::default().gravity, |t| t.gravity);
+            .map_or_else(|| SimTestDef::default().has_gravity(), |t| t.has_gravity());
         let next = (enabled != base_gravity).then_some(enabled);
         if self.sim_gravity_override != next {
             self.sim_gravity_override = next;
@@ -1701,6 +1701,9 @@ impl AnvilApp {
         }
         if let Some(gravity) = self.sim_gravity_override {
             test.gravity = gravity;
+            if gravity && test.gravity_mps2 == Some([0.0; 3]) {
+                test.gravity_mps2 = None;
+            }
         }
         if let Some(ground_plane) = self.sim_ground_override {
             test.ground_plane = ground_plane;
@@ -2437,14 +2440,16 @@ pub(crate) fn preferred_interactive_test_idx(assembly: &Assembly) -> usize {
     assembly
         .tests
         .iter()
-        .position(|t| t.gravity && t.ground_plane && t.fixed_parts.is_empty() && t.params.is_empty())
+        .position(|t| {
+            t.has_gravity() && t.ground_plane && t.fixed_parts.is_empty() && t.params.is_empty()
+        })
         .or_else(|| {
             assembly
                 .tests
                 .iter()
-                .position(|t| t.gravity && t.ground_plane)
+                .position(|t| t.has_gravity() && t.ground_plane)
         })
-        .or_else(|| assembly.tests.iter().position(|t| t.gravity))
+        .or_else(|| assembly.tests.iter().position(|t| t.has_gravity()))
         .unwrap_or(0)
 }
 

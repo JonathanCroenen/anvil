@@ -320,6 +320,10 @@ pub(crate) fn joint(name: &str, kind: JointKind, parent: &str, child: &str) -> J
         motor_max_force: None,
         gear_ratio: None,
         contacts: false,
+        stiffness: None,
+        damping: None,
+        rest_pos: None,
+        friction: None,
     }
 }
 

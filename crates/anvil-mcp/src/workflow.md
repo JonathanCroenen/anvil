@@ -6,18 +6,23 @@ guides and export them. The server holds one design at a time, and every tool wo
 
 1. `set_script` evaluates a complete script and makes it the current design. An error leaves the
    previous design in place and names the script line. `load_script_file` does the same for a file.
-   Scripts can also import existing `.stl`/`.3mf` meshes via `importStl(path)` / `import3mf(path)`
-   and stage realistic reference objects via `props.phone()`, `props.bearing608()`, etc. Part
-   summaries include `collider_kind` — check that gears and racks keep `"compound_convex"` rather
-   than falling back to `"auto_vhacd"` when testing tooth contact. `tests`, `scenes`, and
-   `stress_cases` list what the script declares for verification, interactive Physics mode, and
-   `analyze_stress`.
+   Any `console.log(...)` output is surfaced in `"console"` (up to 20 lines / 2048 bytes per line).
+   Scripts can import `.stl`/`.3mf` meshes via `importStl(path, { scale?, weld_tol_mm? })`,
+   `import3mf(path, opts?)`, or multi-part `import3mfParts(path, opts?)`, define custom material
+   objects on `.part()`/`.payload()`, and stage realistic reference objects via `props.phone()`,
+   `props.aaBattery()`, `props.m3Bolt()`, `props.bearing608()`, etc. Part summaries include
+   `collider_kind` — check that gears and racks keep `"compound_convex"` rather than falling back
+   to `"auto_vhacd"` when testing tooth contact. `tests`, `scenes`, and `stress_cases` list what
+   the script declares for verification, interactive Physics mode, and `analyze_stress`.
 2. `render_views` shows the design. Look at every new shape before you rely on it. Use
    `orthographic: true` for distortion-free alignment checks, `section_plane` for internal features,
    `hidden_parts` and `part_opacity` (e.g. `{"outer_shell": 0.25}`) to see through surrounding
    parts, `explode_factor` for assemblies and `custom_camera` for close-ups.
    `scene_name` previews a `.scene()` in one call, with its staged `params`, its `view` and a grid
    if it has a `ground_plane`. Given `views`, `custom_camera` or `show_grid` take precedence.
+   `render_views`, `measure`, `analyze_printability`, `get_build_guide`, and `export_model` also
+   accept transient `params` overrides on a throwaway copy (reporting `params_applied` and leaving
+   the loaded design untouched).
 3. `measure` gives exact gaps, overlaps, sizes and masses, including `closest_point_a_mm`,
    `closest_point_b_mm`, and `relation` (`"fixed"`, `"coupled"`, `"jointed"`, or `"unrelated"`) on
    each clearance pair. `analyze_printability` checks overhangs, bridges, vertical wall thickness
@@ -45,12 +50,15 @@ guides and export them. The server holds one design at a time, and every tool wo
    (`"passed"`, `"failed"`, or `"completed"` when no explicit assertions were declared), neutral
    world and local per-part motion telemetry (`part_summaries`), `force_sweep` entries, `warnings`
    (such as stalled motors), `failures` (divergence, interference jams, `expect` bounds, and
-   `check()` failures), `pair_clearances` + `clearance_snapshots`, `resolved` (actual built
-   colliders, ignored contact pairs, default motor limits, sweep push, and ground Z), and
-   collisions with images of key moments. Use `contacts: true` on a mechanical joint when parent
-   and child should physically collide (e.g. a lid hitting a backstop), and `allow_overlap` /
-   `clearance_samples` on `.test()` to tune per-pair tolerances and sampling density. Add
-   declarative `expect` bounds
+   `check()` failures), `interference_by_pair` (per-pair counts, worst depth, and time span
+   alongside fair per-pair `interference_events`), `pair_clearances` + `clearance_snapshots`,
+   `resolved` (actual built colliders, ignored contact pairs, default motor limits, sweep push,
+   ground Z, and `gravity_mps2`), and collisions with images of key moments. Use `contacts: true`
+   on a mechanical joint when parent and child should physically collide (e.g. a lid hitting a
+   backstop), passive `stiffness`/`damping`/`rest_pos`/`friction` on revolute/prismatic joints for
+   return springs and friction hinges, `gravity: [gx, gy, gz]` for tilted/non-Earth gravity, and
+   `allow_overlap` / `clearance_samples` on `.test()` to tune per-pair tolerances and sampling
+   density. Add declarative `expect` bounds
    or a JS `check(res, params)` predicate in `.test()` (or as a JS function string such as
    `"(res, params) => ..."` in `override_test.check`) to verify mechanisms behave as intended — inside
    `check()`, parts are keyed by name in `res.parts` (whereas MCP JSON uses the `part_summaries`
@@ -66,8 +74,9 @@ guides and export them. The server holds one design at a time, and every tool wo
    `scene_name`. `timeout_s` limits the wall-clock time of a run (default 30 s).
 6. `get_build_guide` builds the printed parts list, hardware BOM (`asm.bom()`), ordered assembly
    steps (`asm.step()`, or auto-generated from topology), printable Markdown and a step-by-step
-   visual assembly sheet. Set `step_progress` (0 to 1, e.g. 0.5) to see the parts on their way in,
-   with dashed lines to where they seat.
+   visual assembly sheet. Pass `steps: [1, 2, ...]` (up to 8 1-based step numbers) to render a
+   specific subset on multi-step assemblies, and set `step_progress` (0 to 1, e.g. 0.5) to see the
+   parts on their way in, with dashed lines to where they seat.
 7. `export_model` writes `.3mf` (separate named, colored parts) or `.stl` (one merged mesh). Pass
    `layout: "print"` (with optional `part_spacing_mm`, `auto_orient` default `true`, `bed_size_mm`,
    and `overhang_angle_deg`) to orient printable parts onto `Z = 0` (honouring `print_up`) and pack

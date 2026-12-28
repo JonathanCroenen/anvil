@@ -3,8 +3,8 @@
 mod common;
 
 use anvil_core::{
-    ContactMode, ExportFormat, ExportLayout, MotionExpectation, PrintabilityReport, PushDef,
-    SimTestDef, StressResolution,
+    ContactMode, ExportFormat, ExportLayout, MotionExpectation, ParamOverrides, PrintabilityReport,
+    PushDef, SimTestDef, StressResolution,
 };
 use anvil_mcp::requests::*;
 use anvil_mcp::{AnvilMcpServer, McpConfig, serve_stdio};
@@ -310,6 +310,7 @@ async fn measure_reports_pairs_and_totals() {
             part_a: Some(a.into()),
             part_b: b.map(Into::into),
             min_clearance_mm,
+            ..Default::default()
         };
         server.measure(Parameters(request)).await
     };
@@ -1008,6 +1009,7 @@ assembly("gap_boundary")
                 part_a: Some("a".into()),
                 part_b: Some("b".into()),
                 min_clearance_mm: Some(0.2),
+                ..Default::default()
             }))
             .await,
     );
@@ -1019,6 +1021,7 @@ assembly("gap_boundary")
                 part_a: Some("a".into()),
                 part_b: Some("c".into()),
                 min_clearance_mm: Some(0.2),
+                ..Default::default()
             }))
             .await,
     );
@@ -1030,6 +1033,7 @@ assembly("gap_boundary")
                 part_a: None,
                 part_b: None,
                 min_clearance_mm: Some(0.2),
+                ..Default::default()
             }))
             .await,
     );
@@ -2426,4 +2430,145 @@ assembly("pip_and_sim")
             .await,
     );
     assert!(conflict.contains("in_place") && conflict.contains("auto_orient"), "{conflict}");
+}
+
+#[tokio::test]
+async fn topic4_console_steps_selector_and_transient_params_work() {
+    let script = r#"
+const len = param("len", 40, { min: 20, max: 120 });
+console.log("len is", len);
+assembly("t4_mcp")
+  .part("base", box(len, 20, 6))
+  .part("mid", box(20, 20, 6).translate(0, 0, 6))
+  .part("top", box(10, 10, 6).translate(0, 0, 12))
+  .scene("wide", { params: { len: 80 }, view: "iso" });
+"#;
+    let server = server(None);
+    let loaded_summary = json(
+        server
+            .set_script(Parameters(SetScriptRequest {
+                script: script.into(),
+                params: None,
+            }))
+            .await,
+    );
+    assert_eq!(loaded_summary["console"], json!(["len is 40"]));
+
+    // Transient params on measure leave the loaded design untouched and report clamp warnings.
+    let measured = json(
+        server
+            .measure(Parameters(MeasureRequest {
+                params: Some(ParamOverrides::from([("len".into(), 200.0)])),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(measured["params_applied"]["len"], json!(120.0));
+    assert!((measured["bounds_mm"]["size"][0].as_f64().unwrap() - 120.0).abs() < 0.1);
+    assert!(!measured["warnings"].as_array().unwrap().is_empty());
+
+    // Loaded design still has len == 40.
+    let base_measure = json(server.measure(defaults()).await);
+    assert!((base_measure["bounds_mm"]["size"][0].as_f64().unwrap() - 40.0).abs() < 0.1);
+
+    // Transient params on analyze_printability, render_views (standalone & layered on scene), export_model.
+    let printed = json(
+        server
+            .analyze_printability(Parameters(AnalyzePrintabilityRequest {
+                render_heatmap: Some(false),
+                params: Some(ParamOverrides::from([("len".into(), 100.0)])),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(printed["params_applied"]["len"], json!(100.0));
+    assert_eq!(printed["bridge_synced"], json!(false));
+
+    let (standalone_rendered, standalone_imgs) = unpack(
+        server
+            .render_views(Parameters(RenderViewsRequest {
+                views: Some(vec!["iso".into()]),
+                params: Some(ParamOverrides::from([("len".into(), 60.0)])),
+                width: Some(256),
+                height: Some(192),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(standalone_imgs.len(), 1);
+    assert_eq!(standalone_rendered["params_applied"]["len"], json!(60.0));
+    assert_eq!(standalone_rendered["bridge_synced"], json!(false));
+
+    let (scene_rendered, scene_imgs) = unpack(
+        server
+            .render_views(Parameters(RenderViewsRequest {
+                scene_name: Some("wide".into()),
+                params: Some(ParamOverrides::from([("len".into(), 90.0)])),
+                width: Some(256),
+                height: Some(192),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(scene_imgs.len(), 1);
+    assert_eq!(scene_rendered["params_applied"]["len"], json!(90.0));
+    assert_eq!(scene_rendered["bridge_synced"], json!(false));
+
+    let stl_out = output_path("t4_staged.stl");
+    let exported = json(
+        server
+            .export_model(Parameters(ExportModelRequest {
+                path: stl_out.to_string_lossy().into_owned(),
+                params: Some(ParamOverrides::from([("len".into(), 100.0)])),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(exported["params_applied"]["len"], json!(100.0));
+    assert!(stl_out.is_file());
+
+    // get_build_guide supports steps selector (in caller order) while keeping full steps/markdown,
+    // and validates invalid steps even when render_steps=false or on a 0-step payload-only design.
+    let (guide, guide_imgs) = unpack(
+        server
+            .get_build_guide(Parameters(GetBuildGuideRequest {
+                steps: Some(vec![3, 1]),
+                params: Some(ParamOverrides::from([("len".into(), 70.0)])),
+                width: Some(320),
+                height: Some(160),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(guide_imgs.len(), 1);
+    assert_eq!(guide["steps_image"]["steps_shown"], json!([3, 1]));
+    assert_eq!(guide["steps"].as_array().unwrap().len(), 3);
+    assert!(guide["markdown"].as_str().unwrap().contains("mid"));
+    assert_eq!(guide["params_applied"]["len"], json!(70.0));
+    assert_eq!(guide["bridge_synced"], json!(false));
+
+    for bad_steps in [vec![], vec![0], vec![1, 1], vec![4], vec![1, 2, 3, 4, 5, 6, 7, 8, 9]] {
+        let err = error(
+            server
+                .get_build_guide(Parameters(GetBuildGuideRequest {
+                    steps: Some(bad_steps),
+                    render_steps: Some(false),
+                    ..Default::default()
+                }))
+                .await,
+        );
+        assert!(err.contains("step"), "{err}");
+    }
+
+    let payload_only = loaded(r#"assembly("p").payload("phone", props.phone(), { mass_g: 200 });"#).await;
+    let empty_err = error(
+        payload_only
+            .get_build_guide(Parameters(GetBuildGuideRequest {
+                steps: Some(vec![1]),
+                render_steps: Some(false),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert!(empty_err.contains("out of range"), "{empty_err}");
 }

@@ -438,7 +438,7 @@ impl AnvilApp {
                         dock_divider(ui);
                     }
 
-                    if !self.current_sim_test().gravity {
+                    if !self.current_sim_test().has_gravity() {
                         if amber_pill_button(ui, "Zero-G")
                             .on_hover_text("Gravity is off — click to enable gravity")
                             .clicked()

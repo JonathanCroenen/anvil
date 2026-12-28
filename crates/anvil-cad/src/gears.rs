@@ -4,7 +4,10 @@
 //! two parts made with the same value mesh at their nominal center distance. Each part gives up
 //! half of the flank gap.
 
-use crate::geom::{GearZone, MAX_DIVISIONS, MAX_TRIANGLES, Profile2D, Solid};
+use crate::geom::{
+    GearZone, MAX_COLLIDER_HULLS, MAX_DIVISIONS, MAX_TRIANGLES, Profile2D, RackZone, Solid,
+    ToothKeepout,
+};
 use anvil_core::{ColliderHint, GearMeta};
 use anyhow::{Result, ensure};
 use glam::{DVec2, DVec3};
@@ -26,8 +29,6 @@ const MESH_TWIST_STEP_DEG: f64 = 2.0;
 const COLLIDER_TWIST_STEP_DEG: f64 = 5.0;
 /// Maximum axial collider slices per tooth before falling back to VHACD.
 const MAX_COLLIDER_SLICES: u32 = 200;
-/// Maximum total convex hulls in a compound gear collider before falling back to VHACD.
-const MAX_COLLIDER_HULLS: usize = 4096;
 /// Maximum inward concavity (as a fraction of `module`) tolerated in a single tooth collider hull.
 const MAX_TOOTH_CONCAVITY_RATIO: f64 = 0.005;
 /// Corners of the convex hub collider.
@@ -430,12 +431,12 @@ pub fn spur_gear(spec: &SpurGearSpec) -> Result<Solid> {
         pitch_radius_mm: tooth.pitch_r as f32,
         thickness_mm: spec.thickness as f32,
     });
-    solid.gear_zone = Some(GearZone {
+    solid.keepout = Some(ToothKeepout::Radial(GearZone {
         center: DVec3::new(0.0, 0.0, 0.5 * spec.thickness),
         axis: DVec3::Z,
         root_radius: tooth.root_r,
         half_thickness: 0.5 * spec.thickness,
-    });
+    }));
     Ok(solid)
 }
 
@@ -506,6 +507,13 @@ pub fn rack(spec: &RackSpec) -> Result<Solid> {
     let mut hulls = vec![prism(&bar)];
     hulls.extend((0..spec.teeth).map(|i| prism(&tooth_outline(i))));
     solid.collider_hint = Some(ColliderHint::CompoundConvex(hulls));
+    solid.keepout = Some(ToothKeepout::Linear(RackZone {
+        origin: DVec3::new(0.0, 0.0, 0.5 * spec.thickness),
+        y_axis: DVec3::Y,
+        z_axis: DVec3::Z,
+        root_y,
+        half_thickness: 0.5 * spec.thickness,
+    }));
     Ok(solid)
 }
 

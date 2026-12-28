@@ -444,7 +444,7 @@ fn reference_documents_every_function_and_its_example_runs() {
         const methods = (o) => list(Object.getPrototypeOf(o)).map((n) => "." + n);
         const builtins = ["rect", "circle", "polygon", "roundedRect", "regularPolygon", "box", "cube", "roundedBox",
           "chamferedBox", "cylinder", "cone", "sphere", "torus", "hexNut", "countersunkHole", "spurGear", "rack",
-          "union", "hull", "importStl", "import3mf", "param", "assembly"];
+          "union", "hull", "importStl", "import3mf", "import3mfParts", "param", "assembly"];
         for (const n of builtins) if (typeof globalThis[n] !== "function") throw new Error("missing " + n);
         const propNames = list(props).map((n) => "props." + n);
         throw new Error("NAMES " + [...builtins, ...propNames, ...methods(cube(1)), ...methods(circle(1)), ...methods(assembly())].join(" ") + " END");
@@ -2016,4 +2016,218 @@ fn joint_contacts_and_test_clearance_options_parse_and_validate() {
         "#,
     );
     assert_eq!(s.stress_cases[0].load.min_safety_factor, Some(2.5));
+}
+
+#[test]
+fn custom_materials_joint_springs_gravity_colliders_console_and_multipart_imports() {
+    let asm = eval(
+        r#"
+        console.log("building", 42);
+        const r = rack({ teeth: 6, module: 2, thickness: 8, base_height: 8 });
+        const hole = cylinder(1.5, 10).translate(10, -7, -1);
+        const rackWithHole = r.subtract(hole);
+        const rackWithBoss = rackWithHole.union(box(6, 4, 8).translate(20, -10, 0));
+        const g = spurGear({ teeth: 12, module: 2, thickness: 6 });
+        const slicedGear = g.intersect(box(20, 20, 10, { centered: true }));
+        const cutConvex = box(10, 10, 10).intersect(box(10, 10, 10).translate(5, 0, 0));
+
+        assembly("topic4")
+          .part("nylon", box(20, 10, 10), {
+            material: {
+              base: "PETG",
+              name: "Nylon-CF",
+              density_g_cm3: 1.18,
+              friction: 0.25,
+              restitution: 0.1,
+              youngs_modulus_mpa: 6500,
+              yield_strength_mpa: 85,
+              layer_yield_ratio: 0.4,
+            },
+          })
+          .part("alloy", box(10, 10, 10).translate(30, 0, 0), {
+            material: { base: "Aluminum", name: "6061-T6" },
+          })
+          .part("standalone_mat", box(10, 10, 10).translate(30, 30, 0), {
+            material: { density_g_cm3: 1.5, friction: 0.7 },
+          })
+          .part("rack_part", rackWithBoss.translate(0, 30, 0))
+          .part("sliced_gear", slicedGear.translate(60, 0, 0))
+          .part("cut_convex", cutConvex.translate(60, 30, 0))
+          .payload("cell", props.aaBattery().translate(-30, 0, 0), { mass_g: 23 })
+          .payload("screw", props.m3Bolt(10).translate(-50, 0, 0), { mass_g: 1.5 })
+          .joint({
+            name: "spring_hinge",
+            kind: "revolute",
+            parent: "ground",
+            child: "nylon",
+            anchor: [0, 5, 5],
+            axis: [0, 1, 0],
+            stiffness: 0.5,
+            damping: 0.05,
+            rest_pos: 0.2,
+            friction: 0.1,
+          })
+          .test("tilted_g", { gravity: [0, -9.81, 0] })
+          .test("zero_vec_g", { gravity: [0, 0, 0] })
+          .scene("wall_scene", { gravity: [0, -9.81, 0] });
+        "#,
+    );
+
+    assert_eq!(asm.console, vec!["building 42"]);
+
+    let nylon = asm.part_by_name("nylon").unwrap();
+    assert_eq!(nylon.material.name, "Nylon-CF");
+    assert!((nylon.material.density_g_cm3 - 1.18).abs() < 1e-4);
+    assert!((nylon.material.yield_strength_mpa() - 85.0).abs() < 1e-4);
+    assert!((nylon.material.layer_yield_strength_mpa() - 34.0).abs() < 1e-4);
+
+    // Renamed base material preserves Aluminum's yield (270 MPa) and isotropic ratio (1.0).
+    let alloy = asm.part_by_name("alloy").unwrap();
+    assert_eq!(alloy.material.name, "6061-T6");
+    assert!((alloy.material.yield_strength_mpa() - 270.0).abs() < 1e-4);
+    assert!((alloy.material.layer_yield_strength_mpa() - 270.0).abs() < 1e-4);
+
+    // Standalone custom material without base defaults name to "Custom" and inherits PLA yield/ratio.
+    let standalone = asm.part_by_name("standalone_mat").unwrap();
+    assert_eq!(standalone.material.name, "Custom");
+    assert!((standalone.material.density_g_cm3 - 1.5).abs() < 1e-4);
+    assert!((standalone.material.yield_strength_mpa() - 50.0).abs() < 1e-4);
+    assert!((standalone.material.layer_yield_strength_mpa() - 22.5).abs() < 1e-4);
+
+    // Rack base-bar hole & backing union keep compound_convex; intersect drops gear meta & keeps convex.
+    assert_eq!(
+        asm.part_by_name("rack_part").unwrap().stats.collider_kind,
+        "compound_convex"
+    );
+    assert!(asm.part_by_name("sliced_gear").unwrap().stats.gear.is_none());
+    assert_eq!(
+        asm.part_by_name("cut_convex").unwrap().stats.collider_kind,
+        "convex_hull"
+    );
+    assert_eq!(
+        asm.part_by_name("cell").unwrap().stats.collider_kind,
+        "compound_convex"
+    );
+    assert_eq!(
+        asm.part_by_name("screw").unwrap().stats.collider_kind,
+        "compound_convex"
+    );
+
+    // Tooth-spanning cutter drops rack's compound_convex collider.
+    let ruined_rack = eval(
+        r#"
+        const r = rack({ teeth: 4, module: 2, thickness: 8, base_height: 6 });
+        const cutter = box(4, 20, 20).translate(5, -5, -6);
+        assembly("r").part("bad", r.subtract(cutter));
+        "#,
+    );
+    assert_eq!(
+        ruined_rack.part_by_name("bad").unwrap().stats.collider_kind,
+        "auto_vhacd"
+    );
+
+    // Joint passive mechanics and gravity vectors.
+    assert_eq!(asm.joints[0].stiffness, Some(0.5));
+    assert_eq!(asm.joints[0].damping, Some(0.05));
+    assert_eq!(asm.joints[0].rest_pos, Some(0.2));
+    assert_eq!(asm.joints[0].friction, Some(0.1));
+    assert!(asm.tests[0].gravity);
+    assert_eq!(asm.tests[0].gravity_mps2, Some([0.0, -9.81, 0.0]));
+    assert!(!asm.tests[1].gravity);
+    assert_eq!(asm.tests[1].gravity_mps2, None);
+    assert_eq!(asm.physics_scenes[0].gravity_mps2, Some([0.0, -9.81, 0.0]));
+
+    // Validation rejections.
+    assert_rejected(&[
+        (
+            r#"assembly().part("a", cube(5), { material: 42 });"#,
+            &["`material`"],
+        ),
+        (
+            r#"assembly().part("a", cube(5), { material: { base: "Unobtanium" } });"#,
+            &["Unobtanium"],
+        ),
+        (
+            r#"assembly().part("a", cube(5), { material: { name: "   " } });"#,
+            &["`name` must not be empty"],
+        ),
+        (
+            r#"assembly().part("a", cube(5), { material: { layer_yield_ratio: 1.5 } });"#,
+            &["`layer_yield_ratio`"],
+        ),
+        (
+            r#"assembly().part("a", cube(5)).joint({ name: "j", kind: "fixed", parent: "ground", child: "a", stiffness: 1 });"#,
+            &["revolute", "prismatic"],
+        ),
+        (
+            r#"assembly().part("a", cube(5)).joint({ name: "j", kind: "revolute", parent: "ground", child: "a", anchor: [0,0,0], axis: [0,0,1], rest_pos: 0.5 });"#,
+            &["`rest_pos` requires `stiffness` > 0"],
+        ),
+        (
+            r#"assembly().part("a", cube(5)).joint({ name: "j", kind: "revolute", parent: "ground", child: "a", anchor: [0,0,0], axis: [0,0,1], motor_velocity: 1, friction: 0.2 });"#,
+            &["`motor_velocity` cannot be combined"],
+        ),
+        (
+            r#"assembly().part("a", cube(5)).test("t", { gravity: "down" });"#,
+            &["`gravity`"],
+        ),
+    ]);
+
+    // Multi-part 3MF export -> import3mfParts with scale, plus STL scale/weld options & duplicate 3MF names.
+    let dir = std::env::temp_dir().join(format!("anvil_cad_t4_3mf_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let threemf_path = dir.join("multi.3mf");
+    let src_asm = eval(
+        r#"
+        assembly("src")
+          .part("block_a", box(10, 10, 10))
+          .part("block_b", box(10, 10, 10).translate(20, 0, 0));
+        "#,
+    );
+    let bytes = anvil_core::export_threemf_bytes(&src_asm, false).unwrap();
+    std::fs::write(&threemf_path, bytes).unwrap();
+    let stl_path = dir.join("block.stl");
+    let stl_bytes = anvil_core::export_stl_bytes(&eval(r#"assembly("s").part("b", box(10, 10, 10));"#), false).unwrap();
+    std::fs::write(&stl_path, stl_bytes).unwrap();
+    let script = format!(
+        r#"
+        const items = import3mfParts({path:?}, {{ scale: 2.0, weld_tol_mm: 1e-4 }});
+        if (items.length !== 2) throw new Error("expected 2 parts, got " + items.length);
+        const scaledStl = importStl({stl:?}, {{ scale: 2.0, weld_tol_mm: 1e-4 }});
+        const a = assembly("reimported");
+        for (const item of items) a.part(item.name, item.solid);
+        a.part("stl_part", scaledStl.translate(0, 40, 0));
+        a;
+        "#,
+        path = threemf_path.to_string_lossy(),
+        stl = stl_path.to_string_lossy()
+    );
+    let reimported = eval(&script);
+    assert_eq!(reimported.parts.len(), 3);
+    assert_eq!(reimported.parts[0].name, "block_a");
+    assert_eq!(reimported.parts[1].name, "block_b");
+    assert!((reimported.parts[0].stats.size_mm[0] - 20.0).abs() < 0.1);
+    // Transform offset (20 mm) also scaled by 2.0 -> 40 mm.
+    assert!((reimported.parts[1].stats.bounds_mm.min[0] - 40.0).abs() < 0.1);
+    assert!((reimported.parts[2].stats.size_mm[0] - 20.0).abs() < 0.1);
+
+    // Duplicate object names in a 3MF archive are disambiguated with _2, _3.
+    let dup_path = dir.join("dup.3mf");
+    let mut dup_src = src_asm.clone();
+    dup_src.parts[1].name = "block_a".into();
+    let dup_bytes = anvil_core::export_threemf_bytes(&dup_src, false).unwrap();
+    std::fs::write(&dup_path, dup_bytes).unwrap();
+    let dup_script = format!(
+        r#"
+        const items = import3mfParts({path:?});
+        const a = assembly("dups");
+        for (const item of items) a.part(item.name, item.solid);
+        a;
+        "#,
+        path = dup_path.to_string_lossy()
+    );
+    let dup_asm = eval(&dup_script);
+    assert_eq!(dup_asm.parts[0].name, "block_a");
+    assert_eq!(dup_asm.parts[1].name, "block_a_2");
+    let _ = std::fs::remove_dir_all(&dir);
 }

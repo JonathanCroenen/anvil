@@ -1,9 +1,10 @@
 # Anvil CAD scripting reference
 
 Scripts are plain JavaScript (ES2023, strict mode, no module imports, no network access, no
-async; local STL/3MF meshes may be read via `importStl()` and `import3mf()` when file imports are
-enabled). A script reads its parameters with `param()`, builds solids, and ends with one
-`assembly()` chain. `console.log()` output is shown when the script fails.
+async; local STL/3MF meshes may be read via `importStl()`, `import3mf()`, and `import3mfParts()`
+when file imports are enabled). A script reads its parameters with `param()`, builds solids, and
+ends with one `assembly()` chain. `console.log()` lines (up to 20 lines, 2048 bytes per line) are
+captured on success as `console` and also shown when the script fails.
 
 ## Conventions
 
@@ -104,10 +105,12 @@ const bracket = outline.subtract(circle(2).translate(33, 5))
 
 Gears and racks carry an exact `compound_convex` collider with one convex piece per tooth. It
 follows every transform, and is preserved across unions with convex solids (such as a knob, hub, or
-rack backing bar) or other `compound_convex` solids (up to 512 hulls), as well as subtractions that
-stay strictly inside a gear's hub (within its root radius, such as a center bore, D-shaft, or hex
-nut trap). Non-convex unions or subtractions touching the teeth fall back to `auto_vhacd`. The hub
-collider ignores interior bores, so make shaft holes with `bore` or hub-only `.sub()` cuts.
+rack backing bar) or other `compound_convex` solids (up to 4096 hulls), as well as subtractions
+that stay strictly inside a gear's hub (within its root radius, such as a center bore, D-shaft, or
+hex nut trap) or below a rack's tooth roots (mounting holes in the rack base bar). Non-convex
+unions or subtractions touching the teeth fall back to `auto_vhacd`. The hub collider ignores
+interior bores, so make shaft holes with `bore` or hub-only `.sub()` cuts. `.intersect(other)`
+preserves `convex_hull` when both operands are convex and drops gear metadata.
 
 ## Solid methods
 
@@ -128,12 +131,17 @@ collider ignores interior bores, so make shaft holes with `bore` or hub-only `.s
 
 ## Mesh imports
 
-- `importStl(path)` loads a binary or ASCII STL file (up to 25 MiB, `~/` home expansion supported),
-  welds coincident vertices on a 1e-5 mm grid, and returns a watertight `Solid`. Throws if the
-  mesh is empty, non-manifold, or file imports are disabled in the sandbox
-- `import3mf(path)` loads a 3MF archive (up to 25 MiB, `~/` home expansion supported), applies any
-  3×4 `<item transform="...">` matrices and unit scaling, unions all build objects, and returns a
-  watertight `Solid`
+- `importStl(path, opts?)` loads a binary or ASCII STL file (up to 25 MiB, `~/` home expansion
+  supported), welds coincident vertices on a grid, and returns a watertight `Solid`. Optional
+  `opts`: `{ scale?, weld_tol_mm? }` (`scale > 0`, default `1.0`, e.g. `25.4` for inch STLs;
+  `weld_tol_mm` in `1e-7..=1.0`, default `1e-5`). Throws if the mesh is empty, non-manifold, or
+  file imports are disabled in the sandbox
+- `import3mf(path, opts?)` loads a 3MF archive (up to 25 MiB, `~/` home expansion supported),
+  applies any 3×4 `<item transform="...">` matrices, unit scaling, and optional
+  `{ scale?, weld_tol_mm? }`, unions all build objects, and returns a watertight `Solid`
+- `import3mfParts(path, opts?)` loads a 3MF archive with optional `{ scale?, weld_tol_mm? }` and
+  returns an array of `{ name, solid }` objects — one per build item / model object, keeping
+  object names (deduplicated with `_2`, `_3`, ...) and transforms separate
 
 Imported solids support every `Solid` method (`.translate()`, `.rotate()`, `.subtract()`,
 `.bounds()`, etc.).
@@ -164,8 +172,11 @@ and in-use staging. Every prop is centered on XY and rests on `z = 0`, and retur
 `.part(name, solid, opts?)` adds a printed part. `.payload(name, solid, opts?)` adds an object that
 is simulated but not printed, such as a phone. Options:
 
-- `material`: `"PLA"` (default), `"PETG"`, `"ABS"`, `"ASA"`, `"TPU"`, `"rubber"`, `"silicone"`,
-  `"aluminum"`, `"steel"`
+- `material`: a preset name (`"PLA"` default, `"PETG"`, `"ABS"`, `"ASA"`, `"TPU"`, `"rubber"`,
+  `"silicone"`, `"aluminum"`, `"steel"`) OR a custom material object
+  `{ base?, name?, density_g_cm3?, friction?, restitution?, youngs_modulus_mpa?, yield_strength_mpa?, layer_yield_ratio? }`
+  (`base` inherits preset defaults; `layer_yield_ratio` is in `(0, 1]`, e.g. `1.0` for isotropic
+  metals or `0.4` for carbon-filled nylon)
 - `infill`: 0 to 1 (default 0.2). Printed parts use an effective density of
   `density * (0.35 + 0.65 * infill)` (modeling solid shells plus partial infill). Payloads are
   always solid (`density`)
@@ -190,9 +201,9 @@ is simulated but not printed, such as a phone. Options:
   Custom collider solids keep the part's full visual/export mesh while simulating collisions with
   the exact convex pieces (useful for dynamic concave or filleted parts like notched stands or
   brackets). `union()` of convex solids also preserves an exact `compound_convex` collider
-  automatically (up to 512 pieces)
+  automatically (up to 4096 pieces)
 
-`.joint({ name, kind, parent, child, anchor, axis, limits?, motor_velocity?, motor_max_force?, gear_ratio?, contacts? })`
+`.joint({ name, kind, parent, child, anchor, axis, limits?, motor_velocity?, motor_max_force?, gear_ratio?, contacts?, stiffness?, damping?, rest_pos?, friction? })`
 
 - `kind`: `"fixed"`, `"revolute"`, `"prismatic"`, `"spherical"`, `"gear"` or `"rack_and_pinion"`
 - `parent` and `child` are part names. `parent` may be `"ground"`
@@ -200,6 +211,11 @@ is simulated but not printed, such as a phone. Options:
   revolute, prismatic and spherical joints, `axis` for revolute and prismatic joints
 - `limits: [min, max]` and `motor_velocity` use rad and rad/s, or mm and mm/s for prismatic joints
 - `motor_max_force` is N·m, or N for prismatic joints
+- `stiffness`, `damping`, `rest_pos`, `friction`: optional passive joint mechanics for `"revolute"`
+  and `"prismatic"` joints (cannot be combined with `motor_velocity` on the same joint). Units:
+  `N·m/rad`, `N·m·s/rad`, `rad`, `N·m` for `"revolute"`; `N/mm`, `N·s/mm`, `mm`, `N` for
+  `"prismatic"`. `rest_pos` (relative to the initial pose) requires `stiffness > 0`. Passive
+  springs and friction stay active when a test or scene sets `motors: false`
 - `gear_ratio` for `"gear"` is child speed / parent speed, negative for external gears. It
   defaults to `-parentTeeth / childTeeth` for two `spurGear()` parts. For `"rack_and_pinion"` it
   is required: rack mm/s per pinion rad/s, which is the signed pitch radius
@@ -214,7 +230,8 @@ is simulated but not printed, such as a phone. Options:
 
 `.test(name, opts?)` adds a physics test. Options:
 
-- `duration_s` (2.5), `dt_s` (1/240), `gravity` (true)
+- `duration_s` (2.5), `dt_s` (1/240), `gravity` (`true` for `[0, 0, -9.81]`, `false` for zero-G,
+  or a custom `[gx, gy, gz]` vector in `m/s²`)
 - `ground_plane` (true), `ground_z_mm` (lowest printed part), `ground_friction` (0.6)
 - `pushes: [{ target, dir, force_n, point?, start_s?, duration_s? }]`: forces on a part along
   `dir`, at `point` in world mm or else the center of mass. `start_s` is 0 and `duration_s` is 0.5
@@ -329,9 +346,10 @@ when the solver diverged, and cannot override a jam or a missed `expect` bound.
   per-pair closest-approach summary across sampled snapshots, sorted by `min_distance_mm`
 - `clearance_snapshots`: actual number of clearance snapshots evaluated (`0` when
   `check_interference` is `false`)
-- `resolved: { colliders, ignored_contact_pairs, default_motor_limits, sweep_push, ground_z_mm }`:
+- `resolved: { colliders, ignored_contact_pairs, default_motor_limits, sweep_push, ground_z_mm, gravity_mps2 }`:
   actual physics setup used by the solver — built collider kind per part, disabled contact pairs,
-  joints using default motor force limits, resolved `force_sweep` push, and ground Z height in mm
+  joints using default motor force limits, resolved `force_sweep` push, ground Z height in mm, and
+  resolved world gravity vector `[gx, gy, gz]` in `m/s²`
 
 Each part has the fields below. "World" is in the axes of the assembly. "Local" is in the axes the
 part had at the start, as set by its `rot` option; without `rot` both are the same, also when the
@@ -363,7 +381,7 @@ Physics mode (separate from automated `.test()` verification checks) and returns
 chaining. Options:
 
 - `description`: short human-readable hint explaining what to grab, poke, or watch
-- `gravity` (true), `ground_plane` (true), `ground_z_mm`, `ground_friction` (0.6)
+- `gravity` (`true`, `false`, or `[gx, gy, gz]` in `m/s²`), `ground_plane` (true), `ground_z_mm`, `ground_friction` (0.6)
 - `contact_mode`: `"hybrid"` (default), `"kinematic_coupled"`, or `"full_contact"`
 - `fixed_parts: ["frame", ...]`: parts held stationary for this scene (e.g. holding a phone case
   or gearbox frame steady so the user can grab a kickstand or crank by hand)

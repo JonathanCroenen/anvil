@@ -19,8 +19,8 @@ pub const MAX_TRIANGLES: usize = 2_000_000;
 pub const MAX_PROFILE_VERTICES: usize = 100_000;
 /// Largest contour count a single 2D profile may hold.
 pub const MAX_PROFILE_CONTOURS: usize = 10_000;
-/// Maximum total convex hulls preserved when unioning a compound collider with other solids.
-pub const MAX_COMPOUND_UNION_HULLS: usize = 512;
+/// Maximum total convex hulls preserved in a compound collider (gears, racks, unions, custom colliders).
+pub const MAX_COLLIDER_HULLS: usize = 4096;
 
 /// Tolerance (mm) used when checking whether a boolean operand stays clear of gear teeth.
 const GEAR_ZONE_EPS: f64 = 1e-4;
@@ -217,6 +217,96 @@ impl GearZone {
     }
 }
 
+/// Spatial footprint of a `rack()` base bar and axial thickness in the solid's current coordinates.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RackZone {
+    pub origin: DVec3,
+    pub y_axis: DVec3,
+    pub z_axis: DVec3,
+    pub root_y: f64,
+    pub half_thickness: f64,
+}
+
+impl RackZone {
+    fn is_below_roots(&self, solid: &Solid) -> bool {
+        let limit = self.root_y - GEAR_ZONE_EPS;
+        let Ok(bounds) = solid.bounds() else {
+            return true;
+        };
+        if bounds
+            .corners()
+            .iter()
+            .all(|&c| (c - self.origin).dot(self.y_axis) < limit)
+        {
+            return true;
+        }
+        solid.all_vertices(|p| (p - self.origin).dot(self.y_axis) < limit)
+    }
+
+    fn is_outside_thickness(&self, solid: &Solid) -> bool {
+        let Ok(bounds) = solid.bounds() else {
+            return true;
+        };
+        let corners = bounds.corners();
+        let limit = self.half_thickness - GEAR_ZONE_EPS;
+        if corners
+            .iter()
+            .all(|&c| (c - self.origin).dot(self.z_axis) >= limit)
+            || corners
+                .iter()
+                .all(|&c| (c - self.origin).dot(self.z_axis) <= -limit)
+        {
+            return true;
+        }
+        solid.all_vertices(|p| (p - self.origin).dot(self.z_axis) >= limit)
+            || solid.all_vertices(|p| (p - self.origin).dot(self.z_axis) <= -limit)
+    }
+
+    fn is_safe_operand(&self, solid: &Solid) -> bool {
+        solid.is_empty() || self.is_below_roots(solid) || self.is_outside_thickness(solid)
+    }
+
+    fn transform(&self, m: &DAffine3, scale: f64) -> Self {
+        Self {
+            origin: m.transform_point3(self.origin),
+            y_axis: (m.matrix3 * self.y_axis).normalize(),
+            z_axis: (m.matrix3 * self.z_axis).normalize(),
+            root_y: self.root_y * scale,
+            half_thickness: self.half_thickness * scale,
+        }
+    }
+}
+
+/// Tooth-bearing keepout zone that protects exact compound tooth colliders across safe booleans.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ToothKeepout {
+    Radial(GearZone),
+    Linear(RackZone),
+}
+
+impl ToothKeepout {
+    fn is_safe_attachment(&self, solid: &Solid) -> bool {
+        match self {
+            Self::Radial(z) => z.is_safe_attachment(solid),
+            Self::Linear(z) => z.is_safe_operand(solid),
+        }
+    }
+
+    fn is_safe_cutter(&self, solid: &Solid) -> bool {
+        match self {
+            Self::Radial(z) => z.is_within_root_radius(solid),
+            Self::Linear(z) => z.is_safe_operand(solid),
+        }
+    }
+
+    fn transform(&self, m: &DAffine3, scale: f64) -> Self {
+        match self {
+            Self::Radial(z) => Self::Radial(z.transform(m, scale)),
+            Self::Linear(z) => Self::Linear(z.transform(m, scale)),
+        }
+    }
+}
+
 pub fn convex_hull_points(solid: &Solid) -> Option<Vec<[f32; 3]>> {
     if solid.is_empty() {
         return None;
@@ -247,14 +337,14 @@ fn union_compound_collider(solids: &[Solid]) -> Option<ColliderHint> {
     for s in [first, second].into_iter().chain(non_empty) {
         match &s.collider_hint {
             Some(ColliderHint::CompoundConvex(hulls)) => {
-                if combined.len().saturating_add(hulls.len()) > MAX_COMPOUND_UNION_HULLS {
+                if combined.len().saturating_add(hulls.len()) > MAX_COLLIDER_HULLS {
                     return None;
                 }
                 combined.extend(hulls.iter().cloned());
             }
             _ => {
                 let pts = convex_hull_points(s)?;
-                if combined.len().saturating_add(1) > MAX_COMPOUND_UNION_HULLS {
+                if combined.len().saturating_add(1) > MAX_COLLIDER_HULLS {
                     return None;
                 }
                 combined.push(pts);
@@ -271,7 +361,7 @@ pub struct Solid {
     /// Exact collision geometry in the same coordinates as `manifold`, when it is known.
     pub collider_hint: Option<ColliderHint>,
     pub gear: Option<GearMeta>,
-    pub(crate) gear_zone: Option<GearZone>,
+    pub(crate) keepout: Option<ToothKeepout>,
 }
 
 impl From<Manifold> for Solid {
@@ -280,7 +370,7 @@ impl From<Manifold> for Solid {
             manifold,
             collider_hint: None,
             gear: None,
-            gear_zone: None,
+            keepout: None,
         }
     }
 }
@@ -408,22 +498,23 @@ impl Solid {
             return manifold.into();
         }
         let collider_hint = union_compound_collider(solids);
-        let mut gear_indices = solids
+        let mut tooth_indices = solids
             .iter()
             .enumerate()
-            .filter_map(|(i, s)| s.gear.is_some().then_some(i));
-        // Two gears fused into one part have no single tooth count or pitch radius.
-        let single_gear = gear_indices
+            .filter_map(|(i, s)| (s.keepout.is_some() || s.gear.is_some()).then_some(i));
+        // Two gears or racks fused into one part have no single tooth keepout or pitch radius.
+        let single_toothed = tooth_indices
             .next()
-            .filter(|_| gear_indices.next().is_none());
-        let (gear, gear_zone) = match single_gear {
+            .filter(|_| tooth_indices.next().is_none());
+        let (gear, keepout) = match single_toothed {
             Some(idx) => {
-                let gear_solid = &solids[idx];
-                let gear_meta = gear_solid.gear.clone();
-                let zone = gear_solid.gear_zone.or_else(|| {
+                let toothed = &solids[idx];
+                let gear_meta = toothed.gear.clone();
+                let zone = toothed.keepout.or_else(|| {
                     gear_meta
                         .as_ref()
-                        .and_then(|g| GearZone::from_gear_meta(gear_solid, g))
+                        .and_then(|g| GearZone::from_gear_meta(toothed, g))
+                        .map(ToothKeepout::Radial)
                 });
                 let safe = zone.is_some_and(|z| {
                     solids
@@ -444,7 +535,7 @@ impl Solid {
             manifold,
             collider_hint,
             gear,
-            gear_zone,
+            keepout,
         }
     }
 
@@ -455,42 +546,64 @@ impl Solid {
         if manifold.is_empty() {
             return manifold.into();
         }
-        let zone = self.gear_zone.or_else(|| {
-            self.gear
-                .as_ref()
-                .and_then(|g| GearZone::from_gear_meta(self, g))
-        });
-        let preserve = zone.is_some_and(|z| {
-            let self_bounds = self.bounds().ok();
-            cutters.iter().all(|cutter| {
+        let self_bounds = self.bounds().ok();
+        let active_cutters: Vec<&Solid> = cutters
+            .iter()
+            .filter(|cutter| {
                 if cutter.is_empty() {
-                    return true;
+                    return false;
                 }
                 if let (Some(sb), Ok(cb)) = (self_bounds, cutter.bounds())
                     && !sb.overlaps(&cb)
                 {
-                    return true;
+                    return false;
                 }
-                z.is_within_root_radius(cutter)
+                true
             })
+            .collect();
+        let zone = self.keepout.or_else(|| {
+            self.gear
+                .as_ref()
+                .and_then(|g| GearZone::from_gear_meta(self, g))
+                .map(ToothKeepout::Radial)
         });
-        let (collider_hint, gear, gear_zone) = if preserve {
-            (self.collider_hint.clone(), self.gear.clone(), zone)
-        } else {
-            (None, None, None)
-        };
-        Self {
-            manifold,
-            collider_hint,
-            gear,
-            gear_zone,
+        if active_cutters.is_empty() {
+            return Self {
+                manifold,
+                collider_hint: self.collider_hint.clone(),
+                gear: self.gear.clone(),
+                keepout: zone,
+            };
         }
+        let preserve_toothed = zone.is_some_and(|z| {
+            active_cutters
+                .iter()
+                .all(|cutter| z.is_safe_cutter(cutter))
+        });
+        if preserve_toothed {
+            return Self {
+                manifold,
+                collider_hint: self.collider_hint.clone(),
+                gear: self.gear.clone(),
+                keepout: zone,
+            };
+        }
+        let mut out = Self::from(manifold);
+        if out.is_convex() {
+            out.collider_hint = Some(ColliderHint::ConvexHull);
+        }
+        out
     }
 
     pub fn intersect(&self, other: &Solid) -> Self {
+        let manifold = self.manifold.intersection(&other.manifold);
+        let collider_hint = (!manifold.is_empty() && self.is_convex() && other.is_convex())
+            .then_some(ColliderHint::ConvexHull);
         Self {
-            gear: self.gear.clone(),
-            ..self.manifold.intersection(&other.manifold).into()
+            manifold,
+            collider_hint,
+            gear: None,
+            keepout: None,
         }
     }
 
@@ -502,7 +615,7 @@ impl Solid {
             manifold,
             collider_hint,
             gear: None,
-            gear_zone: None,
+            keepout: None,
         }
     }
 
@@ -534,12 +647,12 @@ impl Solid {
                 ..g.clone()
             }
         });
-        let gear_zone = self.gear_zone.zip(scale).map(|(z, s)| z.transform(m, s));
+        let keepout = self.keepout.zip(scale).map(|(z, s)| z.transform(m, s));
         Self {
             manifold: self.manifold.transform(&m.to_cols_array()),
             collider_hint,
             gear,
-            gear_zone,
+            keepout,
         }
     }
 
@@ -1511,16 +1624,27 @@ mod tests {
 
         for (solid, volume) in [(&diff, 500.0), (&common, 500.0)] {
             assert_close(solid.volume(), volume, 1e-6);
-            assert!(solid.collider_hint.is_none());
+            assert!(matches!(solid.collider_hint, Some(ColliderHint::ConvexHull)));
             assert_printable("boolean", solid);
         }
+        // Concave cut drops collider_hint to AutoVhacd (None).
+        let notch = a.subtract_all(&[Solid::cuboid(4.0, 4.0, 4.0, true).unwrap()]);
+        assert!(notch.collider_hint.is_none());
         assert!(a.subtract_all(std::slice::from_ref(&a)).bounds().is_err());
 
-        // Exceeding MAX_COMPOUND_UNION_HULLS drops CompoundConvex cleanly.
+        // Unions above 512 hulls up to MAX_COLLIDER_HULLS keep CompoundConvex; exceeding drops it.
+        let mut medium = Solid::cuboid(10.0, 10.0, 10.0, false).unwrap();
+        medium.collider_hint = Some(ColliderHint::CompoundConvex(vec![vec![[0.0; 3]]; 600]));
+        let kept = Solid::union_all(&[medium, Solid::cuboid(2.0, 2.0, 2.0, false).unwrap()]);
+        assert!(matches!(
+            kept.collider_hint,
+            Some(ColliderHint::CompoundConvex(ref hulls)) if hulls.len() == 601
+        ));
+
         let mut big = Solid::cuboid(10.0, 10.0, 10.0, false).unwrap();
         big.collider_hint = Some(ColliderHint::CompoundConvex(vec![
             vec![[0.0; 3]];
-            MAX_COMPOUND_UNION_HULLS
+            MAX_COLLIDER_HULLS
         ]));
         let overflow = Solid::union_all(&[big, Solid::cuboid(2.0, 2.0, 2.0, false).unwrap()]);
         assert!(overflow.collider_hint.is_none());

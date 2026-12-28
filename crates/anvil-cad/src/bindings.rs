@@ -358,19 +358,38 @@ pub const GLOBALS: &[Entry] = &[
     ("hull(...solids)", |a| {
         solid(a, Ok(Solid::hull_all(&a.solids()?)))
     }),
-    ("importStl(path)", |a| {
+    ("importStl(path, opts?)", |a| {
         let path = a.string(0, "path")?;
+        let opts = import_options(a, "importStl")?;
         if !a.host.allow_file_imports {
             return Err(a.error("file imports are disabled in this sandbox"));
         }
-        solid(a, import::import_stl(&path, &a.host.exec))
+        solid(a, import::import_stl(&path, &opts, &a.host.exec))
     }),
-    ("import3mf(path)", |a| {
+    ("import3mf(path, opts?)", |a| {
         let path = a.string(0, "path")?;
+        let opts = import_options(a, "import3mf")?;
         if !a.host.allow_file_imports {
             return Err(a.error("file imports are disabled in this sandbox"));
         }
-        solid(a, import::import_3mf(&path, &a.host.exec))
+        solid(a, import::import_3mf(&path, &opts, &a.host.exec))
+    }),
+    ("import3mfParts(path, opts?)", |a| {
+        let path = a.string(0, "path")?;
+        let opts = import_options(a, "import3mfParts")?;
+        if !a.host.allow_file_imports {
+            return Err(a.error("file imports are disabled in this sandbox"));
+        }
+        let parts = import::import_3mf_parts(&path, &opts, &a.host.exec)
+            .map_err(|e| a.error(e))?;
+        let out = rquickjs::Array::new(a.ctx.clone())?;
+        for (i, (name, part_solid)) in parts.into_iter().enumerate() {
+            let entry = Object::new(a.ctx.clone())?;
+            entry.set("name", name)?;
+            entry.set("solid", solid(a, Ok(part_solid))?)?;
+            out.set(i, entry)?;
+        }
+        out.into_js(&a.ctx)
     }),
 ];
 
@@ -431,15 +450,9 @@ fn prop_soda_can() -> anyhow::Result<Solid> {
 
 /// AA cell (Ø14.5 × 50.5 mm including positive button terminal, centered on XY, Z >= 0).
 fn prop_aa_battery() -> anyhow::Result<Solid> {
-    Profile2D::polygon(&[
-        [0.0, 0.0],
-        [7.25, 0.0],
-        [7.25, 49.0],
-        [2.75, 49.0],
-        [2.75, 50.5],
-        [0.0, 50.5],
-    ])?
-    .revolve(None, 360.0)
+    let body = Solid::cylinder(7.25, 49.0, None)?;
+    let terminal = Solid::cylinder(2.75, 2.0, None)?.translate(DVec3::new(0.0, 0.0, 48.5));
+    Ok(Solid::union_all(&[body, terminal]))
 }
 
 /// Standard 608 bearing (OD 22 mm, ID 8 mm, height 7 mm, centered on XY, Z >= 0).
@@ -457,15 +470,20 @@ fn prop_m3_bolt(length_mm: f64) -> anyhow::Result<Solid> {
         length_mm.is_finite() && length_mm > 0.0,
         "`length_mm` must be greater than 0, got {length_mm}"
     );
-    Profile2D::polygon(&[
-        [0.0, 0.0],
-        [1.5, 0.0],
-        [1.5, length_mm],
-        [2.75, length_mm],
-        [2.75, length_mm + 3.0],
-        [0.0, length_mm + 3.0],
-    ])?
-    .revolve(None, 360.0)
+    let shank = Solid::cylinder(1.5, length_mm + 0.5, None)?;
+    let head = Solid::cylinder(2.75, 3.0, None)?.translate(DVec3::new(0.0, 0.0, length_mm));
+    Ok(Solid::union_all(&[shank, head]))
+}
+
+fn import_options(a: &Args<'_>, name: &str) -> Result<import::ImportOptions> {
+    let o = a.opts(1, name, &["scale", "weld_tol_mm"])?;
+    let defaults = import::ImportOptions::default();
+    let opts = import::ImportOptions {
+        scale: o.number("scale")?.unwrap_or(defaults.scale),
+        weld_tol_mm: o.number("weld_tol_mm")?.unwrap_or(defaults.weld_tol_mm),
+    };
+    opts.validate().map_err(|e| o.error(e))?;
+    Ok(opts)
 }
 
 /// ISO/IEC 7810 ID-1 card (85.6 × 53.98 × 0.76 mm, 3.18 mm corner radius, centered on XY, Z >= 0).

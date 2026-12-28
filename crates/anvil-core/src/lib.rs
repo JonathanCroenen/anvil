@@ -455,6 +455,7 @@ mod tests {
                 default_motor_limits: Vec::new(),
                 sweep_push: None,
                 ground_z_mm: Some(0.0),
+                gravity_mps2: [0.0, 0.0, -9.81],
             },
             warnings: Vec::new(),
             failures: Vec::new(),
@@ -625,6 +626,74 @@ mod tests {
         assert!(!default_load_json.contains("min_safety_factor"));
         let rt_default_load: LoadCase = serde_json::from_str(&default_load_json).unwrap();
         assert_eq!(rt_default_load.min_safety_factor, None);
+
+        // Custom Material overrides round-trip and override yield/layer ratios cleanly.
+        let mut custom_mat = Material::preset("PLA");
+        custom_mat.name = "Nylon-CF".into();
+        custom_mat.yield_strength_mpa = Some(85.0);
+        custom_mat.layer_yield_ratio = Some(0.4);
+        let mat_json = serde_json::to_string(&custom_mat).unwrap();
+        let rt_mat: Material = serde_json::from_str(&mat_json).unwrap();
+        assert!((rt_mat.yield_strength_mpa() - 85.0).abs() < 1e-4);
+        assert!((rt_mat.layer_yield_strength_mpa() - 34.0).abs() < 1e-4);
+
+        // JointDef spring/damping/rest_pos/friction round-trip.
+        let joint = JointDef {
+            name: "spring_hinge".into(),
+            kind: JointKind::Revolute,
+            parent: "ground".into(),
+            child: "arm".into(),
+            anchor: [0.0, 0.0, 0.0],
+            axis: [0.0, 1.0, 0.0],
+            limits: Some([-1.0, 1.0]),
+            motor_velocity: None,
+            motor_max_force: None,
+            gear_ratio: None,
+            contacts: false,
+            stiffness: Some(0.5),
+            damping: Some(0.05),
+            rest_pos: Some(0.25),
+            friction: Some(0.1),
+        };
+        let rt_joint: JointDef =
+            serde_json::from_str(&serde_json::to_string(&joint).unwrap()).unwrap();
+        assert_eq!(rt_joint.stiffness, Some(0.5));
+        assert_eq!(rt_joint.damping, Some(0.05));
+        assert_eq!(rt_joint.rest_pos, Some(0.25));
+        assert_eq!(rt_joint.friction, Some(0.1));
+
+        // PhysicsSceneDef & SimTestDef gravity_mps2 serde round-trip and to_sim_test forwarding.
+        let scene = PhysicsSceneDef {
+            name: "wall".into(),
+            gravity: true,
+            gravity_mps2: Some([0.0, -9.81, 0.0]),
+            ..PhysicsSceneDef::default()
+        };
+        let rt_scene: PhysicsSceneDef =
+            serde_json::from_str(&serde_json::to_string(&scene).unwrap()).unwrap();
+        assert_eq!(rt_scene.gravity_mps2, Some([0.0, -9.81, 0.0]));
+        let test = rt_scene.to_sim_test();
+        let rt_test: SimTestDef =
+            serde_json::from_str(&serde_json::to_string(&test).unwrap()).unwrap();
+        assert_eq!(rt_test.gravity_mps2, Some([0.0, -9.81, 0.0]));
+        assert!(rt_test.has_gravity());
+        let zero_vec_test = SimTestDef {
+            gravity: true,
+            gravity_mps2: Some([0.0, 0.0, 0.0]),
+            ..SimTestDef::default()
+        };
+        assert!(!zero_vec_test.has_gravity());
+
+        // Assembly.console skips when empty and round-trips when populated.
+        let empty_asm_json = serde_json::to_string(&Assembly::default()).unwrap();
+        assert!(!empty_asm_json.contains("\"console\""));
+        let logged_asm = Assembly {
+            console: vec!["hello".into()],
+            ..Assembly::default()
+        };
+        let rt_asm: Assembly =
+            serde_json::from_str(&serde_json::to_string(&logged_asm).unwrap()).unwrap();
+        assert_eq!(rt_asm.console, vec!["hello"]);
     }
 
     #[test]

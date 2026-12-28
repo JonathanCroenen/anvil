@@ -62,6 +62,9 @@ pub struct CustomCamera {
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RenderViewsRequest {
+    /// Optional parameter overrides evaluated on a throwaway copy (leaving the loaded design
+    /// untouched). When combined with `scene_name`, these override the scene's own `params`.
+    pub params: Option<ParamOverrides>,
     /// Name of a `.scene()` of the script to preview. Its `params` apply to a throwaway copy, so
     /// the loaded design stays as it is. Its `view` is used unless `views` or `custom_camera` is
     /// given, and its `ground_plane` sets the default of `show_grid`.
@@ -118,6 +121,9 @@ pub struct MeasureRequest {
     pub part_b: Option<String>,
     /// Gaps smaller than this many mm are reported as `tight` (default 0.2).
     pub min_clearance_mm: Option<f32>,
+    /// Optional parameter overrides evaluated on a throwaway copy (leaving the loaded design
+    /// untouched).
+    pub params: Option<ParamOverrides>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
@@ -141,6 +147,9 @@ pub struct AnalyzePrintabilityRequest {
     pub print_mode: Option<PrintMode>,
     /// Attach an image of the overhangs seen from below (default true).
     pub render_heatmap: Option<bool>,
+    /// Optional parameter overrides evaluated on a throwaway copy (leaving the loaded design
+    /// untouched).
+    pub params: Option<ParamOverrides>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
@@ -195,6 +204,9 @@ pub struct ExportModelRequest {
     /// Maximum self-supporting overhang angle from vertical in degrees used when `auto_orient` is
     /// true (default 45).
     pub overhang_angle_deg: Option<f32>,
+    /// Optional parameter overrides evaluated on a throwaway copy (leaving the loaded design
+    /// untouched).
+    pub params: Option<ParamOverrides>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
@@ -262,6 +274,12 @@ pub struct GetBuildGuideRequest {
     pub width: Option<u32>,
     /// Height of the assembly step sheet in pixels. Defaults to a 4:3 cell aspect ratio.
     pub height: Option<u32>,
+    /// Optional 1-based step numbers to include in the visual assembly sheet (1 to 8 unique valid
+    /// step numbers, in caller order). Useful when an assembly has more than 8 steps.
+    pub steps: Option<Vec<usize>>,
+    /// Optional parameter overrides evaluated on a throwaway copy (leaving the loaded design
+    /// untouched).
+    pub params: Option<ParamOverrides>,
     /// Optional `.md` path to write the Markdown build guide to.
     pub save_markdown_to: Option<String>,
     /// Optional `.png` path to write the step-by-step assembly image to.

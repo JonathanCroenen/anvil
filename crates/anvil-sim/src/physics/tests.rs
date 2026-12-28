@@ -1244,3 +1244,156 @@ fn fast_full_contact_gears_stay_meshed_without_skipping() {
         result.min_observed_clearance_mm
     );
 }
+
+#[test]
+fn passive_joint_spring_friction_and_custom_gravity_work() {
+    // 1. Revolute spring pulls an arm toward rest_pos = 0.5 rad and settles.
+    let mut arm = part("arm", box_mesh([0.0, -5.0, -5.0], [40.0, 5.0, 5.0]));
+    arm.stats.mass_g = 20.0;
+    let mut hinge = joint("hinge", JointKind::Revolute, "ground", "arm");
+    hinge.anchor = [0.0, 0.0, 0.0];
+    hinge.axis = [0.0, 0.0, 1.0];
+    hinge.stiffness = Some(0.2);
+    hinge.damping = Some(0.03);
+    hinge.rest_pos = Some(0.5);
+    let spring_scene = assembly(vec![arm], vec![hinge]);
+    let spring_res = run_simulation(
+        &spring_scene,
+        None,
+        Some(SimTestDef {
+            gravity: false,
+            ground_plane: false,
+            duration_s: 1.5,
+            check_interference: false,
+            motors: Some(false), // Passive spring stays active even when motors: false.
+            ..SimTestDef::default()
+        }),
+    )
+    .unwrap();
+    let arm_motion = motion(&spring_res, "arm");
+    let target_deg = 0.5_f32.to_degrees();
+    assert!(
+        (arm_motion.net_rotation_deg - target_deg).abs() < 3.0,
+        "expected arm to settle near {target_deg:.1}°, got {:.1}° (axis {:?})",
+        arm_motion.net_rotation_deg,
+        arm_motion.net_rotation_axis_world
+    );
+    assert!(
+        arm_motion.net_rotation_axis_world[2] > 0.9,
+        "expected +Z rotation, got {:?}",
+        arm_motion.net_rotation_axis_world
+    );
+
+    // 2. Prismatic joint with spring + passive Coulomb friction holds stiction below threshold
+    //    (0.4 N < 1.0 N friction) and slides above threshold (3.0 N > 1.0 N friction).
+    let slider_scene = || {
+        let mut slider = part("slider", box_mesh([-5.0, -5.0, 0.0], [5.0, 5.0, 10.0]));
+        slider.stats.mass_g = 50.0;
+        let mut rail = joint("rail", JointKind::Prismatic, "ground", "slider");
+        rail.anchor = [0.0, 0.0, 5.0];
+        rail.axis = [1.0, 0.0, 0.0];
+        rail.stiffness = Some(0.05); // 50 N/m
+        rail.damping = Some(0.005);
+        rail.friction = Some(1.0); // 1.0 N static & kinetic friction
+        assembly(vec![slider], vec![rail])
+    };
+    let held = run_simulation(
+        &slider_scene(),
+        None,
+        Some(SimTestDef {
+            gravity: false,
+            ground_plane: false,
+            duration_s: 0.6,
+            check_interference: false,
+            motors: Some(false),
+            pushes: vec![PushDef {
+                target: "slider".into(),
+                point: None,
+                dir: [1.0, 0.0, 0.0],
+                force_n: 0.4,
+                start_s: 0.0,
+                duration_s: 0.6,
+            }],
+            ..SimTestDef::default()
+        }),
+    )
+    .unwrap();
+    assert!(
+        motion(&held, "slider").max_displacement_mm < 0.2,
+        "expected static friction to hold 0.4 N push, moved {:.2} mm",
+        motion(&held, "slider").max_displacement_mm
+    );
+
+    let pushed = run_simulation(
+        &slider_scene(),
+        None,
+        Some(SimTestDef {
+            gravity: false,
+            ground_plane: false,
+            duration_s: 0.6,
+            check_interference: false,
+            motors: Some(false),
+            pushes: vec![PushDef {
+                target: "slider".into(),
+                point: None,
+                dir: [1.0, 0.0, 0.0],
+                force_n: 3.0,
+                start_s: 0.0,
+                duration_s: 0.6,
+            }],
+            ..SimTestDef::default()
+        }),
+    )
+    .unwrap();
+    assert!(
+        motion(&pushed, "slider").delta_position_world_mm[0] > 15.0,
+        "expected 3.0 N push to overcome 1.0 N friction, delta {:?}",
+        motion(&pushed, "slider").delta_position_world_mm
+    );
+
+    // 3. Custom gravity vector [0, 9.81, 0] accelerates a free body along +Y and is reported.
+    let block = part("block", box_mesh([-5.0, -5.0, 0.0], [5.0, 5.0, 10.0]));
+    let g_res = run_simulation(
+        &assembly(vec![block], vec![]),
+        None,
+        Some(SimTestDef {
+            gravity: true,
+            gravity_mps2: Some([0.0, 9.81, 0.0]),
+            ground_plane: false,
+            duration_s: 0.5,
+            check_interference: false,
+            ..SimTestDef::default()
+        }),
+    )
+    .unwrap();
+    assert_eq!(g_res.resolved.gravity_mps2, [0.0, 9.81, 0.0]);
+    let dy = motion(&g_res, "block").delta_position_world_mm[1];
+    // 0.5 * 9.81 * 0.5^2 = 1.226 m = 1226 mm
+    assert!((dy - 1226.0).abs() < 40.0, "expected ~1226 mm +Y drop, got {dy}");
+
+    // 4. Custom Material overrides propagate to stress yield, layer yield, and deflection.
+    let mut custom_beam = part("beam", box_mesh([0.0, 0.0, 0.0], [100.0, 10.0, 10.0]));
+    custom_beam.infill = 1.0;
+    custom_beam.material.name = "Nylon-CF".into();
+    custom_beam.material.youngs_modulus_mpa = 7000.0;
+    custom_beam.material.yield_strength_mpa = Some(100.0);
+    custom_beam.material.layer_yield_ratio = Some(0.8);
+    let stress_load = anvil_core::LoadCase {
+        part: "beam".into(),
+        force_n: [0.0, 0.0, -10.0],
+        support: anvil_core::SupportMode::MinX,
+        ..anvil_core::LoadCase::default()
+    };
+    let custom_rep =
+        crate::analyze_stress(&assembly(vec![custom_beam], vec![]), &stress_load)
+            .unwrap()
+            .report;
+    assert!((custom_rep.effective_yield_mpa - 100.0).abs() < 0.1);
+    assert!((custom_rep.effective_layer_yield_mpa - 80.0).abs() < 0.1);
+    // Double Young's modulus (7000 vs PLA 3500) halves cantilever deflection (~0.57 mm).
+    assert!(
+        (custom_rep.max_deflection_mm.unwrap() - 0.57).abs() < 0.06,
+        "{:?}",
+        custom_rep.max_deflection_mm
+    );
+}
