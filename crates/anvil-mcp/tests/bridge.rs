@@ -1195,46 +1195,63 @@ async fn cleared_annotations_do_not_return_with_a_late_state() {
 }
 
 #[tokio::test]
-async fn render_views_only_syncs_explicit_fields_and_respects_window_ownership() {
+async fn render_views_mirrors_inspection_state_and_respects_window_ownership() {
     let gui = MockGui::start();
     let server = gui.server();
     set_script(&server, PLATE, &[]).await;
     gui.take_changes();
 
-    // Plain render_views({}) leaves optional user toggles untouched (None in BridgeViewSync).
-    let (plain, _) = unpack(server.render_views(defaults()).await);
-    assert_eq!(plain["bridge_synced"], true);
+    // First call explodes the view; a subsequent section cut without explode_factor must reset
+    // explode_factor back to 0.0 so the GUI matches the rendered image, while leaving cosmetic
+    // toggles (`show_grid`, `overhang_angle_deg`) untouched when omitted.
+    let (exploded, _) = unpack(
+        server
+            .render_views(Parameters(RenderViewsRequest {
+                explode_factor: Some(0.6),
+                highlight_part: Some("plate".into()),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(exploded["bridge_synced"], true);
+    let changes = gui.take_changes();
+    let [BridgeCommand::SetView(view)] = &changes[..] else {
+        panic!("{changes:?}");
+    };
+    assert_eq!(view.explode_factor, Some(0.6));
+    assert_eq!(view.highlight_part, Some(Some("plate".into())));
+    assert_eq!(view.section_enabled, Some(false));
+    assert_eq!(view.show_grid, None);
+    assert_eq!(view.overhang_angle_deg, None);
+
+    let (sectioned, _) = unpack(
+        server
+            .render_views(Parameters(RenderViewsRequest {
+                section_plane: Some(anvil_render::SectionPlane {
+                    axis: [0.0, 1.0, 0.0],
+                    offset_mm: 0.0,
+                }),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(sectioned["bridge_synced"], true);
     let changes = gui.take_changes();
     let [BridgeCommand::SetView(view)] = &changes[..] else {
         panic!("{changes:?}");
     };
     assert_eq!(view.mode.as_deref(), Some("cad"));
     assert!(view.view.is_some());
-    assert_eq!(view.orthographic, None);
-    assert_eq!(view.section_enabled, None);
-    assert_eq!(view.explode_factor, None);
+    assert_eq!(view.orthographic, Some(false));
+    assert_eq!(view.section_enabled, Some(true));
+    assert_eq!(view.explode_factor, Some(0.0));
     assert_eq!(view.show_grid, None);
-    assert_eq!(view.show_payloads, None);
-    assert_eq!(view.overhang_heatmap, None);
-    assert_eq!(view.hidden_parts, None);
-    assert_eq!(view.part_opacity, None);
-    assert_eq!(view.highlight_part, None);
-
-    // Explicitly passing `part_opacity: {}` sends `Some({})` to clear GUI opacities.
-    let (cleared, _) = unpack(
-        server
-            .render_views(Parameters(RenderViewsRequest {
-                part_opacity: Some(std::collections::BTreeMap::new()),
-                ..Default::default()
-            }))
-            .await,
-    );
-    assert_eq!(cleared["bridge_synced"], true);
-    let changes = gui.take_changes();
-    let [BridgeCommand::SetView(view)] = &changes[..] else {
-        panic!("{changes:?}");
-    };
+    assert_eq!(view.show_payloads, Some(true));
+    assert_eq!(view.overhang_heatmap, Some(false));
+    assert_eq!(view.overhang_angle_deg, None);
+    assert_eq!(view.hidden_parts, Some(Vec::new()));
     assert_eq!(view.part_opacity, Some(std::collections::BTreeMap::new()));
+    assert_eq!(view.highlight_part, Some(None));
 
     // An unowned user window showing another design is not touched by view/analysis tools.
     let foreign = MockGui::start_named("foreign-win", None);

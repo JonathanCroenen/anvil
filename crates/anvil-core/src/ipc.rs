@@ -1,6 +1,14 @@
 use crate::types::{Annotation, LoadCase, ParamOverrides, SimResult, StepCameraView};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
 
 pub const DEFAULT_BRIDGE_PORT: u16 = 27842;
 
@@ -76,7 +84,11 @@ pub struct BridgeViewSync {
     pub hidden_parts: Option<Vec<String>>,
     #[serde(default)]
     pub part_opacity: Option<BTreeMap<String, f32>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub highlight_part: Option<Option<String>>,
     #[serde(default)]
     pub build_step: Option<usize>,

@@ -694,6 +694,26 @@ mod tests {
         let rt_asm: Assembly =
             serde_json::from_str(&serde_json::to_string(&logged_asm).unwrap()).unwrap();
         assert_eq!(rt_asm.console, vec!["hello"]);
+
+        // BridgeViewSync.highlight_part distinguishes omitted (None), null (Some(None)), and named.
+        let omitted: ipc::BridgeViewSync =
+            serde_json::from_str(&serde_json::to_string(&ipc::BridgeViewSync::default()).unwrap())
+                .unwrap();
+        assert_eq!(omitted.highlight_part, None);
+        let cleared_view = ipc::BridgeViewSync {
+            highlight_part: Some(None),
+            ..Default::default()
+        };
+        let cleared_rt: ipc::BridgeViewSync =
+            serde_json::from_str(&serde_json::to_string(&cleared_view).unwrap()).unwrap();
+        assert_eq!(cleared_rt.highlight_part, Some(None));
+        let named_view = ipc::BridgeViewSync {
+            highlight_part: Some(Some("gear".into())),
+            ..Default::default()
+        };
+        let named_rt: ipc::BridgeViewSync =
+            serde_json::from_str(&serde_json::to_string(&named_view).unwrap()).unwrap();
+        assert_eq!(named_rt.highlight_part, Some(Some("gear".into())));
     }
 
     #[test]
