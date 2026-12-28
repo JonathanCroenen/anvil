@@ -1058,15 +1058,59 @@ async fn analyze_stress_returns_report_and_heatmap_png() {
             .await,
     );
     assert_eq!(report["part"], "stand");
+    assert_eq!(report["method"], anvil_core::STRESS_METHOD);
+    assert_eq!(report["confidence"], "approximate");
+    assert!(
+        !report["assumptions"].as_array().unwrap().is_empty(),
+        "{report}"
+    );
+    assert_eq!(report["support_source"], "bed_contact");
+    assert!(!report["load_source"].as_str().unwrap().is_empty(), "{report}");
     assert!(report["max_stress_mpa"].as_f64().unwrap() > 0.1, "{report}");
     assert!(report["safety_factor"].as_f64().unwrap() > 1.0, "{report}");
     assert!(
         report["layer_safety_factor"].as_f64().unwrap() > 0.5,
         "{report}"
     );
+    assert!(report["max_deflection_mm"].as_f64().unwrap() > 0.0, "{report}");
     assert_eq!(images.len(), 1);
     assert_eq!(images[0].size, [640, 320]);
     assert!(saved.is_file());
+
+    // Custom min_safety_factor raises the warning threshold and is echoed in the report.
+    let strict = json(
+        server
+            .analyze_stress(Parameters(AnalyzeStressRequest {
+                part: Some("stand".into()),
+                force_n: Some([0.0, 10.0, 0.0]),
+                min_safety_factor: Some(50.0),
+                render_heatmap: Some(false),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(strict["min_safety_factor"], 50.0);
+    assert!(
+        strict["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("50")),
+        "{strict}"
+    );
+
+    let bad_sf = error(
+        server
+            .analyze_stress(Parameters(AnalyzeStressRequest {
+                part: Some("stand".into()),
+                force_n: Some([0.0, 10.0, 0.0]),
+                min_safety_factor: Some(0.0),
+                render_heatmap: Some(false),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert!(bad_sf.contains("min_safety_factor"), "{bad_sf}");
 
     // Error cases: unknown part and zero force.
     let err = error(

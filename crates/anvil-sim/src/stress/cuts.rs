@@ -40,6 +40,12 @@ pub(super) struct Cuts {
     pub frame: Frame,
     /// In ascending order of height; never empty.
     pub sections: Vec<Section>,
+    /// Lower height bound of the cut span inside the mesh (support height clamped to mesh min).
+    pub lower_bound: f64,
+    /// Upper height bound of the cut span inside the mesh (load height clamped to max load grip).
+    pub upper_bound: f64,
+    /// Fraction of the covered section span whose cross-sections split into `>= 2` solid loops.
+    pub multi_member_span_fraction: f64,
     /// Whether each triangle belongs to the piece that holds the load.
     carries: Vec<bool>,
 }
@@ -104,10 +110,17 @@ impl Cuts {
             }
         }
         sections.reverse();
+        let support_h = frame.height(problem.support.center);
+        let lower_bound = support_h.max(lower);
+        let upper_bound = upper;
+        let multi_member_span_fraction = multi_member_fraction(&sections);
         let carries = sweep.carries;
         (!sections.is_empty()).then_some(Self {
             frame,
             sections,
+            lower_bound,
+            upper_bound,
+            multi_member_span_fraction,
             carries,
         })
     }
@@ -125,6 +138,9 @@ impl Cuts {
         Some(Self {
             frame,
             sections: vec![section],
+            lower_bound: 0.0,
+            upper_bound: 0.0,
+            multi_member_span_fraction: 0.0,
             carries: vec![true; surface.triangles.len()],
         })
     }
@@ -163,6 +179,37 @@ impl Cuts {
             .near(point, down)
             .lerp(above.near(point, up), down / (down + up))
     }
+}
+
+/// Fraction of the span covered by `sections` whose cross-sections split into two or more
+/// separate solid loops, weighted by midpoint-Voronoi intervals along height.
+fn multi_member_fraction(sections: &[Section]) -> f64 {
+    let n = sections.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let total_span = sections[n - 1].height - sections[0].height;
+    if total_span <= 1.0e-6 {
+        return 0.0;
+    }
+    let mut multi_span = 0.0;
+    for i in 0..n {
+        if sections[i].positive_loops < 2 {
+            continue;
+        }
+        let left = if i == 0 {
+            sections[0].height
+        } else {
+            0.5 * (sections[i - 1].height + sections[i].height)
+        };
+        let right = if i + 1 == n {
+            sections[n - 1].height
+        } else {
+            0.5 * (sections[i].height + sections[i + 1].height)
+        };
+        multi_span += (right - left).max(0.0);
+    }
+    (multi_span / total_span).clamp(0.0, 1.0)
 }
 
 /// Whether the mesh rests on a flat face perpendicular to the cutting normal at `lower`, as

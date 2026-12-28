@@ -45,6 +45,7 @@ pub struct StressInputs {
     pub point_mm: Option<[f32; 3]>,
     pub support: SupportMode,
     pub layer_normal: Option<[f32; 3]>,
+    pub min_safety_factor: Option<f32>,
     pub resolution: StressResolution,
     pub design_gen: u64,
     /// Overrides of the staged geometry that was analyzed; empty for the design itself.
@@ -99,6 +100,7 @@ impl AnvilApp {
             support: self.stress_support,
             layer_normal: self.stress_layer_normal,
             resolution: self.stress_resolution,
+            min_safety_factor: self.stress_min_safety_factor,
         })
     }
 
@@ -109,6 +111,7 @@ impl AnvilApp {
             point_mm: load.point_mm,
             support: load.support,
             layer_normal: load.layer_normal,
+            min_safety_factor: load.min_safety_factor,
             resolution: load.resolution,
             design_gen: self.design_gen,
             staged_params: self.staged_params(),
@@ -235,6 +238,7 @@ impl AnvilApp {
         self.stress_force_n = item.load.force_n;
         self.stress_point_mm = item.load.point_mm;
         self.stress_layer_normal = item.load.layer_normal;
+        self.stress_min_safety_factor = item.load.min_safety_factor;
         self.stress_support = item.load.support;
         self.show_stress_heatmap = true;
         self.stress_part_opacity.clear();
@@ -438,6 +442,7 @@ impl AnvilApp {
             self.stress_part_choice = None;
             self.stress_point_mm = None;
             self.stress_layer_normal = None;
+            self.stress_min_safety_factor = None;
             self.stress_is_custom = false;
             self.selected_stress_idx = 0;
             self.stress_part_opacity.clear();

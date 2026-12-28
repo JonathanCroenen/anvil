@@ -573,6 +573,43 @@ mod tests {
         assert!(!rt_print.layout_fits_bed);
         assert_eq!(rt_print.parts[0].min_floor_estimate_mm, Some(0.6));
         assert_eq!(rt_print.clearances[0].relation.as_deref(), Some("jointed"));
+
+        let stress_report = StressReport {
+            part: "arm".into(),
+            material: "PLA".into(),
+            infill: 0.25,
+            force_n: [0.0, 0.0, -10.0],
+            load_point_mm: [100.0, 0.0, 5.0],
+            support_point_mm: [0.0, 0.0, 5.0],
+            layer_normal: [0.0, 0.0, 1.0],
+            method: STRESS_METHOD.into(),
+            confidence: StressConfidence::Low,
+            assumptions: vec!["cantilever beam theory".into()],
+            support_source: "fixed_joint:mount".into(),
+            load_source: "opposite_face".into(),
+            max_stress_mpa: 6.0,
+            max_layer_peel_mpa: 0.0,
+            max_layer_shear_mpa: 1.5,
+            effective_yield_mpa: 25.0,
+            effective_layer_yield_mpa: 11.25,
+            safety_factor: 4.16,
+            layer_safety_factor: 4.33,
+            max_deflection_mm: Some(1.2),
+            buckling_load_n: None,
+            buckling_safety_factor: None,
+            min_safety_factor: Some(2.5),
+            critical_point_mm: [0.0, 0.0, 5.0],
+            warnings: Vec::new(),
+            summary: "ok".into(),
+        };
+        let stress_json = serde_json::to_string(&stress_report).unwrap();
+        assert!(!stress_json.contains("null"), "{stress_json}");
+        let rt_stress: StressReport = serde_json::from_str(&stress_json).unwrap();
+        assert_eq!(rt_stress.method, STRESS_METHOD);
+        assert_eq!(rt_stress.confidence, StressConfidence::Low);
+        assert_eq!(rt_stress.support_source, "fixed_joint:mount");
+        assert_eq!(rt_stress.min_safety_factor, Some(2.5));
+        assert_eq!(rt_stress.buckling_load_n, None);
     }
 
     #[test]

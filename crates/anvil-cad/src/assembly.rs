@@ -75,7 +75,7 @@ pub const ASSEMBLY_METHODS: &[Entry] = &[
         add_step,
     ),
     (
-        "stress(name, { part, force_n, point_mm?, support?, layer_normal?, resolution?, description?, ghost_parts?, hide_parts?, params? })",
+        "stress(name, { part, force_n, point_mm?, support?, layer_normal?, resolution?, min_safety_factor?, description?, ghost_parts?, hide_parts?, params? })",
         add_stress,
     ),
 ];
@@ -883,6 +883,7 @@ fn add_stress<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         "support",
         "layer_normal",
         "resolution",
+        "min_safety_factor",
         "description",
         "ghost_parts",
         "hide_parts",
@@ -904,6 +905,7 @@ fn add_stress<'js>(a: &Args<'js>) -> Result<Value<'js>> {
     let support: SupportMode = o.choice("support")?.unwrap_or_default();
     let layer_normal = o.direction("layer_normal")?;
     let resolution = o.choice::<StressResolution>("resolution")?.unwrap_or_default();
+    let min_safety_factor = f32_positive(&o, "min_safety_factor")?;
     let description = o.string("description")?;
     let ghost_parts = o.strings("ghost_parts")?.unwrap_or_default();
     let hide_parts = o.strings("hide_parts")?.unwrap_or_default();
@@ -918,6 +920,7 @@ fn add_stress<'js>(a: &Args<'js>) -> Result<Value<'js>> {
             support,
             layer_normal,
             resolution,
+            min_safety_factor,
         },
         ghost_parts,
         hide_parts,

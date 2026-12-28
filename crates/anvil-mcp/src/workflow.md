@@ -26,9 +26,14 @@ guides and export them. The server holds one design at a time, and every tool wo
    the overhangs from below. Pass `print_mode: "in_place"` to evaluate a print-in-place assembly on
    one shared build plate, or `auto_orient: true` to orient each part onto its best print face
    first (as `export_model` does for `layout: "print"`).
-4. `analyze_stress` estimates static bending/shear von Mises stress and FDM layer-line peel risk
-   on a single part under a force vector, returning safety factors and a 2-view FEA stress heatmap
-   with a colorbar legend, a red force arrow, a green support pin and an amber ring at the peak.
+4. `analyze_stress` estimates static bending/shear von Mises stress, FDM layer peel and interlayer
+   shear (`max_layer_shear_mpa`), tip deflection (`max_deflection_mm`), and Euler buckling
+   (`buckling_load_n` / `buckling_safety_factor` under axial compression) on a single part under a
+   force vector, returning `method`, `confidence` (`"approximate"` or `"low"` when multi-member
+   frames, disconnected shells, open meshes, or detached loads weaken beam-theory accuracy),
+   `assumptions`, `support_source`, `load_source`, safety factors (checked against
+   `min_safety_factor`, default `1.5`), and a 2-view FEA stress heatmap with a colorbar legend, a
+   red force arrow, a green support pin and an amber ring at the peak.
    `stress_name` runs a `.stress()` case of the script, and any other field given with it replaces
    that of the case. Giving another `part` also drops the case's `point_mm` and `layer_normal`,
    which belong to the original part. Without arguments the first case runs. For a load of your own,

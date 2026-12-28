@@ -389,6 +389,58 @@ fn binary_stress_prints_a_summary_or_json_and_writes_a_heatmap() {
     assert!(overloaded.starts_with("[FAILS]"), "{overloaded}");
     assert!(overloaded.contains("\nWarnings ("), "{overloaded}");
 
+    // --min-sf raises the target safety factor and flags marginal parts.
+    let strict = stress("0,-10,0", &["--min-sf", "50"]);
+    assert!(strict.starts_with("[MARGINAL]"), "{strict}");
+    assert!(strict.contains("Warnings ("), "{strict}");
+
+    // Low-confidence multi-member portal prints [UNRELIABLE] instead of [SAFE] and emits pure JSON.
+    let frame = dir.join("portal.js");
+    std::fs::write(
+        &frame,
+        r#"
+const left = box(6, 10, 60);
+const right = box(6, 10, 60).translate(34, 0, 0);
+const top = box(40, 10, 6).translate(0, 0, 60);
+assembly("portal").part("frame", left.union(right).union(top));
+"#,
+    )
+    .unwrap();
+    let frame_text = Command::new(anvil_bin())
+        .args([
+            "stress",
+            frame.to_str().unwrap(),
+            "--part",
+            "frame",
+            "--force",
+            "0,-5,0",
+            "--support",
+            "min_z",
+        ])
+        .output()
+        .unwrap();
+    assert!(frame_text.status.success(), "{frame_text:?}");
+    let frame_stdout = String::from_utf8(frame_text.stdout).unwrap();
+    assert!(frame_stdout.starts_with("[UNRELIABLE]"), "{frame_stdout}");
+    let frame_json = Command::new(anvil_bin())
+        .args([
+            "stress",
+            frame.to_str().unwrap(),
+            "--part",
+            "frame",
+            "--force",
+            "0,-5,0",
+            "--support",
+            "min_z",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(frame_json.status.success(), "{frame_json:?}");
+    let frame_report: serde_json::Value =
+        serde_json::from_slice(&frame_json.stdout).expect("pure JSON on stdout");
+    assert_eq!(frame_report["confidence"], "low");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

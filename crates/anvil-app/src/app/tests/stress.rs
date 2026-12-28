@@ -60,6 +60,7 @@ fn mcp_agent_stress_push_switches_to_stress_mode_and_shows_agent_case() {
             support: SupportMode::MinZ,
             layer_normal: None,
             resolution: Default::default(),
+            min_safety_factor: None,
         },
         ghost_parts: vec![],
         hide_parts: vec!["pole".into()],
@@ -141,6 +142,7 @@ fn agent_stress_results_clear_when_design_changes_and_updating_earlier_label_sel
             support: SupportMode::Auto,
             layer_normal: None,
             resolution: Default::default(),
+            min_safety_factor: None,
         },
         ghost_parts: vec![],
         hide_parts: vec![],
@@ -156,6 +158,7 @@ fn agent_stress_results_clear_when_design_changes_and_updating_earlier_label_sel
             support: SupportMode::Auto,
             layer_normal: None,
             resolution: Default::default(),
+            min_safety_factor: None,
         },
         ghost_parts: vec![],
         hide_parts: vec![],
@@ -174,6 +177,7 @@ fn agent_stress_results_clear_when_design_changes_and_updating_earlier_label_sel
             support: SupportMode::BedContact,
             layer_normal: None,
             resolution: Default::default(),
+            min_safety_factor: None,
         },
         ghost_parts: vec![],
         hide_parts: vec![],
@@ -366,6 +370,7 @@ fn follow_toggle_controls_whether_gui_tracks_mcp_views_and_modes() {
             support: SupportMode::Auto,
             layer_normal: None,
             resolution: Default::default(),
+            min_safety_factor: None,
         },
         ghost_parts: vec![],
         hide_parts: vec![],
@@ -481,6 +486,7 @@ fn push_stress(gui: &Gui, label: &str, part: &str) {
             support: SupportMode::Auto,
             layer_normal: None,
             resolution: Default::default(),
+            min_safety_factor: None,
         },
         ghost_parts: vec![],
         hide_parts: vec![],
@@ -749,5 +755,42 @@ assembly("res")
     assert_eq!(
         gui.app.stress_run.as_ref().unwrap().inputs.resolution,
         StressResolution::Fine
+    );
+}
+
+#[test]
+fn stress_mode_shows_unreliable_badge_and_preserves_custom_min_sf() {
+    let portal_script = r#"
+const left = box(6, 10, 60);
+const right = box(6, 10, 60).translate(34, 0, 0);
+const top = box(40, 10, 6).translate(0, 0, 60);
+assembly("portal")
+  .part("frame", left.union(right).union(top))
+  .stress("portal_push", {
+    part: "frame",
+    force_n: [0, -2, 0],
+    support: "min_z",
+    min_safety_factor: 4.0,
+  });
+"#;
+    let mut gui = in_stress(portal_script);
+    assert_eq!(gui.app.stress_min_safety_factor, Some(4.0));
+    gui.app.drawer_open = true;
+    gui.frame();
+    assert!(gui.shows_text("UNRELIABLE"));
+    assert!(gui.shows_text("Min SF"));
+
+    // Custom analysis preserves Min SF until Default clears it.
+    gui.click_text("Analyze Stress");
+    assert_eq!(
+        gui.app.stress_run.as_ref().unwrap().inputs.min_safety_factor,
+        Some(4.0)
+    );
+    gui.click_text("Default");
+    assert_eq!(gui.app.stress_min_safety_factor, None);
+    gui.click_text("Analyze Stress");
+    assert_eq!(
+        gui.app.stress_run.as_ref().unwrap().inputs.min_safety_factor,
+        None
     );
 }

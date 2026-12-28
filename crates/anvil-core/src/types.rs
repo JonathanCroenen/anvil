@@ -1229,6 +1229,21 @@ pub enum StressResolution {
     Fine,
 }
 
+/// Identifier of the default structural stress solver method.
+pub const STRESS_METHOD: &str = "euler_bernoulli_section_sweep";
+
+/// Reliability classification of the beam-theory stress estimate for this geometry and load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StressConfidence {
+    /// Monolithic beam-like load path with valid support/load placement (standard Euler-Bernoulli approximation).
+    #[default]
+    Approximate,
+    /// Reliability caveats apply (non-watertight mesh, disconnected shells, multi-member/frame
+    /// cross-sections, detached load, or load at support); treat safety factors with caution.
+    Low,
+}
+
 /// Single-part static load case for approximate bending/shear + FDM layer-line stress analysis.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1250,10 +1265,18 @@ pub struct LoadCase {
     /// Solver & display mesh resolution (`fast`, `standard`, or `fine`).
     #[serde(default)]
     pub resolution: StressResolution,
+    /// Optional target safety factor (`> 0.0`) used for advisory warnings and verdict badges
+    /// (defaults to `1.5` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_safety_factor: Option<f32>,
 }
 
 fn default_layer_normal() -> [f32; 3] {
     [0.0, 0.0, 1.0]
+}
+
+fn default_stress_method() -> String {
+    STRESS_METHOD.to_string()
 }
 
 /// Approximate structural and FDM layer-line stress report for a single part under load.
@@ -1268,18 +1291,48 @@ pub struct StressReport {
     /// World-space unit vector perpendicular to the FDM print layers used for delamination checks.
     #[serde(default = "default_layer_normal")]
     pub layer_normal: [f32; 3],
+    /// Solver method identifier (`"euler_bernoulli_section_sweep"`).
+    #[serde(default = "default_stress_method")]
+    pub method: String,
+    /// Reliability classification of this estimate (`"approximate"` or `"low"`).
+    #[serde(default)]
+    pub confidence: StressConfidence,
+    /// Active modeling assumptions and limitations for this run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumptions: Vec<String>,
+    /// How `support_point_mm` was resolved (e.g. `"fixed_joint:mount"`, `"joint:hinge"`, `"bed_contact"`, `"face:min_x"`).
+    #[serde(default)]
+    pub support_source: String,
+    /// How `load_point_mm` was resolved (`"explicit_point"`, `"opposite_face"`, or `"longest_lever_face"`).
+    #[serde(default)]
+    pub load_source: String,
     /// Peak equivalent von Mises stress estimate (MPa).
     pub max_stress_mpa: f32,
-    /// Peak tensile stress pulling across FDM Z layer lines (MPa).
+    /// Peak tensile stress pulling across FDM print layers (MPa).
     pub max_layer_peel_mpa: f32,
+    /// Peak shear stress acting in the FDM print-layer plane (MPa).
+    #[serde(default)]
+    pub max_layer_shear_mpa: f32,
     /// Effective XY yield strength (MPa) accounting for infill.
     pub effective_yield_mpa: f32,
     /// Effective Z-layer yield strength (MPa) accounting for infill and FDM anisotropy.
     pub effective_layer_yield_mpa: f32,
     /// `effective_yield_mpa / max_stress_mpa` (> 1.0 suggests safe under static load).
     pub safety_factor: f32,
-    /// `effective_layer_yield_mpa / max_layer_peel_mpa` (> 1.0 suggests layers won't delaminate).
+    /// `effective_layer_yield_mpa / max_layer_equiv_mpa` combining layer peel and interlayer shear.
     pub layer_safety_factor: f32,
+    /// Estimated load-point deflection along the load direction (mm), using `youngs_modulus_mpa`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_deflection_mm: Option<f32>,
+    /// Critical Euler buckling load (N) for compressive axial loads (`None` when not in compression).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buckling_load_n: Option<f32>,
+    /// `buckling_load_n / compressive_force_n` (`None` when not in compression).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buckling_safety_factor: Option<f32>,
+    /// Target safety factor declared on the load case (`None` => default 1.5 used for advisories).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_safety_factor: Option<f32>,
     /// World coordinates (mm) of the highest-stress region.
     pub critical_point_mm: [f32; 3],
     pub warnings: Vec<String>,
