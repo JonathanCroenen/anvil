@@ -76,6 +76,17 @@ impl AnvilApp {
                         ui.add_space(5.0);
                     }
                     ui.add_space(6.0);
+                } else if self.stress_run.is_none() {
+                    studio_card(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "No prepared .stress() cases — configure a custom load below and click Analyze Stress.",
+                            )
+                            .small()
+                            .color(TEXT_MUTED),
+                        );
+                    });
+                    ui.add_space(6.0);
                 }
 
                 section_label(ui, "Custom Load");
@@ -195,6 +206,7 @@ impl AnvilApp {
                             if ui.selectable_label(is_selected, &part.name).clicked() {
                                 if !is_selected {
                                     self.stress_point_mm = None;
+                                    self.stress_layer_normal = None;
                                 }
                                 self.stress_part_choice = Some(part.name.clone());
                             }
@@ -246,6 +258,26 @@ impl AnvilApp {
                             .clicked()
                         {
                             self.stress_point_mm = None;
+                        }
+                    });
+                    ui.end_row();
+                }
+
+                if let Some([lx, ly, lz]) = self.stress_layer_normal {
+                    ui.label(RichText::new("Layer up").color(TEXT_SECONDARY));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("({lx:.2}, {ly:.2}, {lz:.2})"))
+                                .small()
+                                .monospace()
+                                .color(TEXT_SECONDARY),
+                        );
+                        if ui
+                            .small_button("Auto")
+                            .on_hover_text("Clear explicit layer direction and use the part's print_up")
+                            .clicked()
+                        {
+                            self.stress_layer_normal = None;
                         }
                     });
                     ui.end_row();

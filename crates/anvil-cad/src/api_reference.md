@@ -180,9 +180,10 @@ is simulated but not printed, such as a phone. Options:
   `[0, 0, 0.6]`; a value like `[0, 0, 40]` throws the part far out of view
 - `print_up: [x, y, z]`: optional unit vector (in the solid's local frame, rotated automatically
   by `rot` when `rot` is used) pointing along this part's FDM print-bed +Z axis (defaults to
-  world `[0, 0, 1]`). Honored by both print auto-orientation (`analyze_printability`,
-  `export_model`, Print mode) and structural stress layer-delamination checks so printing and
-  stress analysis always agree on the part's print layers
+  world `[0, 0, 1]`). Honored by print layout and export (`export_model`, CLI
+  `export --layout print`, Print mode, and `analyze_printability` when `auto_orient: true`) as well
+  as structural stress layer-delamination checks so printing and stress analysis always agree on
+  the part's print layers
 - `collider`: `"auto"` (default; exact where known, otherwise a convex decomposition), `"convex"`,
   `"compound"`, `"trimesh"`, or a custom physics collider passed as a convex/compound `Solid` or an
   array of convex `Solid`s (`[piece1, piece2, ...]`) in the same local coordinates as the part.
@@ -219,8 +220,12 @@ is simulated but not printed, such as a phone. Options:
   and never changes the `status` of the test itself
 - `check_interference` (true), `min_clearance_mm` (0.2)
 - `contact_mode`: `"hybrid"` (default), `"kinematic_coupled"` or `"full_contact"`. In
-  `"full_contact"` mode, `gear` and `rack_and_pinion` couplings are driven by actual tooth
-  collision rather than kinematic ratios (keep `compound_convex` colliders on meshing gears/racks)
+  `"hybrid"`, `gear` and `rack_and_pinion` couplings are driven kinematically while non-coupled
+  parts still collide. In `"kinematic_coupled"`, inter-part contact impulses among jointed and
+  fixed-vs-jointed mechanism parts are also disabled for jitter-free kinematic previews (free
+  bodies and payloads still collide). In `"full_contact"` mode, `gear` and `rack_and_pinion`
+  couplings are driven by actual tooth collision rather than kinematic ratios (keep
+  `compound_convex` colliders on meshing gears/racks)
 - `fixed_parts: ["base", ...]` (none): names of parts pinned in space for this test only. They stay
   free in every other test
 - `motors`: `false` disables the non-zero drive motors for this test, while the real joints, their
@@ -293,8 +298,9 @@ when the solver diverged, and cannot override a jam or a missed `expect` bound.
   parameter values from `params` (`params.width` for `param("width", ...)`). `console.log()` does
   nothing
 - Return `true`, `[]`, or `{ passed: true }` to pass. Return `false`, a non-empty reason string, an
-  array of reasons, or `{ passed: false, message?, messages? }` to fail with those reasons. Returning
-  nothing, `null`, a number or an empty string is an error and fails the test
+  array of reasons, or `{ passed: false, message?, messages? }` to fail with those reasons (unknown
+  object keys are rejected). Returning nothing, `null`, a number or an empty string is an error and
+  fails the test
 - Reading a property or array index that does not exist anywhere inside `res` or `params` (including
   nested poses, vectors like `final_com_mm`, and `interference_events`) throws and lists the valid
   names or index range. Test for an optional property with `"name" in res.parts`

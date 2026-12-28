@@ -29,17 +29,17 @@ impl<'a> Run<'a> {
         monitor: &'a ClearanceMonitor,
         sweep_force_n: Option<f32>,
     ) -> Self {
+        let mut warnings = sim.plan.warnings.clone();
+        // How far a motor got says nothing about its strength once the motion blew up.
+        if !sim.has_diverged() {
+            warnings.extend(motor_warnings(sim));
+        }
         Self {
             sim,
             monitor,
             sweep_force_n,
             parts: sim.motion_summaries(),
-            // How far a motor got says nothing about its strength once the motion blew up.
-            warnings: if sim.has_diverged() {
-                Vec::new()
-            } else {
-                motor_warnings(sim)
-            },
+            warnings,
         }
     }
 }

@@ -90,15 +90,14 @@ impl AnvilApp {
             .map(|part| part.name.as_str())
     }
 
-    /// The load configured in the drawer. The drawer does not show a layer direction, so the part's
-    /// own `print_up` decides it.
+    /// The load configured in the drawer, including any explicit `layer_normal` shown in the form.
     fn custom_load(&self) -> Option<LoadCase> {
         Some(LoadCase {
             part: self.stress_part()?.to_owned(),
             force_n: self.stress_force_n,
             point_mm: self.stress_point_mm,
             support: self.stress_support,
-            layer_normal: None,
+            layer_normal: self.stress_layer_normal,
             resolution: self.stress_resolution,
         })
     }
@@ -123,17 +122,14 @@ impl AnvilApp {
             from_agent: false,
             ghost_parts: case.ghost_parts.clone(),
             hide_parts: case.hide_parts.clone(),
-            load: LoadCase {
-                resolution: self.stress_resolution,
-                ..case.load.clone()
-            },
+            load: case.load.clone(),
             params: case.params.clone(),
             case_name: Some(case.name.clone()),
             precomputed: None,
         }
     }
 
-    /// Returns all curated stress views available for the current design.
+    /// Returns all curated stress views declared by MCP agents or the script.
     pub(crate) fn curated_stress_items(&self) -> Vec<CuratedStressItem> {
         let mut items = Vec::new();
         for entry in &self.agent_stress_results {
@@ -151,35 +147,11 @@ impl AnvilApp {
         }
         let cases = self.assembly.stress_cases.iter();
         items.extend(cases.map(|case| self.script_stress_item(case)));
-        if items.is_empty()
-            && let Some(part) = self.stress_part()
-        {
-            items.push(CuratedStressItem {
-                label: format!("{part} (10 N)"),
-                description: Some(format!(
-                    "Automatic 10 N bending load check on `{part}` with auto support"
-                )),
-                from_agent: false,
-                ghost_parts: Vec::new(),
-                hide_parts: Vec::new(),
-                load: LoadCase {
-                    part: part.to_owned(),
-                    force_n: [0.0, -10.0, 0.0],
-                    point_mm: None,
-                    support: SupportMode::Auto,
-                    layer_normal: None,
-                    resolution: self.stress_resolution,
-                },
-                params: ParamOverrides::new(),
-                case_name: None,
-                precomputed: None,
-            });
-        }
         items
     }
 
-    /// Ensures Stress mode always displays a ready, up-to-date curated FEA heatmap immediately, on
-    /// the geometry it was computed for.
+    /// Ensures Stress mode displays an up-to-date heatmap for the active custom load or selected
+    /// curated case, clearing the heatmap when neither is present.
     pub(crate) fn ensure_curated_stress_ready(&mut self) {
         let current_params = self
             .stress_run
@@ -193,6 +165,10 @@ impl AnvilApp {
             && self.stage_for_case_params(&params).is_ok()
         {
             self.sync_stress_heatmap();
+            return;
+        }
+        if self.stress_is_custom && self.custom_load().is_some() {
+            self.run_stress_analysis();
             return;
         }
         let count = self.curated_stress_items().len();
@@ -211,14 +187,15 @@ impl AnvilApp {
         }
         self.stress_resolution = resolution;
         if self.mode == WorkspaceMode::Stress || self.stress_run.is_some() {
-            let is_curated = self.stress_run.as_ref().is_some_and(|run| {
-                self.curated_stress_items()
-                    .get(self.selected_stress_idx)
-                    .is_some_and(|item| item.label == run.label)
-            });
+            let is_curated = !self.stress_is_custom
+                && self.stress_run.as_ref().is_some_and(|run| {
+                    self.curated_stress_items()
+                        .get(self.selected_stress_idx)
+                        .is_some_and(|item| item.label == run.label)
+                });
             if is_curated {
-                self.select_curated_stress(self.selected_stress_idx);
-            } else if self.stress_run.is_some() {
+                self.activate_curated_stress(self.selected_stress_idx, Some(resolution));
+            } else if self.stress_run.is_some() || self.stress_is_custom {
                 self.run_stress_analysis();
             } else if self.mode == WorkspaceMode::Stress {
                 self.ensure_curated_stress_ready();
@@ -226,13 +203,22 @@ impl AnvilApp {
         }
     }
 
-    /// Activates curated stress item `idx`, staging any declared case `params` and computing FEA
-    /// if not precomputed.
+    /// Activates curated stress item `idx`, honouring its declared resolution and staging any
+    /// declared case `params`.
     pub(crate) fn select_curated_stress(&mut self, idx: usize) {
+        self.activate_curated_stress(idx, None);
+    }
+
+    fn activate_curated_stress(
+        &mut self,
+        idx: usize,
+        override_resolution: Option<StressResolution>,
+    ) {
         let Some(item) = self.curated_stress_items().into_iter().nth(idx) else {
             return;
         };
         self.selected_stress_idx = idx;
+        self.stress_is_custom = false;
         let (assembly, item) = match self.stage_curated_item(item) {
             Ok(staged) => staged,
             Err(err) => {
@@ -243,18 +229,21 @@ impl AnvilApp {
             }
         };
 
+        let target_resolution = override_resolution.unwrap_or(item.load.resolution);
+        self.stress_resolution = target_resolution;
         self.stress_part_choice = Some(item.load.part.clone());
         self.stress_force_n = item.load.force_n;
         self.stress_point_mm = item.load.point_mm;
+        self.stress_layer_normal = item.load.layer_normal;
         self.stress_support = item.load.support;
         self.show_stress_heatmap = true;
         self.stress_part_opacity.clear();
 
         let precomputed = item
             .precomputed
-            .filter(|_| item.load.resolution == self.stress_resolution);
+            .filter(|_| item.load.resolution == target_resolution);
         let load = LoadCase {
-            resolution: self.stress_resolution,
+            resolution: target_resolution,
             ..item.load
         };
         let analysis = match precomputed {
@@ -302,6 +291,7 @@ impl AnvilApp {
         let Some(load) = self.custom_load() else {
             return;
         };
+        self.stress_is_custom = true;
         let analysis = anvil_sim::analyze_stress(self.display_assembly(), &load);
         let newtons = Vec3::from(load.force_n).length();
         // A part that was faded to see another one is itself the subject now.
@@ -447,6 +437,8 @@ impl AnvilApp {
         if switched {
             self.stress_part_choice = None;
             self.stress_point_mm = None;
+            self.stress_layer_normal = None;
+            self.stress_is_custom = false;
             self.selected_stress_idx = 0;
             self.stress_part_opacity.clear();
         }

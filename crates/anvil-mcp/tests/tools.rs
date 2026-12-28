@@ -804,6 +804,7 @@ assembly("stacked")
                 layout: Some(ExportLayout::Print),
                 part_spacing_mm: Some(6.0),
                 auto_orient: None,
+                ..Default::default()
             }))
             .await,
     );
@@ -834,6 +835,7 @@ assembly("stacked")
                 layout: Some(ExportLayout::Assembled),
                 part_spacing_mm: None,
                 auto_orient: None,
+                ..Default::default()
             }))
             .await,
     );
@@ -850,6 +852,7 @@ assembly("stacked")
                 layout: Some(ExportLayout::Print),
                 part_spacing_mm: None,
                 auto_orient: None,
+                ..Default::default()
             }))
             .await,
     );
@@ -874,6 +877,7 @@ assembly("stacked")
                     layout: Some(ExportLayout::Print),
                     part_spacing_mm: Some(bad_spacing),
                     auto_orient: None,
+                    ..Default::default()
                 }))
                 .await,
         );
@@ -1233,6 +1237,7 @@ assembly("tilted_plate")
                 layout: Some(ExportLayout::Print),
                 part_spacing_mm: Some(6.0),
                 auto_orient: Some(true),
+                ..Default::default()
             }))
             .await,
     );
@@ -2155,4 +2160,132 @@ assembly("brush_cradle")
             .await,
     );
     assert!(bad_syntax.contains("check"), "{bad_syntax}");
+}
+
+#[tokio::test]
+async fn render_views_and_stress_validate_part_names_and_export_reports_packed_bounds() {
+    let script = r#"
+assembly("enclosed")
+  .part("core", box(10, 10, 40).translate(-5, -5, 0), { print_up: [1, 0, 0] })
+  .part("shell", box(160, 160, 160).translate(-80, -80, 0).subtract(box(140, 140, 140).translate(-70, -70, 10)))
+  .part("bracket", box(12, 12, 12).translate(20, 0, 0))
+  .payload("chip", box(8, 8, 4).translate(0, 20, 0));
+"#;
+    let server = loaded(script).await;
+
+    // Misspelled part names in render_views fail fast with valid names listed.
+    let err = error(
+        server
+            .render_views(Parameters(RenderViewsRequest {
+                hidden_parts: Some(vec!["shel".into()]),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert!(err.contains("hidden_parts") && err.contains("shel") && err.contains("shell"), "{err}");
+
+    let err = error(
+        server
+            .render_views(Parameters(RenderViewsRequest {
+                part_opacity: Some(std::collections::BTreeMap::from([("cor".into(), 0.2)])),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert!(err.contains("part_opacity") && err.contains("cor") && err.contains("core"), "{err}");
+
+    // Misspelled part names in analyze_stress fail before FEA.
+    let err = error(
+        server
+            .analyze_stress(Parameters(AnalyzeStressRequest {
+                part: Some("core".into()),
+                force_n: Some([0.0, 5.0, 0.0]),
+                hide_parts: Some(vec!["shel".into()]),
+                render_heatmap: Some(false),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert!(err.contains("hide_parts") && err.contains("shel"), "{err}");
+
+    // Hiding the huge outer shell zooms the stress heatmap closely onto `core` (not framed by 160 mm shell).
+    let (_, with_shell_hidden) = unpack(
+        server
+            .analyze_stress(Parameters(AnalyzeStressRequest {
+                part: Some("core".into()),
+                force_n: Some([0.0, 5.0, 0.0]),
+                hide_parts: Some(vec!["shell".into()]),
+                resolution: Some(StressResolution::Fast),
+                width: Some(320),
+                ..Default::default()
+            }))
+            .await,
+    );
+    let (_, with_shell_ghosted) = unpack(
+        server
+            .analyze_stress(Parameters(AnalyzeStressRequest {
+                part: Some("core".into()),
+                force_n: Some([0.0, 5.0, 0.0]),
+                ghost_parts: Some(vec!["shell".into()]),
+                resolution: Some(StressResolution::Fast),
+                width: Some(320),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_ne!(
+        with_shell_hidden[0].pixels, with_shell_ghosted[0].pixels,
+        "hiding outer shell should frame closely on the stressed part"
+    );
+
+    // export_model honours print_up without double-rotation when include_payloads is true,
+    // rejects invalid bed_size_mm/overhang_angle_deg, and reports exact packed_bounds_mm.
+    let flat_script = r#"
+assembly("flat_print_up")
+  .part("bar", box(10, 10, 40).translate(-5, -5, 0), { print_up: [1, 0, 0] })
+  .payload("chip", box(8, 8, 4).translate(0, 20, 0));
+"#;
+    let flat_server = loaded(flat_script).await;
+    let path = output_path("flat_print_up.stl");
+    let res = json(
+        flat_server
+            .export_model(Parameters(ExportModelRequest {
+                path: path.to_str().unwrap().into(),
+                format: Some(ExportFormat::Stl),
+                include_payloads: Some(true),
+                layout: Some(ExportLayout::Print),
+                auto_orient: Some(true),
+                bed_size_mm: Some([300.0, 300.0, 300.0]),
+                overhang_angle_deg: Some(50.0),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(res["bed_size_mm"], json!([300.0, 300.0, 300.0]));
+    let packed = &res["packed_bounds_mm"];
+    let [[min_x, max_x], [min_y, max_y], [min_z, max_z]] =
+        stl_extents(&std::fs::read(&path).unwrap());
+    assert!(min_z.abs() < 1e-2, "expected min_z=0, got {min_z}");
+    assert!(
+        (max_z - 10.0).abs() < 0.2,
+        "expected bar laid flat via print_up to height 10 mm (not 40 mm), got {max_z}"
+    );
+    assert!((packed["min"][0].as_f64().unwrap() - f64::from(min_x)).abs() < 0.05);
+    assert!((packed["max"][0].as_f64().unwrap() - f64::from(max_x)).abs() < 0.05);
+    assert!((packed["min"][1].as_f64().unwrap() - f64::from(min_y)).abs() < 0.05);
+    assert!((packed["max"][1].as_f64().unwrap() - f64::from(max_y)).abs() < 0.05);
+    assert!((packed["min"][2].as_f64().unwrap() - f64::from(min_z)).abs() < 0.05);
+    assert!((packed["max"][2].as_f64().unwrap() - f64::from(max_z)).abs() < 0.05);
+
+    let bad_bed = error(
+        flat_server
+            .export_model(Parameters(ExportModelRequest {
+                path: output_path("bad_bed.stl").to_str().unwrap().into(),
+                layout: Some(ExportLayout::Print),
+                bed_size_mm: Some([0.0, 220.0, 220.0]),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert!(bad_bed.contains("bed_size_mm"), "{bad_bed}");
 }

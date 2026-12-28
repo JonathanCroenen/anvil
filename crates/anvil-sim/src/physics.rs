@@ -343,8 +343,13 @@ struct Plan {
     joints: Vec<JointDef>,
     topology: Topology,
     train: Option<Drivetrain>,
-    /// Pairs of parts (lower index first) that do not push on each other.
+    /// Pairs of parts (lower index first) that do not push on each other in Rapier's contact solver.
     ignored_contacts: HashSet<(usize, usize)>,
+    /// Pairs whose contact is disabled by a physical joint, coupling, weld, or starting overlap
+    /// (used by `ClearanceMonitor` to apply the strict penetration limit).
+    joint_disabled_contacts: HashSet<(usize, usize)>,
+    /// Static setup warnings collected once for the test (e.g. unsupported joint limits).
+    warnings: Vec<String>,
     /// Ground height in meters.
     ground_z: Option<f32>,
     /// Whether the mechanism works through contact alone, so that the parts of it must not give way
@@ -433,8 +438,14 @@ impl Plan {
                 .unwrap_or_else(|| lowest_point_mm(assembly))
                 * SCALE
         });
+        let joint_disabled_contacts = joint_disabled_contacts(&parts, &topology, test.contact_mode);
+        let ignored_contacts =
+            ignored_contacts(&parts, &topology, test.contact_mode, &joint_disabled_contacts);
+        let warnings = joint_setup_warnings(&assembly.joints, &topology, train.as_ref());
         Ok(Self {
-            ignored_contacts: ignored_contacts(&parts, &topology, test.contact_mode),
+            ignored_contacts,
+            joint_disabled_contacts,
+            warnings,
             joints: assembly.joints.clone(),
             test,
             parts,
@@ -557,8 +568,9 @@ fn lowest_point_mm(assembly: &Assembly) -> f32 {
         .unwrap_or(0.0)
 }
 
-/// Pairs that do not push on each other: a joint, coupling or weld already relates them.
-fn ignored_contacts(
+/// Pairs that do not push on each other because a physical joint, coupling, weld, or initial
+/// overlap already relates them.
+fn joint_disabled_contacts(
     parts: &[PartPlan],
     topology: &Topology,
     mode: ContactMode,
@@ -566,7 +578,8 @@ fn ignored_contacts(
     let ordered = |a: usize, b: usize| (a.min(b), a.max(b));
     let mut ignored = HashSet::new();
     for link in &topology.links {
-        // Teeth may push on each other, while the two sides of a mechanical joint never do.
+        // Teeth may push on each other in `FullContact`, while the two sides of a mechanical joint
+        // never push on each other.
         let excludes_contact = !link.is_coupling() || mode != ContactMode::FullContact;
         if let Some(parent) = link.parent.filter(|_| excludes_contact) {
             ignored.insert(ordered(parent, link.child));
@@ -585,6 +598,73 @@ fn ignored_contacts(
         }
     }
     ignored
+}
+
+/// All pairs ignored by Rapier's contact filter. In `KinematicCoupled`, inter-part contact impulses
+/// among jointed and fixed-vs-jointed mechanism parts are also disabled so kinematic previews run
+/// without contact solver interference, while free bodies and payloads keep normal contact.
+fn ignored_contacts(
+    parts: &[PartPlan],
+    topology: &Topology,
+    mode: ContactMode,
+    joint_disabled: &HashSet<(usize, usize)>,
+) -> HashSet<(usize, usize)> {
+    let mut ignored = joint_disabled.clone();
+    if mode == ContactMode::KinematicCoupled {
+        for a in 0..parts.len() {
+            for b in a + 1..parts.len() {
+                let mech_pair = (topology.jointed[a] && topology.jointed[b])
+                    || (parts[a].fixed && topology.jointed[b])
+                    || (parts[b].fixed && topology.jointed[a]);
+                if mech_pair {
+                    ignored.insert((a, b));
+                }
+            }
+        }
+    }
+    ignored
+}
+
+/// Static joint-configuration warnings collected once per test plan.
+fn joint_setup_warnings(
+    joints: &[JointDef],
+    topology: &Topology,
+    train: Option<&Drivetrain>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (link_idx, link) in topology.links.iter().enumerate() {
+        let def = &joints[link.joint];
+        match link.kind {
+            JointKind::Revolute => {
+                let driven_by_train = train.is_some_and(|t| t.drives(link_idx));
+                if !driven_by_train
+                    && let Some([low, high]) = limits_si(def)
+                    && high.max(-low) >= std::f64::consts::PI
+                {
+                    warnings.push(format!(
+                        "joint '{}': revolute limits [{:.2}, {:.2}] rad reach or exceed ±π and are not enforced",
+                        def.name, low, high
+                    ));
+                }
+            }
+            JointKind::Spherical => {
+                if def.limits.is_some() {
+                    warnings.push(format!(
+                        "joint '{}': limits on spherical joints are ignored",
+                        def.name
+                    ));
+                }
+                if def.motor_velocity.is_some() {
+                    warnings.push(format!(
+                        "joint '{}': motor_velocity on spherical joints is ignored",
+                        def.name
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    warnings
 }
 
 /// Whether the collision shapes overlap at the start by more than the jamming threshold.

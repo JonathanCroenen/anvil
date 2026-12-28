@@ -892,6 +892,25 @@ fn a_poke_nudges_parts_of_any_weight() {
             "{size} mm cube, {force} N: {moved:?}"
         );
     }
+
+    // Stronger poke forces produce strictly larger displacement on a light (~30 g) part.
+    let poke_dist = |force: f32| {
+        let mut gui = Gui::new(r#"assembly("a").part("block", box(40, 40, 20), { material: "PLA", infill: 0.7 });"#);
+        gui.app.active_tool = ViewportTool::Poke;
+        gui.app.poke_force_n = force;
+        gui.click(Vec3::new(20.0, -500.0, 10.0), Vec3::Y);
+        for _ in 0..90 {
+            gui.app.advance_live_sim(1.0 / 30.0);
+        }
+        gui.app.live_sim.as_ref().unwrap().motion_summaries()[0].max_displacement_mm
+    };
+    let d1 = poke_dist(1.0);
+    let d5 = poke_dist(5.0);
+    let d25 = poke_dist(25.0);
+    assert!(
+        d1 < d5 && d5 < d25,
+        "expected monotonic poke displacement across 1/5/25 N, got {d1:.2} / {d5:.2} / {d25:.2}"
+    );
 }
 
 #[test]

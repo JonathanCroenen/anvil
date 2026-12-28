@@ -412,6 +412,32 @@ impl AnvilMcpServer {
         })
     }
 
+    /// Sends a view/analysis sync command to the live GUI window if this session owns it, or if an
+    /// unowned user window is already displaying the same script (without claiming ownership).
+    async fn send_view_sync(
+        &self,
+        design: &Design,
+        command: BridgeCommand,
+    ) -> Result<BridgeReply, BridgeError> {
+        let port = self.bridge.port().ok_or(BridgeError::Disabled)?;
+        let health = self.bridge.check_health_info(port).await;
+        let health = health
+            .ok_or_else(|| BridgeError::Unreachable(format!("nothing answers on port {port}")))?;
+        if !self.owns_window(&health) {
+            if health.token.is_some() {
+                return Err(BridgeError::NotOwned);
+            }
+            let reply = self.bridge.send_to_port(port, BridgeCommand::GetState);
+            let Some(gui) = reply.await?.state else {
+                return Err(BridgeError::NotOwned);
+            };
+            if gui.script.trim().is_empty() || gui.script != design.script {
+                return Err(BridgeError::NotOwned);
+            }
+        }
+        self.bridge.send_to_port(port, command).await
+    }
+
     /// Shows a design of this session in `window`, which makes that the window of this session.
     async fn show_design(
         &self,
@@ -937,7 +963,8 @@ impl AnvilMcpServer {
         let view_sync = plan.bridge_view_sync(Some(design.fingerprint()));
         let assembly = staged
             .as_ref()
-            .map_or(design.assembly, |staged| staged.assembly.clone());
+            .map_or_else(|| design.assembly.clone(), |staged| staged.assembly.clone());
+        plan.validate_parts(&assembly)?;
         let renderer = self.renderer.clone();
         let images = blocking(move || plan.render(&renderer, &assembly)).await?;
         let described: Vec<Value> = images.iter().map(describe_image).collect();
@@ -952,8 +979,7 @@ impl AnvilMcpServer {
             fields.insert("bridge_synced".into(), false.into());
         } else {
             let synced = self
-                .bridge
-                .send_full(BridgeCommand::SetView(view_sync))
+                .send_view_sync(&design, BridgeCommand::SetView(view_sync))
                 .await;
             self.sync_fields(&mut fields, synced).await;
         }
@@ -1001,7 +1027,9 @@ impl AnvilMcpServer {
                        yellow to red.",
         annotations(
             title = "Analyze printability",
-            read_only_hint = true,
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
             open_world_hint = false
         )
     )]
@@ -1021,9 +1049,9 @@ impl AnvilMcpServer {
 
         let design = self.design().await?;
         let design_hash = design.fingerprint();
+        let assembly = design.assembly.clone();
         let renderer = self.renderer.clone();
         let (report, heatmap) = blocking(move || {
-            let assembly = design.assembly;
             let print_poses = auto_orient.then(|| {
                 anvil_sim::compute_optimal_print_layout_for_bed(
                     &assembly,
@@ -1052,15 +1080,17 @@ impl AnvilMcpServer {
         };
         fields.insert("auto_orient".into(), auto_orient.into());
         let synced = self
-            .bridge
-            .send_full(BridgeCommand::SetView(BridgeViewSync {
-                mode: Some("print".into()),
-                overhang_heatmap: Some(true),
-                overhang_angle_deg: Some(overhang_angle),
-                auto_orient: Some(auto_orient),
-                expected_design_hash: Some(design_hash),
-                ..BridgeViewSync::default()
-            }))
+            .send_view_sync(
+                &design,
+                BridgeCommand::SetView(BridgeViewSync {
+                    mode: Some("print".into()),
+                    overhang_heatmap: Some(true),
+                    overhang_angle_deg: Some(overhang_angle),
+                    auto_orient: Some(auto_orient),
+                    expected_design_hash: Some(design_hash),
+                    ..BridgeViewSync::default()
+                }),
+            )
             .await;
         self.sync_fields(&mut fields, synced).await;
         let mut image = None;
@@ -1176,7 +1206,7 @@ impl AnvilMcpServer {
             is_current
         };
         if let (true, Some(command)) = (is_current, command) {
-            self.sync_fields(&mut fields, self.bridge.send_full(command).await)
+            self.sync_fields(&mut fields, self.send_view_sync(&design, command).await)
                 .await;
         } else {
             fields.insert("bridge_synced".into(), false.into());
@@ -1209,8 +1239,10 @@ impl AnvilMcpServer {
     /// Writes the design to a mesh file.
     #[tool(
         description = "Export the current design for slicing, as .3mf (keeps parts, names and \
-                       colors) or .stl (one merged mesh). Use `layout: \"print\"` to drop all \
-                       parts flat onto Z = 0 and pack them side-by-side. An existing file is \
+                       colors) or .stl (one merged mesh). Use `layout: \"print\"` to orient \
+                       printable parts onto Z = 0 (honouring `print_up`, auto-orienting by \
+                       default for `overhang_angle_deg` and `bed_size_mm`) and pack them \
+                       side-by-side, returning `packed_bounds_mm`. An existing file is \
                        overwritten.",
         annotations(
             title = "Export model",
@@ -1228,6 +1260,11 @@ impl AnvilMcpServer {
         let layout = request.layout.unwrap_or_default();
         let auto_orient = request.auto_orient.unwrap_or(layout == ExportLayout::Print);
         let spacing_mm = part_spacing(request.part_spacing_mm)?;
+        let bed_size = request.bed_size_mm.unwrap_or([220.0; 3]);
+        for side in bed_size {
+            positive("bed_size_mm", side)?;
+        }
+        let overhang_angle = images::overhang_angle(request.overhang_angle_deg)?;
         let assembly = self.assembly().await?;
         let fields = blocking(move || {
             export(
@@ -1238,6 +1275,8 @@ impl AnvilMcpServer {
                 layout,
                 auto_orient,
                 spacing_mm,
+                bed_size,
+                overhang_angle,
             )
         })
         .await?;
@@ -1290,7 +1329,7 @@ impl AnvilMcpServer {
             load,
             ghost_parts,
             hide_parts,
-        } = StressSetup::new(declared, request)?;
+        } = StressSetup::new(declared, request, &assembly)?;
 
         let command = BridgeCommand::SetStressResult {
             label: Some(label),
@@ -1325,7 +1364,7 @@ impl AnvilMcpServer {
                     state.stress_command = Some(command.clone());
                 }
             }
-            self.sync_fields(&mut fields, self.bridge.send_full(command).await)
+            self.sync_fields(&mut fields, self.send_view_sync(&design, command).await)
                 .await;
         }
         let mut image = None;
@@ -1375,9 +1414,9 @@ impl AnvilMcpServer {
             .transpose()?;
         let design = self.design().await?;
         let design_hash = design.fingerprint();
+        let assembly = design.assembly.clone();
         let renderer = self.renderer.clone();
         let (mut fields, image) = blocking(move || {
-            let assembly = design.assembly;
             let steps = assembly.effective_build_steps();
             let markdown = assembly.build_guide_markdown();
             if let Some(path) = &save_md {
@@ -1452,13 +1491,15 @@ impl AnvilMcpServer {
             fields.insert("name".into(), json!("Anvil Assembly"));
         }
         let synced = self
-            .bridge
-            .send_full(BridgeCommand::SetView(BridgeViewSync {
-                mode: Some("assembly".into()),
-                build_step: Some(0),
-                expected_design_hash: Some(design_hash),
-                ..BridgeViewSync::default()
-            }))
+            .send_view_sync(
+                &design,
+                BridgeCommand::SetView(BridgeViewSync {
+                    mode: Some("assembly".into()),
+                    build_step: Some(0),
+                    expected_design_hash: Some(design_hash),
+                    ..BridgeViewSync::default()
+                }),
+            )
             .await;
         self.sync_fields(&mut fields, synced).await;
         Ok(success(fields, image))
@@ -1750,7 +1791,11 @@ struct StressSetup {
 impl StressSetup {
     /// The setup of `case` with the fields given in `request` in place of its own. The load point
     /// and layer direction of the case describe its part, so they do not carry over to another one.
-    fn new(case: Option<&StressCaseDef>, request: AnalyzeStressRequest) -> Result<Self> {
+    fn new(
+        case: Option<&StressCaseDef>,
+        request: AnalyzeStressRequest,
+        assembly: &Assembly,
+    ) -> Result<Self> {
         let layer_normal = request.layer_normal.map(layer_normal).transpose()?;
         let changes_load = request.part.is_some()
             || request.force_n.is_some()
@@ -1791,11 +1836,21 @@ impl StressSetup {
                 .or(case.map(|case| declared(case).clone()))
                 .unwrap_or_default()
         };
+        let ghost_parts = parts(request.ghost_parts, |case| &case.ghost_parts);
+        let hide_parts = parts(request.hide_parts, |case| &case.hide_parts);
+        for (field, list) in [("ghost_parts", &ghost_parts), ("hide_parts", &hide_parts)] {
+            for name in list {
+                if assembly.part_by_name(name).is_none() {
+                    let known: Vec<&str> = assembly.parts.iter().map(|p| p.name.as_str()).collect();
+                    bail!("{field} names unknown part '{name}' (parts: {known:?})");
+                }
+            }
+        }
         Ok(Self {
             label,
             load,
-            ghost_parts: parts(request.ghost_parts, |case| &case.ghost_parts),
-            hide_parts: parts(request.hide_parts, |case| &case.hide_parts),
+            ghost_parts,
+            hide_parts,
         })
     }
 }
@@ -1811,6 +1866,7 @@ fn push_warnings(fields: &mut Map<String, Value>, warnings: Vec<String>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn export(
     assembly: &Assembly,
     path: PathBuf,
@@ -1819,6 +1875,8 @@ fn export(
     layout: ExportLayout,
     auto_orient: bool,
     spacing_mm: f32,
+    bed_size_mm: [f32; 3],
+    overhang_angle_deg: f32,
 ) -> Result<Map<String, Value>> {
     let parts: Vec<_> = assembly
         .parts
@@ -1829,41 +1887,35 @@ fn export(
         !parts.is_empty(),
         "there is nothing to export: all parts are payloads, which include_payloads would add"
     );
-    let oriented = if layout == ExportLayout::Print && auto_orient {
-        let poses = anvil_sim::compute_optimal_print_layout_for_bed(
+    let (bytes, packed_bounds) = if layout == ExportLayout::Print {
+        let poses = anvil_sim::compute_print_export_poses(
             assembly,
-            45.0,
+            auto_orient,
+            include_payloads,
+            overhang_angle_deg,
             spacing_mm,
-            Some([220.0, 220.0]),
+            Some([bed_size_mm[0], bed_size_mm[1]]),
         );
-        if include_payloads {
-            let mut copy = assembly.clone();
-            for part in &mut copy.parts {
-                if !part.is_payload
-                    && let Some(&pose) = poses.get(&part.name)
-                {
-                    part.initial_pose.rotation = pose.rotation;
-                }
-            }
-            Some((copy, ExportLayout::Print))
-        } else {
-            Some((images::posed(assembly, &poses), ExportLayout::Assembled))
-        }
+        let bytes = anvil_core::export_assembly_with_poses(
+            assembly,
+            &poses,
+            &path,
+            format,
+            include_payloads,
+        )?;
+        let bounds = anvil_core::posed_bounds(assembly, &poses, include_payloads);
+        (bytes, Some(bounds))
     } else {
-        None
+        let bytes = anvil_core::export_assembly_with_layout(
+            assembly,
+            &path,
+            format,
+            include_payloads,
+            layout,
+            spacing_mm,
+        )?;
+        (bytes, None)
     };
-    let (target_assembly, export_layout) = match &oriented {
-        Some((copy, layout)) => (copy, *layout),
-        None => (assembly, layout),
-    };
-    let bytes = anvil_core::export_assembly_with_layout(
-        target_assembly,
-        &path,
-        format,
-        include_payloads,
-        export_layout,
-        spacing_mm,
-    )?;
     let mut fields = Map::from_iter([
         ("path".to_string(), path.display().to_string().into()),
         ("format".to_string(), json!(format)),
@@ -1877,6 +1929,10 @@ fn export(
     ]);
     if layout == ExportLayout::Print {
         fields.insert("auto_orient".to_string(), json!(auto_orient));
+        fields.insert("bed_size_mm".to_string(), json!(bed_size_mm));
+        if let Some(bounds) = packed_bounds {
+            fields.insert("packed_bounds_mm".to_string(), summary::bounds(&bounds));
+        }
     }
     Ok(fields)
 }

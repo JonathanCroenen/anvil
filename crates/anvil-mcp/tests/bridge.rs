@@ -1193,3 +1193,82 @@ async fn cleared_annotations_do_not_return_with_a_late_state() {
     drop(gui);
     assert_eq!(get_state(&server, false).await["annotations"], json!([]));
 }
+
+#[tokio::test]
+async fn render_views_only_syncs_explicit_fields_and_respects_window_ownership() {
+    let gui = MockGui::start();
+    let server = gui.server();
+    set_script(&server, PLATE, &[]).await;
+    gui.take_changes();
+
+    // Plain render_views({}) leaves optional user toggles untouched (None in BridgeViewSync).
+    let (plain, _) = unpack(server.render_views(defaults()).await);
+    assert_eq!(plain["bridge_synced"], true);
+    let changes = gui.take_changes();
+    let [BridgeCommand::SetView(view)] = &changes[..] else {
+        panic!("{changes:?}");
+    };
+    assert_eq!(view.mode.as_deref(), Some("cad"));
+    assert!(view.view.is_some());
+    assert_eq!(view.orthographic, None);
+    assert_eq!(view.section_enabled, None);
+    assert_eq!(view.explode_factor, None);
+    assert_eq!(view.show_grid, None);
+    assert_eq!(view.show_payloads, None);
+    assert_eq!(view.overhang_heatmap, None);
+    assert_eq!(view.hidden_parts, None);
+    assert_eq!(view.part_opacity, None);
+    assert_eq!(view.highlight_part, None);
+
+    // Explicitly passing `part_opacity: {}` sends `Some({})` to clear GUI opacities.
+    let (cleared, _) = unpack(
+        server
+            .render_views(Parameters(RenderViewsRequest {
+                part_opacity: Some(std::collections::BTreeMap::new()),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(cleared["bridge_synced"], true);
+    let changes = gui.take_changes();
+    let [BridgeCommand::SetView(view)] = &changes[..] else {
+        panic!("{changes:?}");
+    };
+    assert_eq!(view.part_opacity, Some(std::collections::BTreeMap::new()));
+
+    // An unowned user window showing another design is not touched by view/analysis tools.
+    let foreign = MockGui::start_named("foreign-win", None);
+    foreign.edit(|g| g.state.script = OTHER.into());
+    let isolated = foreign.server();
+    set_script(&isolated, PLATE, &[]).await;
+    foreign.take_changes();
+    let (res, _) = unpack(isolated.render_views(defaults()).await);
+    assert_eq!(res["bridge_synced"], false);
+    assert!(res["bridge_error"].as_str().is_some(), "{res}");
+    assert!(foreign.take_changes().is_empty());
+
+    // An empty unowned user window is likewise left untouched by view/analysis tools.
+    let empty_win = MockGui::start_named("empty-win", None);
+    let on_empty = empty_win.server();
+    // Seed design without claiming `empty_win` (disable bridge during set_script, then point to port).
+    empty_win.edit(|g| g.state.script = OTHER.into());
+    set_script(&on_empty, PLATE, &[]).await;
+    empty_win.edit(|g| g.state.script.clear());
+    empty_win.take_changes();
+    let print_res = json(
+        on_empty
+            .analyze_printability(Parameters(AnalyzePrintabilityRequest {
+                render_heatmap: Some(false),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(print_res["bridge_synced"], false);
+    assert!(empty_win.take_changes().is_empty());
+
+    // An unowned user window already displaying the same script receives view sync without claiming.
+    empty_win.edit(|g| g.state.script = PLATE.into());
+    let (synced_view, _) = unpack(on_empty.render_views(defaults()).await);
+    assert_eq!(synced_view["bridge_synced"], true);
+    assert_eq!(empty_win.take_changes().len(), 1);
+}

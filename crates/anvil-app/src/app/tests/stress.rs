@@ -640,7 +640,7 @@ fn unfollowed_agent_push_keeps_the_script_case_selected() {
 }
 
 #[test]
-fn curated_runs_keep_their_layer_normal_and_custom_runs_do_not_inherit_it() {
+fn curated_runs_and_custom_runs_share_visible_layer_normal_until_cleared() {
     let mut gui = in_stress(STAGED_BEAM_JS);
     let inputs = |gui: &Gui| gui.app.stress_run.as_ref().unwrap().inputs.clone();
     for (idx, y) in [(0, -0.6), (1, 0.6)] {
@@ -655,22 +655,99 @@ fn curated_runs_keep_their_layer_normal_and_custom_runs_do_not_inherit_it() {
         }
     }
 
-    // The custom load runs on the geometry on screen, with the layers of the part itself.
+    // Custom load inherits the visible `Layer up` override until cleared via Auto or part switch.
     gui.app.select_curated_stress(0);
     gui.app.drawer_open = true;
+    gui.frame();
+    assert!(gui.shows_text("Layer up"));
     gui.click_text("Analyze Stress");
     for resolution in [StressResolution::Fine, StressResolution::Fast] {
         gui.app.set_stress_resolution(resolution);
         assert_eq!(inputs(&gui).resolution, resolution);
-        assert_eq!(inputs(&gui).layer_normal, None);
-        let report = &gui.app.stress_run.as_ref().unwrap().analysis.report;
-        assert_eq!(report.layer_normal, [0.0, 0.0, 1.0]);
+        let normal = Vec3::from(inputs(&gui).layer_normal.unwrap());
+        assert!(normal.abs_diff_eq(Vec3::new(0.0, -0.6, 0.8), 1e-5), "{normal}");
         assert_run(&gui, "Custom: beam (5.0 N)", 120.0);
     }
+
+    // Clicking the Auto button on the Layer up row clears Layer up back to print_up (+Z default).
+    let texts = gui.texts();
+    let layer_y = texts
+        .iter()
+        .find(|(text, ..)| text == "Layer up")
+        .unwrap()
+        .2
+        .y;
+    let layer_auto = texts
+        .iter()
+        .filter(|(text, ..)| text == "Auto")
+        .min_by(|a, b| (a.2.y - layer_y).abs().total_cmp(&(b.2.y - layer_y).abs()))
+        .unwrap()
+        .2;
+    gui.click_at(layer_auto);
+    assert_eq!(gui.app.stress_layer_normal, None);
+    gui.click_text("Analyze Stress");
+    assert_eq!(inputs(&gui).layer_normal, None);
+    let report = &gui.app.stress_run.as_ref().unwrap().analysis.report;
+    assert_eq!(report.layer_normal, [0.0, 0.0, 1.0]);
+    assert_run(&gui, "Custom: beam (5.0 N)", 120.0);
+
+    // Incoming agent stress results preserve a custom run when Follow is off.
+    gui.app.follow_mcp = false;
+    push_stress(&gui, "agent_check", "beam");
+    gui.frame();
+    assert!(gui.app.stress_is_custom);
+    assert_run(&gui, "Custom: beam (5.0 N)", 120.0);
 
     // It is still shown on that geometry after a visit to another mode.
     gui.click_text("CAD");
     gui.click_text("Stress");
     assert_run(&gui, "Custom: beam (5.0 N)", 120.0);
     assert_design_untouched(&gui, 40.0);
+}
+
+#[test]
+fn stress_mode_without_cases_does_not_invent_load_and_preserves_custom_and_resolution() {
+    let bare_script = r#"
+const h = param("h", 60, { min: 20, max: 120 });
+assembly("bare").part("post", box(10, 10, h));
+"#;
+    let mut gui = in_stress(bare_script);
+    assert!(gui.app.curated_stress_items().is_empty());
+    assert!(gui.app.stress_run.is_none());
+    assert!(gui.app.render_options.stress_heatmap.is_none());
+    assert!(gui.app.drawer_open);
+    gui.frame();
+    assert!(gui.shows_text("No prepared .stress() cases"));
+
+    // A custom load persists and recomputes across parameter edits.
+    gui.app.stress_force_n = [0.0, -15.0, 0.0];
+    gui.click_text("Analyze Stress");
+    assert!(gui.app.stress_is_custom);
+    let peak_short = gui.app.stress_run.as_ref().unwrap().analysis.report.max_stress_mpa;
+    gui.mcp_params(&[("h", 110.0)]);
+    gui.frame();
+    assert!(gui.app.stress_is_custom);
+    let run = gui.app.stress_run.as_ref().unwrap();
+    assert!(run.label.starts_with("Custom: post (15.0 N)"));
+    assert!(run.analysis.report.max_stress_mpa > peak_short);
+
+    // Curated case declared resolution is respected on selection.
+    let res_script = r#"
+assembly("res")
+  .part("bar", box(50, 10, 10))
+  .stress("coarse", { part: "bar", force_n: [0, 0, -5], resolution: "fast" })
+  .stress("detailed", { part: "bar", force_n: [0, 0, -5], resolution: "fine" });
+"#;
+    let mut gui = in_stress(res_script);
+    assert_eq!(gui.app.stress_resolution, StressResolution::Fast);
+    assert_eq!(
+        gui.app.stress_run.as_ref().unwrap().inputs.resolution,
+        StressResolution::Fast
+    );
+    gui.app.select_curated_stress(1);
+    assert_eq!(gui.app.stress_resolution, StressResolution::Fine);
+    assert_eq!(
+        gui.app.stress_run.as_ref().unwrap().inputs.resolution,
+        StressResolution::Fine
+    );
 }

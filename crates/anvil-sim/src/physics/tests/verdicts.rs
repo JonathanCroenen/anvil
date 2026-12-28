@@ -529,3 +529,127 @@ fn sweep_reports_the_motion_of_guided_parts_too() {
         "{lifted:?}"
     );
 }
+
+#[test]
+fn kinematic_coupled_disables_mechanism_stop_contacts_unlike_hybrid() {
+    let mut base = part("base", box_mesh([-20.0, -20.0, 0.0], [20.0, 20.0, 5.0]));
+    base.fixed = true;
+    let mut stop = part("stop", box_mesh([12.0, 4.0, 5.0], [22.0, 14.0, 20.0]));
+    stop.fixed = true;
+    let arm = part("arm", box_mesh([0.0, -4.0, 8.0], [20.0, 2.0, 14.0]));
+    let mut hinge = joint("hinge", JointKind::Revolute, "base", "arm");
+    hinge.anchor = [0.0, -1.0, 11.0];
+    hinge.axis = [0.0, 0.0, 1.0];
+    hinge.motor_velocity = Some(3.0);
+    hinge.motor_max_force = Some(0.01);
+    let scene = assembly(vec![base, stop, arm], vec![hinge]);
+
+    let run = |mode: ContactMode| {
+        let test = SimTestDef {
+            duration_s: 0.6,
+            contact_mode: mode,
+            check_interference: false,
+            ..mechanism_test()
+        };
+        let res = run_simulation(&scene, None, Some(test)).unwrap();
+        res.part_summaries
+            .into_iter()
+            .find(|p| p.name == "arm")
+            .unwrap()
+            .total_rotation_deg
+    };
+
+    let hybrid_deg = run(ContactMode::Hybrid);
+    let kinematic_deg = run(ContactMode::KinematicCoupled);
+    assert!(
+        hybrid_deg < 35.0,
+        "Hybrid should block arm against fixed stop, turned {hybrid_deg:.1}°"
+    );
+    assert!(
+        kinematic_deg > 70.0,
+        "KinematicCoupled should pass through fixed stop, turned {kinematic_deg:.1}°"
+    );
+}
+
+#[test]
+fn unsupported_joint_limits_and_spherical_motors_emit_warnings_once() {
+    let mut base = part("base", box_mesh([-20.0, -20.0, 0.0], [20.0, 20.0, 5.0]));
+    base.fixed = true;
+    let arm = part("arm", box_mesh([0.0, -3.0, 8.0], [20.0, 3.0, 14.0]));
+    let ball = part("ball", box_mesh([-20.0, -3.0, 8.0], [-10.0, 3.0, 14.0]));
+    let mut wide_hinge = joint("wide_hinge", JointKind::Revolute, "base", "arm");
+    wide_hinge.anchor = [0.0, 0.0, 11.0];
+    wide_hinge.axis = [0.0, 0.0, 1.0];
+    wide_hinge.limits = Some([-3.5, 3.5]);
+    let mut socket = joint("socket", JointKind::Spherical, "base", "ball");
+    socket.anchor = [-10.0, 0.0, 11.0];
+    socket.limits = Some([-0.5, 0.5]);
+    socket.motor_velocity = Some(1.0);
+    let scene = assembly(vec![base, arm, ball], vec![wide_hinge, socket]);
+
+    let seen_in_check = std::cell::RefCell::new(Vec::<String>::new());
+    let hook = |_src: &str, input: &SimCheckInput, _t: Duration| {
+        *seen_in_check.borrow_mut() = input.warnings.clone();
+        Ok(SimCheckOutcome {
+            passed: true,
+            messages: Vec::new(),
+        })
+    };
+    let test = SimTestDef {
+        duration_s: 0.2,
+        check_interference: false,
+        check: Some("(res) => true".into()),
+        sweep_forces_n: Some(vec![0.1, 0.2]),
+        pushes: vec![push("arm", [0.0, 1.0, 0.0], 0.1)],
+        ..mechanism_test()
+    };
+    let result = run_simulation_with_options(
+        &scene,
+        None,
+        Some(test),
+        SimRunOptions {
+            timeout: None,
+            check_hook: Some(&hook),
+        },
+    )
+    .unwrap();
+    assert_eq!(result.warnings.len(), 3, "{:?}", result.warnings);
+    assert!(result.warnings.iter().any(|w| w.contains("wide_hinge") && w.contains("±π")));
+    assert!(result.warnings.iter().any(|w| w.contains("socket") && w.contains("limits")));
+    assert!(result.warnings.iter().any(|w| w.contains("socket") && w.contains("motor_velocity")));
+    assert_eq!(seen_in_check.borrow().len(), 3);
+
+    // A train-driven revolute joint enforces wide limits via the drivetrain, so it emits no warning.
+    let mut base2 = part("base", box_mesh([-30.0, -30.0, 0.0], [30.0, 30.0, 5.0]));
+    base2.fixed = true;
+    let g1 = part("g1", box_mesh([-5.0, -5.0, 8.0], [5.0, 5.0, 14.0]));
+    let g2 = part("g2", box_mesh([15.0, -5.0, 8.0], [25.0, 5.0, 14.0]));
+    let mut j1 = joint("shaft_a", JointKind::Revolute, "base", "g1");
+    j1.anchor = [0.0, 0.0, 11.0];
+    j1.axis = [0.0, 0.0, 1.0];
+    j1.limits = Some([-4.0, 4.0]);
+    j1.motor_velocity = Some(2.0);
+    let mut j2 = joint("shaft_b", JointKind::Revolute, "base", "g2");
+    j2.anchor = [20.0, 0.0, 11.0];
+    j2.axis = [0.0, 0.0, 1.0];
+    let mut gear = joint("mesh", JointKind::Gear, "g1", "g2");
+    gear.anchor = [10.0, 0.0, 11.0];
+    gear.axis = [0.0, 0.0, 1.0];
+    gear.gear_ratio = Some(-1.0);
+    let geared = assembly(vec![base2, g1, g2], vec![j1, j2, gear]);
+    let geared_res = run_simulation(
+        &geared,
+        None,
+        Some(SimTestDef {
+            duration_s: 0.2,
+            check_interference: false,
+            ..mechanism_test()
+        }),
+    )
+    .unwrap();
+    assert!(
+        !geared_res.warnings.iter().any(|w| w.contains("±π")),
+        "train-driven joint enforces wide limits and should not warn: {:?}",
+        geared_res.warnings
+    );
+}

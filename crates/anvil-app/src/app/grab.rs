@@ -9,7 +9,11 @@ use eframe::egui::{self, PointerButton};
 use glam::Vec3;
 use std::sync::Arc;
 
-const STIFFNESS_N_PER_M: f32 = 140.0;
+const MIN_STIFFNESS_N_PER_M: f32 = 140.0;
+const MAX_STIFFNESS_N_PER_M: f32 = 20_000.0;
+/// Scales spring stiffness with part mass (`k = m * 800`), limiting gravitational sag to ~12 mm
+/// on heavy parts while keeping light parts at `MIN_STIFFNESS_N_PER_M`.
+const STIFFNESS_PER_KG: f32 = 800.0;
 /// Critically damped, so that a part follows the pointer without overshoot.
 const DAMPING_RATIO: f32 = 1.0;
 
@@ -25,16 +29,23 @@ pub struct ActiveGrab {
     view_offset: Vec3,
     /// Distance of the plane in which the pointer moves the part, along the view direction (mm).
     depth: f32,
+    /// Grabbed part mass in kilograms, used to scale grab spring stiffness.
+    mass_kg: f32,
 }
 
 impl ActiveGrab {
+    /// Spring stiffness in N/m scaled to the grabbed part's mass.
+    pub fn stiffness_n_per_m(&self) -> f32 {
+        (self.mass_kg * STIFFNESS_PER_KG).clamp(MIN_STIFFNESS_N_PER_M, MAX_STIFFNESS_N_PER_M)
+    }
+
     /// Pulls the part towards the target during the next step.
     pub fn pull(&self, sim: &mut LiveSim) {
         sim.apply_spring_drag(
             &self.part,
             self.local_anchor.to_array(),
             self.target.to_array(),
-            STIFFNESS_N_PER_M,
+            self.stiffness_n_per_m(),
             DAMPING_RATIO,
         );
     }
@@ -120,6 +131,11 @@ impl AnvilApp {
         };
         let shown =
             Placement::drawn(self.display_assembly(), &self.render_options).place_point(name, designed);
+        let mass_kg = self
+            .display_assembly()
+            .part_by_name(name)
+            .map(|p| (p.stats.mass_g * 1e-3).max(0.001))
+            .unwrap_or(0.05);
         self.active_poke = None;
         self.active_grab = Some(ActiveGrab {
             part: name.clone(),
@@ -127,6 +143,7 @@ impl AnvilApp {
             target: live,
             view_offset: shown - live,
             depth: view_depth(camera, shown),
+            mass_kg,
         });
         self.live_playing = true;
     }

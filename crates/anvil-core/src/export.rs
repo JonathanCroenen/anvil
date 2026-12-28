@@ -1,6 +1,7 @@
-use crate::mesh::MeshData;
+use crate::mesh::{Aabb3, MeshData};
 use crate::types::{Assembly, Part, Pose};
 use anyhow::{Context, Result, bail};
+use glam::{DQuat, DVec3, Mat4, Quat};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -30,25 +31,81 @@ pub enum ExportLayout {
     Print,
 }
 
-/// Computes world poses that drop every selected part flat onto `Z = 0` (preserving its
-/// orientation) and shelf-pack them side-by-side centered around the XY origin.
+/// Returns the shortest-arc quaternion that rotates local direction `local_up` onto world `+Z`.
+///
+/// Handles the antiparallel `[0, 0, -1]` case via a 180° flip about `+X`, and returns
+/// `Quat::IDENTITY` for zero or non-finite input.
+pub fn rotation_aligning_up(local_up: [f32; 3]) -> Quat {
+    let v = DVec3::new(
+        f64::from(local_up[0]),
+        f64::from(local_up[1]),
+        f64::from(local_up[2]),
+    );
+    let len = v.length();
+    if !len.is_finite() || len <= 1e-6 {
+        return Quat::IDENTITY;
+    }
+    let unit = v / len;
+    let q = if unit.dot(DVec3::Z) < -0.999_999 {
+        DQuat::from_rotation_x(std::f64::consts::PI)
+    } else {
+        DQuat::from_rotation_arc(unit, DVec3::Z)
+    };
+    q.as_quat().normalize()
+}
+
+/// Computes world poses that drop every selected part flat onto `Z = 0` and shelf-pack them
+/// side-by-side centered around the XY origin. Printable parts that declare `print_up` are rotated
+/// so their local `print_up` points along `+Z`; other parts keep `initial_pose.rotation`.
 pub fn compute_print_layout_poses(
     assembly: &Assembly,
     include_payloads: bool,
     spacing_mm: f32,
+) -> BTreeMap<String, Pose> {
+    compute_packed_poses(assembly, include_payloads, spacing_mm, true)
+}
+
+/// Computes world poses that drop every selected part flat onto `Z = 0` and shelf-pack them
+/// side-by-side while keeping each part's `initial_pose.rotation` unchanged (ignoring `print_up`).
+pub fn compute_flat_pack_poses(
+    assembly: &Assembly,
+    include_payloads: bool,
+    spacing_mm: f32,
+) -> BTreeMap<String, Pose> {
+    compute_packed_poses(assembly, include_payloads, spacing_mm, false)
+}
+
+fn compute_packed_poses(
+    assembly: &Assembly,
+    include_payloads: bool,
+    spacing_mm: f32,
+    honour_print_up: bool,
 ) -> BTreeMap<String, Pose> {
     let spacing = if spacing_mm.is_finite() && spacing_mm >= 0.0 {
         spacing_mm
     } else {
         DEFAULT_PRINT_SPACING_MM
     };
-    let mut items: Vec<(&Part, [f32; 3], [f32; 3])> = assembly
+    let mut items: Vec<(&Part, Quat, [f32; 3], [f32; 3])> = assembly
         .parts
         .iter()
         .filter(|p| include_payloads || !p.is_payload)
         .map(|p| {
-            let bounds = p.mesh.transformed(p.initial_pose.to_mat4()).bounds();
-            (p, bounds.min, bounds.size())
+            let rot = if honour_print_up && !p.is_payload
+                && let Some(up) = p.print_up
+            {
+                rotation_aligning_up(up)
+            } else {
+                let raw = Quat::from_array(p.initial_pose.rotation);
+                let len = raw.length();
+                if len.is_finite() && len > 1e-6 {
+                    raw / len
+                } else {
+                    Quat::IDENTITY
+                }
+            };
+            let bounds = p.mesh.transformed(Mat4::from_quat(rot)).bounds();
+            (p, rot, bounds.min, bounds.size())
         })
         .collect();
 
@@ -58,30 +115,33 @@ pub fn compute_print_layout_poses(
 
     // Sort tallest-Y / largest footprint first for tidy shelf packing.
     items.sort_by(|a, b| {
-        b.2[1]
-            .total_cmp(&a.2[1])
-            .then_with(|| b.2[0].total_cmp(&a.2[0]))
+        b.3[1]
+            .total_cmp(&a.3[1])
+            .then_with(|| b.3[0].total_cmp(&a.3[0]))
             .then_with(|| a.0.name.cmp(&b.0.name))
     });
 
-    let total_area: f32 = items.iter().map(|(_, _, s)| (s[0] + spacing) * (s[1] + spacing)).sum();
-    let max_width = items.iter().map(|(_, _, s)| s[0]).fold(0.0_f32, f32::max);
+    let total_area: f32 = items
+        .iter()
+        .map(|(_, _, _, s)| (s[0] + spacing) * (s[1] + spacing))
+        .sum();
+    let max_width = items.iter().map(|(_, _, _, s)| s[0]).fold(0.0_f32, f32::max);
     let target_row_width = total_area.sqrt().max(max_width);
 
-    let mut placements: Vec<(&Part, [f32; 3])> = Vec::with_capacity(items.len());
+    let mut placements: Vec<(&Part, Quat, [f32; 3])> = Vec::with_capacity(items.len());
     let mut cursor_x = 0.0_f32;
     let mut cursor_y = 0.0_f32;
     let mut row_depth = 0.0_f32;
     let mut used_width = 0.0_f32;
 
-    for (part, min_pt, size) in items {
+    for (part, rot, min_pt, size) in items {
         if cursor_x > 0.0 && cursor_x + size[0] > target_row_width {
             cursor_x = 0.0;
             cursor_y += row_depth + spacing;
             row_depth = 0.0;
         }
-        let delta = [cursor_x - min_pt[0], cursor_y - min_pt[1], -min_pt[2]];
-        placements.push((part, delta));
+        let pos = [cursor_x - min_pt[0], cursor_y - min_pt[1], -min_pt[2]];
+        placements.push((part, rot, pos));
         cursor_x += size[0] + spacing;
         used_width = used_width.max(cursor_x - spacing);
         row_depth = row_depth.max(size[1]);
@@ -91,14 +151,41 @@ pub fn compute_print_layout_poses(
     let center_y = 0.5 * used_depth;
 
     let mut poses = BTreeMap::new();
-    for (part, delta) in placements {
-        let mut pose = part.initial_pose;
-        pose.position[0] += delta[0] - center_x;
-        pose.position[1] += delta[1] - center_y;
-        pose.position[2] += delta[2];
-        poses.insert(part.name.clone(), pose);
+    for (part, rot, pos) in placements {
+        poses.insert(
+            part.name.clone(),
+            Pose {
+                position: [pos[0] - center_x, pos[1] - center_y, pos[2]],
+                rotation: rot.to_array(),
+            },
+        );
     }
     poses
+}
+
+/// Computes the exact world bounding box of all selected parts under `poses`.
+pub fn posed_bounds(
+    assembly: &Assembly,
+    poses: &BTreeMap<String, Pose>,
+    include_payloads: bool,
+) -> Aabb3 {
+    let mut bounds = Aabb3::empty();
+    for part in assembly
+        .parts
+        .iter()
+        .filter(|p| include_payloads || !p.is_payload)
+    {
+        let pose = poses
+            .get(&part.name)
+            .copied()
+            .unwrap_or(part.initial_pose);
+        let b = part.mesh.transformed(pose.to_mat4()).bounds();
+        if b.is_valid() {
+            bounds.expand_point(b.min);
+            bounds.expand_point(b.max);
+        }
+    }
+    bounds
 }
 
 pub fn export_assembly(
@@ -125,12 +212,34 @@ pub fn export_assembly_with_layout(
     layout: ExportLayout,
     spacing_mm: f32,
 ) -> Result<usize> {
+    let poses = matches!(layout, ExportLayout::Print)
+        .then(|| compute_print_layout_poses(assembly, include_payloads, spacing_mm));
+    export_assembly_with_optional_poses(assembly, poses.as_ref(), path, format, include_payloads)
+}
+
+/// Exports `assembly` applying explicit per-part world `poses` (falling back to `initial_pose` for
+/// any part not present in `poses`).
+pub fn export_assembly_with_poses(
+    assembly: &Assembly,
+    poses: &BTreeMap<String, Pose>,
+    path: &Path,
+    format: ExportFormat,
+    include_payloads: bool,
+) -> Result<usize> {
+    export_assembly_with_optional_poses(assembly, Some(poses), path, format, include_payloads)
+}
+
+fn export_assembly_with_optional_poses(
+    assembly: &Assembly,
+    poses: Option<&BTreeMap<String, Pose>>,
+    path: &Path,
+    format: ExportFormat,
+    include_payloads: bool,
+) -> Result<usize> {
     let bytes = match format {
-        ExportFormat::Stl => {
-            export_stl_bytes_with_layout(assembly, include_payloads, layout, spacing_mm)?
-        }
+        ExportFormat::Stl => export_stl_bytes_with_poses(assembly, include_payloads, poses)?,
         ExportFormat::ThreeMf => {
-            export_threemf_bytes_with_layout(assembly, include_payloads, layout, spacing_mm)?
+            export_threemf_bytes_with_poses(assembly, include_payloads, poses)?
         }
     };
     if let Some(parent) = path.parent()
@@ -161,13 +270,20 @@ pub fn export_stl_bytes_with_layout(
 ) -> Result<Vec<u8>> {
     let print_poses = matches!(layout, ExportLayout::Print)
         .then(|| compute_print_layout_poses(assembly, include_payloads, spacing_mm));
+    export_stl_bytes_with_poses(assembly, include_payloads, print_poses.as_ref())
+}
+
+pub fn export_stl_bytes_with_poses(
+    assembly: &Assembly,
+    include_payloads: bool,
+    poses: Option<&BTreeMap<String, Pose>>,
+) -> Result<Vec<u8>> {
     let meshes: Vec<MeshData> = assembly
         .parts
         .iter()
         .filter(|p| include_payloads || !p.is_payload)
         .map(|p| {
-            let pose = print_poses
-                .as_ref()
+            let pose = poses
                 .and_then(|map| map.get(&p.name).copied())
                 .unwrap_or(p.initial_pose);
             p.mesh.transformed(pose.to_mat4())
@@ -256,6 +372,15 @@ pub fn export_threemf_bytes_with_layout(
 ) -> Result<Vec<u8>> {
     let print_poses = matches!(layout, ExportLayout::Print)
         .then(|| compute_print_layout_poses(assembly, include_payloads, spacing_mm));
+    export_threemf_bytes_with_poses(assembly, include_payloads, print_poses.as_ref())
+}
+
+pub fn export_threemf_bytes_with_poses(
+    assembly: &Assembly,
+    include_payloads: bool,
+    poses: Option<&BTreeMap<String, Pose>>,
+) -> Result<Vec<u8>> {
+    let print_poses = poses;
     let mut cursor = Cursor::new(Vec::new());
     {
         let mut zip = ZipWriter::new(&mut cursor);

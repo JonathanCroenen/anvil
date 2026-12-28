@@ -184,6 +184,12 @@ pub struct ExportModelRequest {
     /// Automatically rotate printable parts onto their flattest low-overhang face when `layout`
     /// is `print` (default true).
     pub auto_orient: Option<bool>,
+    /// Printer build volume `[x, y, z]` in mm used for `layout: "print"` auto-orientation and bed
+    /// packing (default `[220, 220, 220]`).
+    pub bed_size_mm: Option<[f32; 3]>,
+    /// Maximum self-supporting overhang angle from vertical in degrees used when `auto_orient` is
+    /// true (default 45).
+    pub overhang_angle_deg: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
@@ -224,7 +230,7 @@ pub struct AnalyzeStressRequest {
     pub orthographic: Option<bool>,
     /// Width of the stress heatmap image in pixels (default 1024).
     pub width: Option<u32>,
-    /// Height of the stress heatmap image in pixels (default 512 for 2 side-by-side views).
+    /// Height of the stress heatmap image in pixels (default 384 for 2 side-by-side views).
     pub height: Option<u32>,
     /// Also write the stress heatmap PNG to this path.
     pub save_to_path: Option<String>,
