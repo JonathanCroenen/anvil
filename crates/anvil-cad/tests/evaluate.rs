@@ -1994,5 +1994,26 @@ fn joint_contacts_and_test_clearance_options_parse_and_validate() {
             r#"assembly().part("a", cube(5)).test("t", { clearance_samples: 2001 });"#,
             &["`clearance_samples` must be between 2 and 2000"],
         ),
+        (
+            r#"assembly().part("a", cube(5)).stress("s", { part: "a", force_n: [1, 0, 0], min_safety_factor: 0 });"#,
+            &["`min_safety_factor`"],
+        ),
+        (
+            r#"assembly().part("a", cube(5)).stress("s", { part: "a", force_n: [1, 0, 0], min_safety_factor: -2 });"#,
+            &["`min_safety_factor`"],
+        ),
+        (
+            r#"assembly().part("a", cube(5)).stress("s", { part: "a", force_n: [1, 0, 0], min_safety_factor: 1e-100 });"#,
+            &["`min_safety_factor`", "32-bit float"],
+        ),
     ]);
+
+    let s = eval(
+        r#"
+        assembly("sf")
+          .part("beam", box(100, 10, 10))
+          .stress("load", { part: "beam", force_n: [0, 0, -10], min_safety_factor: 2.5 });
+        "#,
+    );
+    assert_eq!(s.stress_cases[0].load.min_safety_factor, Some(2.5));
 }

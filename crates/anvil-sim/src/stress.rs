@@ -16,13 +16,13 @@ mod tests;
 use self::cuts::{Cuts, Problem, Slicing};
 use self::surface::{Region, Surface};
 use anvil_core::{
-    Assembly, JointKind, LoadCase, MeshData, Part, StressAnalysis, StressField, StressReport,
-    StressResolution, SupportMode,
+    Assembly, JointDef, JointKind, LoadCase, MeshData, Part, STRESS_METHOD, StressAnalysis,
+    StressConfidence, StressField, StressReport, StressResolution, SupportMode,
 };
 use anyhow::{Context, Result, bail};
 use glam::{DVec3, Mat4, Vec3};
 
-/// Safety factor below which a part gets a warning.
+/// Safety factor below which a part gets a warning when `min_safety_factor` is not set.
 const MIN_SAFETY_FACTOR: f32 = 1.5;
 /// Safety factor reported for parts that are hardly loaded, so that it always has a finite value.
 const MAX_SAFETY_FACTOR: f32 = 999.0;
@@ -34,6 +34,11 @@ const DETACHED_LOAD_MM: f64 = 1.0;
 const SAME_DIRECTION_COS: f64 = 0.999_999;
 /// Length up to which a layer normal is too short to give a direction.
 const MIN_LAYER_NORMAL_LENGTH: f64 = 1.0e-6;
+/// Share of the load-to-support span with `>= 2` solid loops above which beam theory is flagged
+/// as low-confidence (frames, rings, handles, multi-leg brackets).
+const MULTI_MEMBER_SPAN_THRESHOLD: f64 = 0.20;
+/// Assumed Poisson's ratio for transverse shear and torsional deflection estimates.
+const POISSON_RATIO: f64 = 0.35;
 
 /// How finely the part is cut and its display mesh is divided.
 struct Detail {
@@ -93,40 +98,63 @@ pub fn analyze_stress(assembly: &Assembly, load: &LoadCase) -> Result<StressAnal
     if let Some(point) = load.point_mm.filter(|p| !double(*p).is_finite()) {
         bail!("the load on '{}' has no usable point: {point:?}", part.name);
     }
+    if let Some(sf) = load.min_safety_factor
+        && !(sf.is_finite() && sf > 0.0)
+    {
+        bail!(
+            "min_safety_factor on '{}' must be a finite number greater than 0, got {sf}",
+            part.name
+        );
+    }
     let layer_normal = resolve_layer_normal(part, load)?;
     let mesh = part.mesh.transformed(part.initial_pose.to_mat4());
     let surface =
         Surface::new(&mesh).with_context(|| format!("part '{}' has no geometry", part.name))?;
 
     let mut warnings = Vec::new();
+    let mut confidence = StressConfidence::Approximate;
     if !part.stats.watertight {
+        confidence = StressConfidence::Low;
         warnings.push(format!(
             "the mesh of '{}' is not watertight, so its cross-sections are unreliable",
             part.name
         ));
     }
     let support = find_support(assembly, part, load.support, &surface, &mesh);
-    let loaded = match load.point_mm {
+    let (loaded, load_source) = match load.point_mm {
         Some(point) => {
             let point = double(point);
             let (region, distance) = Region::around(&surface, &mesh, point);
             if distance > DETACHED_LOAD_MM {
+                confidence = StressConfidence::Low;
                 warnings.push(format!(
                     "the load acts {distance:.0} mm away from '{}', as if on a rigid lever",
                     part.name
                 ));
             }
-            Region {
-                center: point,
-                ..region
-            }
+            (
+                Region {
+                    center: point,
+                    ..region
+                },
+                "explicit_point".to_string(),
+            )
         }
         None => opposite_end(&surface, &support, force),
     };
 
     let detail = Detail::of(load.resolution);
+    let fused = !surface.connects(&loaded, &support.region);
+    if fused {
+        confidence = StressConfidence::Low;
+        warnings.push(format!(
+            "load and support on '{}' lie on disconnected mesh shells; stress estimate assumes \
+             they are fused and is unreliable",
+            part.name
+        ));
+    }
     let problem = Problem {
-        fused: !surface.connects(&loaded, &support.region),
+        fused,
         surface: &surface,
         force,
         load: &loaded,
@@ -142,8 +170,10 @@ pub fn analyze_stress(assembly: &Assembly, load: &LoadCase) -> Result<StressAnal
         .into_iter()
         .filter_map(|normal| Cuts::new(&problem, normal))
         .collect();
-    if cuts.is_empty() {
+    let direct_fallback = cuts.is_empty();
+    if direct_fallback {
         cuts.extend(Cuts::direct(&problem, axis));
+        confidence = StressConfidence::Low;
         warnings.push(format!(
             "the load acts right at the support of '{}' and does not bend it",
             part.name
@@ -153,21 +183,59 @@ pub fn analyze_stress(assembly: &Assembly, load: &LoadCase) -> Result<StressAnal
         bail!("part '{}' has no solid cross-section", part.name);
     }
 
+    let main_cuts = (!direct_fallback)
+        .then(|| cuts.iter().find(|c| same_direction(c.frame.normal, axis)))
+        .flatten();
+    if main_cuts.is_some_and(|c| c.multi_member_span_fraction >= MULTI_MEMBER_SPAN_THRESHOLD) {
+        confidence = StressConfidence::Low;
+        warnings.push(format!(
+            "cross-sections along '{}' split into multiple load-bearing members (frame/ring/multi-leg \
+             topology); single-beam theory overestimates stiffness and safety factors may be optimistic",
+            part.name
+        ));
+    }
+
     let strength = Strength::of(part);
     let severity_per_triangle: Vec<f32> = (0..surface.triangles.len())
         .map(|t| {
             let used = cuts.iter().map(|cuts| {
                 let stress = cuts.stress(&surface, t);
-                let peel = stress.normal.max(0.0) * layers.peel_share(cuts);
+                let layer_equiv = layers.equivalent_stress(cuts, stress);
                 let in_plane = stress.von_mises() / f64::from(strength.in_plane);
-                in_plane.max(peel / f64::from(strength.across_layers))
+                in_plane.max(layer_equiv / f64::from(strength.across_layers))
             });
             used.fold(0.0, f64::max).clamp(0.0, 1.0) as f32
         })
         .collect();
     let stress_field = build_stress_field(part, &cuts, &layers, &strength, &detail);
 
+    let target_sf = load.min_safety_factor.unwrap_or(MIN_SAFETY_FACTOR);
+    let warn_sf = target_sf.max(1.0);
+    let (max_deflection_mm, buckling_load_n, buckling_safety_factor) = elastic_checks(
+        part,
+        &strength,
+        main_cuts,
+        force,
+        axis,
+        warn_sf,
+        &mut warnings,
+    );
+
     let peak = Peak::of(&cuts, &layers);
+    let mut assumptions = vec![
+        "Euler-Bernoulli beam theory without sharp-corner stress concentration factors".to_string(),
+        "fixed-free cantilever boundary conditions at support_point_mm".to_string(),
+    ];
+    if !part.is_payload {
+        assumptions.push(format!(
+            "linear elastic FDM material with {:.0}% infill strength/stiffness derating ({:.0}% of solid)",
+            infill(part) * 100.0,
+            strength.fill_factor * 100.0
+        ));
+    } else {
+        assumptions.push("linear elastic solid bulk material properties".to_string());
+    }
+
     let mut report = StressReport {
         part: part.name.clone(),
         material: part.material.name.clone(),
@@ -176,17 +244,27 @@ pub fn analyze_stress(assembly: &Assembly, load: &LoadCase) -> Result<StressAnal
         load_point_mm: loaded.center.to_array().map(single),
         support_point_mm: support.region.center.to_array().map(single),
         layer_normal: layer_normal.to_array().map(single),
+        method: STRESS_METHOD.to_string(),
+        confidence,
+        assumptions,
+        support_source: support.source,
+        load_source,
         max_stress_mpa: single(peak.stress),
         max_layer_peel_mpa: single(peak.layer_peel),
+        max_layer_shear_mpa: single(peak.layer_shear),
         effective_yield_mpa: strength.in_plane,
         effective_layer_yield_mpa: strength.across_layers,
         safety_factor: safety_factor(strength.in_plane, peak.stress),
-        layer_safety_factor: safety_factor(strength.across_layers, peak.layer_peel),
+        layer_safety_factor: safety_factor(strength.across_layers, peak.layer_equiv),
+        max_deflection_mm,
+        buckling_load_n,
+        buckling_safety_factor,
+        min_safety_factor: load.min_safety_factor,
         critical_point_mm: peak.point.to_array().map(single),
         warnings,
         summary: String::new(),
     };
-    add_strength_warnings(&mut report, &strength);
+    add_strength_warnings(&mut report, &strength, warn_sf);
     report.summary = summarize(&report, &strength);
     Ok(StressAnalysis {
         report,
@@ -367,9 +445,9 @@ fn eval_vertex_severity(
     let world_point = DVec3::new(f64::from(w.x), f64::from(w.y), f64::from(w.z));
     let used = cuts.iter().map(|cuts| {
         let stress = cuts.stress_at(triangle, world_point, world_outward);
-        let peel = stress.normal.max(0.0) * layers.peel_share(cuts);
+        let layer_equiv = layers.equivalent_stress(cuts, stress);
         let in_plane = stress.von_mises() / f64::from(strength.in_plane);
-        in_plane.max(peel / f64::from(strength.across_layers))
+        in_plane.max(layer_equiv / f64::from(strength.across_layers))
     });
     used.fold(0.0, f64::max).clamp(0.0, 1.0) as f32
 }
@@ -430,6 +508,7 @@ struct Support {
     region: Region,
     /// World axis and side (`true` for the highest) of the face that is held; `None` for a joint.
     face: Option<(usize, bool)>,
+    source: String,
 }
 
 fn find_support(
@@ -439,45 +518,90 @@ fn find_support(
     surface: &Surface,
     mesh: &MeshData,
 ) -> Support {
-    let (axis, highest) = match mode {
+    let (axis, highest, source) = match mode {
         SupportMode::Auto => {
-            if let Some(anchor) = joint_anchor(assembly, &part.name) {
+            if let Some(joint) = holding_joint(assembly, part) {
+                let source = if joint.kind == JointKind::Fixed {
+                    format!("fixed_joint:{}", joint.name)
+                } else {
+                    format!("joint:{}", joint.name)
+                };
                 return Support {
-                    region: Region::around(surface, mesh, anchor).0,
+                    region: Region::around(surface, mesh, double(joint.anchor)).0,
                     face: None,
+                    source,
                 };
             }
-            (2, false)
+            (2, false, "bed_contact".to_string())
         }
-        SupportMode::BedContact | SupportMode::MinZ => (2, false),
-        SupportMode::MaxZ => (2, true),
-        SupportMode::MinX => (0, false),
-        SupportMode::MaxX => (0, true),
-        SupportMode::MinY => (1, false),
-        SupportMode::MaxY => (1, true),
+        SupportMode::BedContact => (2, false, "bed_contact".to_string()),
+        SupportMode::MinZ => (2, false, "face:min_z".to_string()),
+        SupportMode::MaxZ => (2, true, "face:max_z".to_string()),
+        SupportMode::MinX => (0, false, "face:min_x".to_string()),
+        SupportMode::MaxX => (0, true, "face:max_x".to_string()),
+        SupportMode::MinY => (1, false, "face:min_y".to_string()),
+        SupportMode::MaxY => (1, true, "face:max_y".to_string()),
     };
     Support {
         region: Region::face(surface, axis, highest),
         face: Some((axis, highest)),
+        source,
     }
 }
 
-/// Anchor of the joint that holds the part, preferring a rigid one.
-fn joint_anchor(assembly: &Assembly, part: &str) -> Option<DVec3> {
-    let holding = assembly.joints.iter().filter(|joint| {
-        let couples = matches!(joint.kind, JointKind::Gear | JointKind::RackAndPinion);
-        joint.child == part && !couples && double(joint.anchor).is_finite()
-    });
-    holding
-        .min_by_key(|joint| joint.kind != JointKind::Fixed)
-        .map(|joint| double(joint.anchor))
+/// Joint that holds `part` in `SupportMode::Auto`, preferring rigid (`Fixed`) attachments and
+/// skipping couplings (`Gear`, `RackAndPinion`).
+///
+/// A `fixed: true` part is only anchored to a `Fixed` joint where it is the child; otherwise it
+/// supports on its bed/mounting face. A movable part checks joints where it is the child first,
+/// then joints where it is the parent attached to a `fixed: true` child.
+fn holding_joint<'a>(assembly: &'a Assembly, part: &Part) -> Option<&'a JointDef> {
+    let mut best: Option<(u8, &'a JointDef)> = None;
+    for joint in &assembly.joints {
+        if matches!(joint.kind, JointKind::Gear | JointKind::RackAndPinion)
+            || !double(joint.anchor).is_finite()
+        {
+            continue;
+        }
+        let is_fixed_joint = joint.kind == JointKind::Fixed;
+        let other_is_fixed = |name: &str| {
+            name == "ground"
+                || assembly
+                    .part_by_name(name)
+                    .is_some_and(|other| other.fixed)
+        };
+        let priority = if joint.child == part.name && is_fixed_joint {
+            Some(0)
+        } else if !part.fixed
+            && joint.parent == part.name
+            && is_fixed_joint
+            && other_is_fixed(&joint.child)
+        {
+            Some(1)
+        } else if !part.fixed && joint.child == part.name {
+            Some(2)
+        } else if !part.fixed && joint.parent == part.name && other_is_fixed(&joint.child) {
+            Some(3)
+        } else {
+            None
+        };
+        if let Some(p) = priority
+            && best.is_none_or(|(best_p, _)| p < best_p)
+        {
+            best = Some((p, joint));
+        }
+    }
+    best.map(|(_, joint)| joint)
 }
 
 /// Where a load without a point acts: on the end of the part opposite the face that is held. On a
 /// jointed part, that is the end where the force has the longest lever.
-fn opposite_end(surface: &Surface, support: &Support, force: DVec3) -> Region {
+fn opposite_end(surface: &Surface, support: &Support, force: DVec3) -> (Region, String) {
     if let Some((axis, highest)) = support.face {
-        return Region::face(surface, axis, !highest);
+        return (
+            Region::face(surface, axis, !highest),
+            "opposite_face".to_string(),
+        );
     }
     let direction = force.normalize();
     let center = support.region.center;
@@ -496,7 +620,10 @@ fn opposite_end(surface: &Surface, support: &Support, force: DVec3) -> Region {
             }
         }
     }
-    Region::face(surface, best.1, best.2)
+    (
+        Region::face(surface, best.1, best.2),
+        "longest_lever_face".to_string(),
+    )
 }
 
 /// Direction from the support to the load, or along the part when they coincide.
@@ -605,6 +732,120 @@ impl Layers {
             0.0
         }
     }
+
+    /// Share of section shear acting directly along the print-layer plane (1 on layer-parallel
+    /// cuts, 0 otherwise).
+    fn layer_shear_share(&self, cuts: &Cuts) -> f64 {
+        if cuts.frame.normal.dot(self.normal).abs() >= SAME_DIRECTION_COS {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Combined equivalent interlayer stress (MPa) at a point: tension pulling layers apart
+    /// combined with interlayer shear via von Mises equivalence.
+    fn equivalent_stress(&self, cuts: &Cuts, stress: section::Stress) -> f64 {
+        let peel = stress.normal.max(0.0) * self.peel_share(cuts);
+        let shear = stress.shear * self.layer_shear_share(cuts);
+        peel.hypot(3.0_f64.sqrt() * shear)
+    }
+}
+
+/// Estimates cantilever deflection along the load direction via Clapeyron's theorem and critical
+/// Euler buckling load under axial compression using `Material::youngs_modulus_mpa`.
+fn elastic_checks(
+    part: &Part,
+    strength: &Strength,
+    main_cuts: Option<&Cuts>,
+    force: DVec3,
+    axis: DVec3,
+    warn_sf: f32,
+    warnings: &mut Vec<String>,
+) -> (Option<f32>, Option<f32>, Option<f32>) {
+    let e_eff = f64::from(part.material.youngs_modulus_mpa) * f64::from(strength.fill_factor);
+    let Some(cuts) = main_cuts.filter(|c| c.sections.len() >= 2 && e_eff.is_finite() && e_eff > 0.0)
+    else {
+        return (None, None, None);
+    };
+    let force_mag = force.length();
+    if !(force_mag.is_finite() && force_mag > 0.0) {
+        return (None, None, None);
+    }
+    let g_eff = e_eff / (2.0 * (1.0 + POISSON_RATIO));
+    let span_mm = (cuts.upper_bound - cuts.lower_bound).max(0.0);
+
+    let energy_rate = |s: &section::Section| -> f64 {
+        let bend = s.bend_energy_factor / e_eff;
+        let axial = (s.axial_force * s.axial_force) / (e_eff * s.area);
+        let shear = 1.2 * (s.shear_force * s.shear_force) / (g_eff * s.area);
+        let torsion = if s.polar_moment > 1.0e-12 {
+            (s.torque * s.torque) / (g_eff * s.polar_moment)
+        } else {
+            0.0
+        };
+        bend + axial + shear + torsion
+    };
+
+    let sections = &cuts.sections;
+    let mut total_u2 = 0.0;
+    for pair in sections.windows(2) {
+        let dh = (pair[1].height - pair[0].height).max(0.0);
+        total_u2 += 0.5 * (energy_rate(&pair[0]) + energy_rate(&pair[1])) * dh;
+    }
+    let low_ext = (sections[0].height - cuts.lower_bound).max(0.0);
+    let high_ext = (cuts.upper_bound - sections[sections.len() - 1].height).max(0.0);
+    total_u2 += low_ext * energy_rate(&sections[0]);
+    total_u2 += high_ext * energy_rate(&sections[sections.len() - 1]);
+
+    let delta = total_u2 / force_mag;
+    let max_deflection_mm = (delta.is_finite() && delta >= 0.0).then(|| single(delta));
+    if let Some(d) = max_deflection_mm
+        && span_mm > 1.0
+        && f64::from(d) > 0.05 * span_mm
+        && d > 0.5
+    {
+        warnings.push(format!(
+            "estimated deflection of '{}' is {d:.2} mm ({:.1}% of the {span_mm:.1} mm span); \
+             small-deflection beam theory loses accuracy and the part may flex excessively",
+            part.name,
+            100.0 * f64::from(d) / span_mm
+        ));
+    }
+
+    let f_comp = -force.dot(axis);
+    let (buckling_load_n, buckling_safety_factor) = if span_mm > 1.0 && f_comp > 1.0e-3 * force_mag
+    {
+        let i_min = sections
+            .iter()
+            .map(|s| s.i_min)
+            .fold(f64::INFINITY, f64::min);
+        let l_eff = 2.0 * span_mm;
+        let p_cr = std::f64::consts::PI * std::f64::consts::PI * e_eff * i_min / (l_eff * l_eff);
+        if p_cr.is_finite() && p_cr > 0.0 {
+            let p_cr_f32 = single(p_cr);
+            let b_sf = safety_factor(p_cr_f32, f_comp);
+            if b_sf < warn_sf {
+                let risk = if b_sf < 1.0 {
+                    "is expected to buckle"
+                } else {
+                    "has low buckling margin"
+                };
+                warnings.push(format!(
+                    "'{}' {risk} under {:.1} N axial compression (cantilever Euler critical load \
+                     {p_cr_f32:.1} N, buckling safety factor {b_sf:.2})",
+                    part.name, f_comp
+                ));
+            }
+            (Some(p_cr_f32), Some(b_sf))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    (max_deflection_mm, buckling_load_n, buckling_safety_factor)
 }
 
 /// Highest stresses found on any cross-section.
@@ -612,6 +853,8 @@ struct Peak {
     stress: f64,
     point: DVec3,
     layer_peel: f64,
+    layer_shear: f64,
+    layer_equiv: f64,
 }
 
 impl Peak {
@@ -620,23 +863,35 @@ impl Peak {
             stress: 0.0,
             point: cuts[0].frame.to_world(cuts[0].sections[0].peak.0, 0.0),
             layer_peel: 0.0,
+            layer_shear: 0.0,
+            layer_equiv: 0.0,
         };
         for cuts in cuts {
+            let peel_share = layers.peel_share(cuts);
+            let shear_share = layers.layer_shear_share(cuts);
             for section in &cuts.sections {
                 let (point, stress) = section.peak;
                 if stress.von_mises() > peak.stress {
                     peak.stress = stress.von_mises();
                     peak.point = cuts.frame.to_world(point, section.height);
                 }
-                let layer_peel = section.highest_tension() * layers.peel_share(cuts);
+                let layer_peel = section.highest_tension() * peel_share;
+                let layer_shear = section.max_shear * shear_share;
+                let layer_equiv = if shear_share > 0.5 {
+                    section.max_tensile_von_mises
+                } else {
+                    layer_peel
+                };
                 peak.layer_peel = peak.layer_peel.max(layer_peel);
+                peak.layer_shear = peak.layer_shear.max(layer_shear);
+                peak.layer_equiv = peak.layer_equiv.max(layer_equiv);
             }
         }
         peak
     }
 }
 
-fn add_strength_warnings(report: &mut StressReport, strength: &Strength) {
+fn add_strength_warnings(report: &mut StressReport, strength: &Strength, warn_sf: f32) {
     let [x, y, z] = report.critical_point_mm;
     let place = format!("near ({x:.1}, {y:.1}, {z:.1})");
     let remedy = if strength.fill_factor < 1.0 {
@@ -650,26 +905,36 @@ fn add_strength_warnings(report: &mut StressReport, strength: &Strength) {
              (safety factor {:.2}); {remedy}",
             report.part, report.max_stress_mpa, report.effective_yield_mpa, report.safety_factor
         ));
-    } else if report.safety_factor < MIN_SAFETY_FACTOR {
+    } else if report.safety_factor < warn_sf {
         report.warnings.push(format!(
-            "'{}' has a safety factor of only {:.2} {place}; {remedy}",
+            "'{}' has a safety factor of only {:.2} {place} (target {warn_sf:.2}); {remedy}",
             report.part, report.safety_factor
         ));
     }
-    if strength.is_layered() && report.layer_safety_factor < MIN_SAFETY_FACTOR {
+    if strength.is_layered() && report.layer_safety_factor < warn_sf {
         let risk = if report.layer_safety_factor < 1.0 {
             "is expected to split"
         } else {
             "may split"
         };
+        let shear_dominated = report.max_layer_shear_mpa > 0.01
+            && 3.0_f32.sqrt() * report.max_layer_shear_mpa > report.max_layer_peel_mpa;
+        let driver = if shear_dominated {
+            format!(
+                "{:.1} MPa interlayer shear (and {:.1} MPa peel) acts across the print layers",
+                report.max_layer_shear_mpa, report.max_layer_peel_mpa
+            )
+        } else {
+            format!(
+                "{:.1} MPa pulls the print layers apart",
+                report.max_layer_peel_mpa
+            )
+        };
         report.warnings.push(format!(
-            "'{}' {risk} between its layers (delamination): {:.1} MPa pulls the print layers \
-             apart, which hold {:.1} MPa (layer safety factor {:.2}); re-orient the print so that \
-             bending runs along the print layers rather than across them",
-            report.part,
-            report.max_layer_peel_mpa,
-            report.effective_layer_yield_mpa,
-            report.layer_safety_factor
+            "'{}' {risk} between its layers (delamination): {driver}, which hold {:.1} MPa \
+             (layer safety factor {:.2}); re-orient the print so that loads run along the print \
+             layers rather than across them",
+            report.part, report.effective_layer_yield_mpa, report.layer_safety_factor
         ));
     }
 }
@@ -685,9 +950,15 @@ fn summarize(report: &StressReport, strength: &Strength) -> String {
     } else {
         String::new()
     };
+    let shear_part = if report.max_layer_shear_mpa > 0.01 {
+        format!(", layer shear {:.2} MPa", report.max_layer_shear_mpa)
+    } else {
+        String::new()
+    };
     format!(
         "'{}' ({}{fill}) under {:.1} N: peak stress {:.2} of {:.1} MPa near ({x:.1}, {y:.1}, \
-         {z:.1}), safety factor {:.1}; tension across layers {:.2} of {:.1} MPa, safety factor {:.1}",
+         {z:.1}), safety factor {:.1}; tension across layers {:.2} of {:.1} MPa{shear_part}, \
+         safety factor {:.1}",
         report.part,
         report.material,
         double(report.force_n).length(),

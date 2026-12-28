@@ -282,15 +282,35 @@ impl AnvilApp {
                     });
                     ui.end_row();
                 }
+
+                if let Some(min_sf) = self.stress_min_safety_factor {
+                    ui.label(RichText::new("Min SF").color(TEXT_SECONDARY));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{min_sf:.2}"))
+                                .small()
+                                .monospace()
+                                .color(TEXT_SECONDARY),
+                        );
+                        if ui
+                            .small_button("Default")
+                            .on_hover_text("Clear custom safety factor threshold (default 1.5)")
+                            .clicked()
+                        {
+                            self.stress_min_safety_factor = None;
+                        }
+                    });
+                    ui.end_row();
+                }
             });
     }
 }
 
 fn draw_stress_report(ui: &mut egui::Ui, report: &StressReport) {
     let [x, y, z] = report.critical_point_mm;
-    let color = |sf| match Safety::of(sf) {
+    let color = |safety| match safety {
         Safety::Safe => GREEN,
-        Safety::Marginal => AMBER,
+        Safety::Marginal | Safety::Unreliable => AMBER,
         Safety::Failing => RED,
     };
 
@@ -298,19 +318,28 @@ fn draw_stress_report(ui: &mut egui::Ui, report: &StressReport) {
         .num_columns(2)
         .spacing([10.0, 4.0])
         .show(ui, |ui| {
+            ui.label(RichText::new("Verdict").small().color(TEXT_SECONDARY));
+            let overall = Safety::of_report(report);
+            ui.label(
+                RichText::new(overall.badge())
+                    .strong()
+                    .color(color(overall)),
+            );
+            ui.end_row();
+
             ui.label(RichText::new("Safety factor").small().color(TEXT_SECONDARY));
             ui.label(
                 RichText::new(format_safety_factor(report.safety_factor))
                     .strong()
-                    .color(color(report.safety_factor)),
+                    .color(color(Safety::of_factor(report.safety_factor, report))),
             );
             ui.end_row();
 
-            ui.label(RichText::new("Layer SF (Z)").small().color(TEXT_SECONDARY));
+            ui.label(RichText::new("Layer SF").small().color(TEXT_SECONDARY));
             ui.label(
                 RichText::new(format_safety_factor(report.layer_safety_factor))
                     .strong()
-                    .color(color(report.layer_safety_factor)),
+                    .color(color(Safety::of_factor(report.layer_safety_factor, report))),
             );
             ui.end_row();
 
@@ -333,6 +362,36 @@ fn draw_stress_report(ui: &mut egui::Ui, report: &StressReport) {
                 .small(),
             );
             ui.end_row();
+
+            if report.max_layer_shear_mpa > 0.01 {
+                ui.label(RichText::new("Layer shear").small().color(TEXT_SECONDARY));
+                ui.label(
+                    RichText::new(format!("{:.2} MPa", report.max_layer_shear_mpa)).small(),
+                );
+                ui.end_row();
+            }
+
+            if let Some(deflection) = report.max_deflection_mm {
+                ui.label(RichText::new("Deflection").small().color(TEXT_SECONDARY));
+                ui.label(RichText::new(format!("{deflection:.2} mm")).small());
+                ui.end_row();
+            }
+
+            if let (Some(p_cr), Some(sf)) = (report.buckling_load_n, report.buckling_safety_factor) {
+                ui.label(RichText::new("Buckling").small().color(TEXT_SECONDARY));
+                ui.label(
+                    RichText::new(format!("{p_cr:.1} N (SF {})", format_safety_factor(sf)))
+                        .small()
+                        .color(color(Safety::of_factor(sf, report))),
+                );
+                ui.end_row();
+            }
+
+            if !report.support_source.is_empty() {
+                ui.label(RichText::new("Support").small().color(TEXT_SECONDARY));
+                ui.label(RichText::new(&report.support_source).small().monospace());
+                ui.end_row();
+            }
 
             ui.label(RichText::new("Critical point").small().color(TEXT_SECONDARY));
             ui.label(

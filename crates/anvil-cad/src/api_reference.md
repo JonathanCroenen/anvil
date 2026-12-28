@@ -395,17 +395,18 @@ rotates the camera to the best viewing angle for the step, and optional
 choreographs relative rotations/positions of multiple parts (e.g. angling a hinge into a slot or
 laying a housing flat to expose the back).
 
-`.stress(name, { part, force_n, point_mm?, support?, layer_normal?, resolution?, description?, ghost_parts?, hide_parts?, params? })`
+`.stress(name, { part, force_n, point_mm?, support?, layer_normal?, resolution?, min_safety_factor?, description?, ghost_parts?, hide_parts?, params? })`
 declares a curated structural stress load case for the Stress view and MCP `analyze_stress({ stress_name })`
 and returns the assembly for chaining. `force_n` is a non-zero `[fx, fy, fz]` vector in Newtons,
 optional `point_mm` overrides the load point in world mm, `support` defaults to `"auto"`
 (`"bed_contact"`, `"min_x"`, `"max_x"`, `"min_y"`, `"max_y"`, `"min_z"`, `"max_z"`), optional
 `layer_normal: [x, y, z]` overrides the part's `print_up` FDM layer-stack normal in world
-coordinates, optional `ghost_parts` / `hide_parts` make surrounding parts translucent or hidden so
-internal stress hotspots stay visible, and optional `params: { name: value }` stages the assembly
-in the loaded pose automatically when this stress case is evaluated. `resolution` trades speed for
-detail: `"fast"` (quick coarse check), `"standard"` (default) or `"fine"` (dense cross-sections and
-a fine heatmap mesh).
+coordinates, optional `min_safety_factor` (`> 0`) sets the target safety factor for advisories
+and verdict badges (defaults to `1.5`), optional `ghost_parts` / `hide_parts` make surrounding
+parts translucent or hidden so internal stress hotspots stay visible, and optional
+`params: { name: value }` stages the assembly in the loaded pose automatically when this stress
+case is evaluated. `resolution` trades speed for detail: `"fast"` (quick coarse check),
+`"standard"` (default) or `"fine"` (dense cross-sections and a fine heatmap mesh).
 
 ### Camera views
 

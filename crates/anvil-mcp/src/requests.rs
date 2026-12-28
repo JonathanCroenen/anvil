@@ -218,6 +218,9 @@ pub struct AnalyzeStressRequest {
     /// Direction `[x, y, z]` in world coordinates in which the FDM layers of the part are stacked,
     /// for the layer-line check. Defaults to the part's `print_up`, which is +Z unless declared.
     pub layer_normal: Option<[f32; 3]>,
+    /// Minimum target safety factor (must be > 0, default 1.5). Values below this trigger a
+    /// warning and mark the verdict as marginal/failing.
+    pub min_safety_factor: Option<f32>,
     /// Solver and display mesh resolution: `fast`, `standard` (default), or `fine`.
     pub resolution: Option<StressResolution>,
     /// Optional parts to render translucent in the stress heatmap PNG and live GUI Stress view so

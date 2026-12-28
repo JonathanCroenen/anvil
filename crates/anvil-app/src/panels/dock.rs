@@ -575,9 +575,14 @@ impl AnvilApp {
                     }
                     ui.add_space(6.0);
 
-                    let (sf_fg, sf_bg) = safety_colors(report.safety_factor);
-                    let (lsf_fg, lsf_bg) = safety_colors(report.layer_safety_factor);
-                    ui.horizontal(|ui| {
+                    let overall = Safety::of_report(report);
+                    let (ov_fg, ov_bg) = safety_colors(overall);
+                    let (sf_fg, sf_bg) =
+                        safety_colors(Safety::of_factor(report.safety_factor, report));
+                    let (lsf_fg, lsf_bg) =
+                        safety_colors(Safety::of_factor(report.layer_safety_factor, report));
+                    ui.horizontal_wrapped(|ui| {
+                        status_pill(ui, overall.badge(), ov_fg, ov_bg);
                         status_pill(
                             ui,
                             &format!("SF {}", format_safety_factor(report.safety_factor)),
@@ -593,19 +598,35 @@ impl AnvilApp {
                             lsf_fg,
                             lsf_bg,
                         );
+                        if let Some(bsf) = report.buckling_safety_factor {
+                            let (b_fg, b_bg) = safety_colors(Safety::of_factor(bsf, report));
+                            status_pill(
+                                ui,
+                                &format!("Buckling SF {}", format_safety_factor(bsf)),
+                                b_fg,
+                                b_bg,
+                            );
+                        }
                     });
                     ui.add_space(4.0);
+                    let mut detail = format!(
+                        "Peak {:.1} / {:.1} MPa  ·  Layer {:.1} / {:.1} MPa",
+                        report.max_stress_mpa,
+                        report.effective_yield_mpa,
+                        report.max_layer_peel_mpa,
+                        report.effective_layer_yield_mpa
+                    );
+                    if report.max_layer_shear_mpa > 0.01 {
+                        detail.push_str(&format!("  ·  Shear {:.1} MPa", report.max_layer_shear_mpa));
+                    }
+                    if let Some(d) = report.max_deflection_mm {
+                        detail.push_str(&format!("  ·  Defl {d:.2} mm"));
+                    }
                     ui.label(
-                        RichText::new(format!(
-                            "Peak {:.1} / {:.1} MPa  ·  Layer {:.1} / {:.1} MPa",
-                            report.max_stress_mpa,
-                            report.effective_yield_mpa,
-                            report.max_layer_peel_mpa,
-                            report.effective_layer_yield_mpa
-                        ))
-                        .size(11.0)
-                        .monospace()
-                        .color(TEXT_SECONDARY),
+                        RichText::new(detail)
+                            .size(11.0)
+                            .monospace()
+                            .color(TEXT_SECONDARY),
                     );
                     ui.add_space(6.0);
                     draw_colorbar(ui, 250.0);
@@ -815,10 +836,10 @@ fn amber_pill_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     )
 }
 
-fn safety_colors(sf: f32) -> (Color32, Color32) {
-    match Safety::of(sf) {
+fn safety_colors(safety: Safety) -> (Color32, Color32) {
+    match safety {
         Safety::Safe => (GREEN, GREEN_SURFACE),
-        Safety::Marginal => (AMBER, AMBER_SURFACE),
+        Safety::Marginal | Safety::Unreliable => (AMBER, AMBER_SURFACE),
         Safety::Failing => (RED, RED_SURFACE),
     }
 }

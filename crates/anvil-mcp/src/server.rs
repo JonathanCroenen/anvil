@@ -1307,13 +1307,17 @@ impl AnvilMcpServer {
 
     /// Estimates structural bending/shear and FDM layer-line stress under a static load.
     #[tool(
-        description = "Estimate structural von Mises stress and FDM Z-layer delamination risk on \
-                       one part under a static force vector (in Newtons). Pass the `stress_name` \
-                       of a script `.stress()` case, or `part` and `force_n` for a load of your \
-                       own; without any of these the first case is used. Fields given next to \
-                       `stress_name` replace those of the case; another `part` also drops the \
-                       case's `point_mm` and `layer_normal`. Reports peak MPa, XY and \
-                       layer-line safety factors (for layers stacked along `layer_normal`), \
+        description = "Estimate static structural bending/shear stress, FDM layer peel and \
+                       interlayer shear, tip deflection, and Euler buckling on one part under a \
+                       force vector (in Newtons). Pass the `stress_name` of a script `.stress()` \
+                       case, or `part` and `force_n` for a load of your own; without any of these \
+                       the first case is used. Fields given next to `stress_name` replace those \
+                       of the case; another `part` also drops the case's `point_mm` and \
+                       `layer_normal`. Reports `method`, `confidence` (`approximate` or `low` \
+                       when beam-theory caveats apply), `assumptions`, `support_source`, \
+                       `load_source`, peak MPa, `max_layer_shear_mpa`, `max_deflection_mm`, \
+                       optional `buckling_load_n` / `buckling_safety_factor`, XY and layer-line \
+                       safety factors (checked against `min_safety_factor`, default 1.5), \
                        critical 3D point and warnings, and attaches a 2-view FEA stress heatmap \
                        PNG that marks the load, the support and the critical point.",
         annotations(
@@ -1819,6 +1823,10 @@ impl StressSetup {
         assembly: &Assembly,
     ) -> Result<Self> {
         let layer_normal = request.layer_normal.map(layer_normal).transpose()?;
+        let min_safety_factor = request
+            .min_safety_factor
+            .map(|sf| positive("min_safety_factor", sf))
+            .transpose()?;
         let changes_load = request.part.is_some()
             || request.force_n.is_some()
             || request.point_mm.is_some()
@@ -1845,6 +1853,7 @@ impl StressSetup {
             support: request.support.unwrap_or(base.support),
             layer_normal: layer_normal.or(base.layer_normal),
             resolution: request.resolution.unwrap_or(base.resolution),
+            min_safety_factor: min_safety_factor.or(base.min_safety_factor),
         };
         // A case that runs as declared is labeled with its name alone. The label of any other load
         // describes that load.

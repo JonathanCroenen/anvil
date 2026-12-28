@@ -443,6 +443,9 @@ pub struct StressArgs {
     /// Solver & heatmap display mesh resolution (`fast`, `standard`, or `fine`).
     #[arg(long, value_enum)]
     pub resolution: Option<CliStressResolution>,
+    /// Minimum target safety factor (must be > 0, default 1.5).
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_positive)]
+    pub min_sf: Option<f32>,
     /// Render the assembly to this PNG file, with the part colored by stress.
     #[arg(long, value_name = "HEATMAP.png")]
     pub out: Option<PathBuf>,
@@ -899,6 +902,9 @@ pub fn run_stress(args: &StressArgs) -> Result<StressOutput> {
         if let Some(resolution) = args.resolution {
             load.resolution = resolution.into();
         }
+        if let Some(min_sf) = args.min_sf {
+            load.min_safety_factor = Some(min_sf);
+        }
         (load, case.ghost_parts, case.hide_parts)
     } else {
         let part = args
@@ -917,6 +923,7 @@ pub fn run_stress(args: &StressArgs) -> Result<StressOutput> {
             resolution: args
                 .resolution
                 .map_or(StressResolution::Standard, Into::into),
+            min_safety_factor: args.min_sf,
         };
         (load, Vec::new(), Vec::new())
     };
@@ -1013,12 +1020,7 @@ pub fn run_guide(args: &GuideArgs) -> Result<BuildGuide> {
 pub fn format_stress_report(report: &StressReport) -> String {
     let point = |[x, y, z]: [f32; 3]| format!("({x:.1}, {y:.1}, {z:.1})");
     let mut out = String::new();
-    let weakest = report.safety_factor.min(report.layer_safety_factor);
-    let badge = match Safety::of(weakest) {
-        Safety::Safe => "SAFE",
-        Safety::Marginal => "MARGINAL",
-        Safety::Failing => "FAILS",
-    };
+    let badge = Safety::of_report(report).badge();
     let _ = writeln!(
         out,
         "[{badge}] `{}` ({}, {:.0}% infill) under {} N",
@@ -1033,6 +1035,13 @@ pub fn format_stress_report(report: &StressReport) -> String {
         point(report.load_point_mm),
         point(report.support_point_mm)
     );
+    if !report.support_source.is_empty() || !report.load_source.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Support: {} | Load source: {}",
+            report.support_source, report.load_source
+        );
+    }
     for (name, stress, strength, factor) in [
         (
             "Peak von Mises stress",
@@ -1053,6 +1062,23 @@ pub fn format_stress_report(report: &StressReport) -> String {
             format_safety_factor(factor)
         );
     }
+    if report.max_layer_shear_mpa > 0.01 {
+        let _ = writeln!(
+            out,
+            "  Peak layer shear: {:.2} MPa",
+            report.max_layer_shear_mpa
+        );
+    }
+    if let Some(deflection) = report.max_deflection_mm {
+        let _ = writeln!(out, "  Estimated deflection: {deflection:.2} mm");
+    }
+    if let (Some(load_n), Some(sf)) = (report.buckling_load_n, report.buckling_safety_factor) {
+        let _ = writeln!(
+            out,
+            "  Euler buckling: {load_n:.1} N, safety factor {}",
+            format_safety_factor(sf)
+        );
+    }
     let _ = writeln!(
         out,
         "  Critical point: {} mm",
@@ -1061,6 +1087,9 @@ pub fn format_stress_report(report: &StressReport) -> String {
     if !Vec3::from(report.layer_normal).abs_diff_eq(Vec3::Z, 1e-4) {
         let [x, y, z] = report.layer_normal;
         let _ = writeln!(out, "  Layers stacked along ({x:.2}, {y:.2}, {z:.2})");
+    }
+    if report.confidence == anvil_core::StressConfidence::Low {
+        let _ = writeln!(out, "  Confidence: low ({})", report.method);
     }
     if !report.warnings.is_empty() {
         let _ = writeln!(out, "Warnings ({}):", report.warnings.len());
@@ -2439,6 +2468,38 @@ mod tests {
         assert!(!text(2.0, 2.0, &[]).contains("Warnings"));
         let warned = text(2.0, 0.9, &["may split", "too thin"]);
         assert!(warned.ends_with("Warnings (2):\n  ! may split\n  ! too thin\n"), "{warned}");
+
+        let unreliable = format_stress_report(&StressReport {
+            confidence: anvil_core::StressConfidence::Low,
+            safety_factor: 5.0,
+            layer_safety_factor: 5.0,
+            ..report.clone()
+        });
+        assert!(unreliable.starts_with("[UNRELIABLE]"), "{unreliable}");
+        assert!(unreliable.contains("Confidence: low"), "{unreliable}");
+
+        let custom_sf = run_stress(
+            &stress_args(&[
+                &write_beam(&dir),
+                "--part",
+                "beam",
+                "--force",
+                "0,0,-5",
+                "--support",
+                "min_x",
+                "--min-sf",
+                "50",
+            ])
+            .unwrap(),
+        )
+        .unwrap()
+        .report;
+        assert_eq!(custom_sf.min_safety_factor, Some(50.0));
+        assert!(
+            format_stress_report(&custom_sf).starts_with("[MARGINAL]"),
+            "{}",
+            format_stress_report(&custom_sf)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -32,6 +32,7 @@ fn load(part: &str, force_n: [f32; 3], support: SupportMode) -> LoadCase {
         support,
         layer_normal: None,
         resolution: Default::default(),
+        min_safety_factor: None,
     }
 }
 
@@ -63,8 +64,11 @@ fn check_sound(analysis: &StressAnalysis, triangles: usize) {
     let json = serde_json::to_string(report).unwrap();
     assert!(!json.contains("null"), "{json}");
     assert!(report.safety_factor <= 999.0 && report.layer_safety_factor <= 999.0);
-    let worst = (report.max_stress_mpa / report.effective_yield_mpa)
-        .max(report.max_layer_peel_mpa / report.effective_layer_yield_mpa);
+    let layer_worst = report
+        .max_layer_peel_mpa
+        .hypot(3.0_f32.sqrt() * report.max_layer_shear_mpa)
+        / report.effective_layer_yield_mpa;
+    let worst = (report.max_stress_mpa / report.effective_yield_mpa).max(layer_worst);
     let hottest = analysis
         .severity_per_triangle
         .iter()
@@ -1044,4 +1048,225 @@ fn print_up_rotates_with_initial_pose() {
         flat_report.layer_safety_factor,
         1e-3,
     );
+}
+
+#[test]
+fn multi_member_frame_and_disconnected_shells_lower_confidence() {
+    // Two-legged portal frame (two 6 x 10 mm legs separated by a 28 mm air gap, joined by a top
+    // bar) splits cross-sections across most of the load-to-support span.
+    let frame = grid_solid(
+        &[0.0, 6.0, 34.0, 40.0],
+        &[0.0, 10.0],
+        &steps(0.0, 50.0, 20),
+        |i, _, k| i != 1 || k >= 18,
+    );
+    let report = analyze(
+        part("frame", frame),
+        load("frame", [10.0, 0.0, 0.0], SupportMode::MinZ),
+    )
+    .report;
+    assert_eq!(report.confidence, StressConfidence::Low, "{report:?}");
+    assert!(
+        report.warnings.iter().any(|w| w.contains("multiple load-bearing members")),
+        "{:?}",
+        report.warnings
+    );
+
+    // A hollow tube stays a single monolithic cross-section (1 outer loop + 1 cavity) => Approximate.
+    let tube = grid_solid(
+        &[-5.0, -4.0, 4.0, 5.0],
+        &[-5.0, -4.0, 4.0, 5.0],
+        &[0.0, 98.0, 100.0],
+        |i, j, k| k == 1 || i != 1 || j != 1,
+    );
+    let tube_report = analyze(
+        part("tube", tube),
+        load("tube", [10.0, 0.0, 0.0], SupportMode::MinZ),
+    )
+    .report;
+    assert_eq!(tube_report.confidence, StressConfidence::Approximate, "{tube_report:?}");
+
+    // Disconnected shells between load and support set Low confidence and warn explicitly.
+    let mut disconnected = box_mesh([-5.0, -5.0, 0.0], [5.0, 5.0, 20.0]);
+    let upper = box_mesh([-5.0, -5.0, 30.0], [5.0, 5.0, 50.0]);
+    let base = disconnected.positions.len() as u32;
+    disconnected.positions.extend(upper.positions);
+    disconnected
+        .indices
+        .extend(upper.indices.iter().map(|t| t.map(|v| v + base)));
+    let disc_report = analyze(
+        part("disc", disconnected),
+        load("disc", [10.0, 0.0, 0.0], SupportMode::MinZ),
+    )
+    .report;
+    assert_eq!(disc_report.confidence, StressConfidence::Low);
+    assert!(
+        disc_report.warnings.iter().any(|w| w.contains("disconnected mesh shells")),
+        "{:?}",
+        disc_report.warnings
+    );
+}
+
+#[test]
+fn interlayer_shear_is_captured_on_short_vertical_peg() {
+    // 10 x 10 x 6 mm vertical peg printed along Z, loaded in strong horizontal shear near its root.
+    let peg = part("peg", box_mesh([-5.0, -5.0, 0.0], [5.0, 5.0, 6.0]));
+    let report = analyze(
+        peg,
+        at([0.0, 0.0, 2.0], load("peg", [800.0, 0.0, 0.0], SupportMode::MinZ)),
+    )
+    .report;
+    // Transverse shear on 100 mm² = 1.5 * 800 / 100 = 12 MPa; sqrt(3) * 12 ≈ 20.8 MPa vs 22.5 MPa layer yield.
+    assert!(report.max_layer_shear_mpa > 10.0, "{report:?}");
+    assert!(
+        report.layer_safety_factor < 1.5,
+        "interlayer shear should lower layer_safety_factor below 1.5, got {:?}",
+        report
+    );
+    assert!(
+        report.warnings.iter().any(|w| w.contains("delamination") && w.contains("shear")),
+        "{:?}",
+        report.warnings
+    );
+    assert!(report.summary.contains("layer shear"), "{}", report.summary);
+}
+
+#[test]
+fn cantilever_deflection_and_euler_buckling_match_theory() {
+    // 10 x 10 x 100 mm solid PLA cantilever (E = 3500 MPa, I = 833.33 mm⁴) under 10 N transverse tip load:
+    // delta_bend = F L³ / (3 E I) = 10 * 1e6 / (3 * 3500 * 833.333) = 1.143 mm (+ tiny shear ~0.01 mm).
+    let beam = part("beam", beam_mesh());
+    let bent = analyze(
+        beam,
+        load("beam", [0.0, 0.0, -10.0], SupportMode::MinX),
+    )
+    .report;
+    let delta = bent.max_deflection_mm.expect("deflection should be computed");
+    assert!((delta - 1.15).abs() < 0.08, "expected ~1.15 mm deflection, got {delta}");
+    assert_eq!(bent.buckling_load_n, None);
+    assert_eq!(bent.buckling_safety_factor, None);
+
+    // Large deflection (> 5% of span) triggers an advisory warning.
+    let flexy = part("beam", beam_mesh());
+    let big_flex = analyze(
+        flexy,
+        load("beam", [0.0, 0.0, -60.0], SupportMode::MinX),
+    )
+    .report;
+    assert!(big_flex.max_deflection_mm.unwrap() > 5.0, "{big_flex:?}");
+    assert!(
+        big_flex.warnings.iter().any(|w| w.contains("deflection")),
+        "{:?}",
+        big_flex.warnings
+    );
+
+    // Slender 6 x 6 x 120 mm solid PLA column (I = 6^4 / 12 = 108 mm⁴, E = 3500 MPa):
+    // Fixed-free Euler P_cr = π² * 3500 * 108 / (2 * 120)² = 64.77 N.
+    let col = part("col", box_mesh([-3.0, -3.0, 0.0], [3.0, 3.0, 120.0]));
+    let compressed = analyze(
+        col.clone(),
+        load("col", [0.0, 0.0, -60.0], SupportMode::MinZ),
+    )
+    .report;
+    let p_cr = compressed.buckling_load_n.expect("compression should compute buckling");
+    assert_close(p_cr, 64.77, 0.05);
+    assert_close(compressed.buckling_safety_factor.unwrap(), p_cr / 60.0, 0.02);
+    assert!(
+        compressed.warnings.iter().any(|w| w.contains("buckl")),
+        "{:?}",
+        compressed.warnings
+    );
+
+    // Tension leaves buckling_load_n == None.
+    let pulled = analyze(col, load("col", [0.0, 0.0, 60.0], SupportMode::MinZ)).report;
+    assert_eq!(pulled.buckling_load_n, None);
+    assert_eq!(pulled.buckling_safety_factor, None);
+
+    // Rotated transverse beam leaves buckling_load_n == None despite floating-point rotation noise.
+    let angle = 37.0_f32.to_radians();
+    let rot_z = glam::Quat::from_rotation_z(angle);
+    let mut rotated_mesh = beam_mesh();
+    for p in &mut rotated_mesh.positions {
+        *p = (rot_z * glam::Vec3::from(*p)).to_array();
+    }
+    for n in &mut rotated_mesh.normals {
+        *n = (rot_z * glam::Vec3::from(*n)).to_array();
+    }
+    let perp = (rot_z * glam::Vec3::Y * -10.0).to_array();
+    let mut rot_load = load("rot", perp, SupportMode::MinX);
+    rot_load.point_mm = Some((rot_z * glam::Vec3::new(100.0, 0.0, 5.0)).to_array());
+    let rot_rep = analyze(part("rot", rotated_mesh), rot_load).report;
+    assert_eq!(rot_rep.buckling_load_n, None);
+    assert_eq!(rot_rep.buckling_safety_factor, None);
+}
+
+#[test]
+fn auto_support_handles_joint_parents_fixed_parts_and_custom_min_sf() {
+    let arm = part("arm", beam_mesh());
+    let mut wall = part_at("wall", box_mesh([0.0; 3], [5.0; 3]), [0.0, 0.0, -50.0]);
+    wall.fixed = true;
+    // Non-fixed `arm` is the PARENT of a Fixed joint to `fixed: true` `wall`: Auto must anchor at it.
+    let weld = JointDef {
+        anchor: [20.0, 0.0, 5.0],
+        ..joint("mount", JointKind::Fixed, "arm", "wall")
+    };
+    let rep = analyze_jointed(
+        vec![arm.clone(), wall.clone()],
+        vec![weld],
+        load("arm", [0.0, 0.0, -10.0], SupportMode::Auto),
+    )
+    .report;
+    assert_eq!(rep.support_source, "fixed_joint:mount");
+    assert_eq!(rep.load_source, "longest_lever_face");
+    assert_close(rep.support_point_mm[0], 20.0, 1e-3);
+
+    // A `fixed: true` parent of a moving hinge still supports on bed_contact (not on its moving child).
+    let hinge = JointDef {
+        anchor: [20.0, 0.0, 5.0],
+        ..joint("h", JointKind::Revolute, "wall", "arm")
+    };
+    let wall_rep = analyze_jointed(
+        vec![wall, arm],
+        vec![hinge],
+        load("wall", [1.0, 0.0, 0.0], SupportMode::Auto),
+    )
+    .report;
+    assert_eq!(wall_rep.support_source, "bed_contact");
+    assert_eq!(wall_rep.load_source, "opposite_face");
+
+    // Custom min_safety_factor overrides the 1.5 advisory threshold and rejects <= 0 / NaN.
+    let beam = part("beam", beam_mesh());
+    // 10 x 10 x 100 mm PLA under 30 N => 18 MPa, SF = 50/18 = 2.78.
+    let strict = LoadCase {
+        min_safety_factor: Some(3.5),
+        ..load("beam", [0.0, 0.0, -30.0], SupportMode::MinX)
+    };
+    let strict_rep = analyze(beam.clone(), strict).report;
+    assert_eq!(strict_rep.min_safety_factor, Some(3.5));
+    assert!(
+        strict_rep.warnings.iter().any(|w| w.contains("target 3.50")),
+        "{:?}",
+        strict_rep.warnings
+    );
+
+    let relaxed = LoadCase {
+        min_safety_factor: Some(1.1),
+        ..load("beam", [0.0, 0.0, -70.0], SupportMode::MinX)
+    };
+    // 42 MPa => SF = 50/42 = 1.19 > 1.1 (no strength warning).
+    let relaxed_rep = analyze(beam.clone(), relaxed).report;
+    assert!(
+        !relaxed_rep.warnings.iter().any(|w| w.contains("safety factor")),
+        "{:?}",
+        relaxed_rep.warnings
+    );
+
+    let scene = assembly(vec![beam], vec![]);
+    for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        let case = LoadCase {
+            min_safety_factor: Some(bad),
+            ..load("beam", [0.0, 0.0, -10.0], SupportMode::MinX)
+        };
+        assert!(analyze_stress(&scene, &case).is_err(), "expected error for {bad}");
+    }
 }
