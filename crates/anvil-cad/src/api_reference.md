@@ -219,8 +219,12 @@ is simulated but not printed, such as a phone. Options:
   and never changes the `status` of the test itself
 - `check_interference` (true), `min_clearance_mm` (0.2)
 - `contact_mode`: `"hybrid"` (default), `"kinematic_coupled"` or `"full_contact"`. In
-  `"full_contact"` mode, `gear` and `rack_and_pinion` couplings are driven by actual tooth
-  collision rather than kinematic ratios (keep `compound_convex` colliders on meshing gears/racks)
+  `"hybrid"`, `gear` and `rack_and_pinion` couplings are driven kinematically while non-coupled
+  parts still collide. In `"kinematic_coupled"`, inter-part contact impulses among jointed and
+  fixed-vs-jointed mechanism parts are also disabled for jitter-free kinematic previews (free
+  bodies and payloads still collide). In `"full_contact"` mode, `gear` and `rack_and_pinion`
+  couplings are driven by actual tooth collision rather than kinematic ratios (keep
+  `compound_convex` colliders on meshing gears/racks)
 - `fixed_parts: ["base", ...]` (none): names of parts pinned in space for this test only. They stay
   free in every other test
 - `motors`: `false` disables the non-zero drive motors for this test, while the real joints, their

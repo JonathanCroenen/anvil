@@ -350,7 +350,8 @@ pub enum ContactMode {
     /// Kinematic joint/gear couplings + geometric clearance/interference sweep + full rigid-body contact for free bodies.
     #[default]
     Hybrid,
-    /// Driven purely by joint/gear couplings without inter-part collision impulses on coupled pairs.
+    /// Driven by joint/gear couplings with inter-part contact impulses disabled among jointed and
+    /// fixed-vs-jointed mechanism parts (free bodies and payloads still collide normally).
     KinematicCoupled,
     /// Full rigid-body contact on all parts including tooth-to-tooth gear meshing.
     FullContact,

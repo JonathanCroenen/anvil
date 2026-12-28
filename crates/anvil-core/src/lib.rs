@@ -7,9 +7,11 @@ pub mod types;
 pub use build_steps::{BuildStepFrame, INSTALLED_STEP_OPACITY, choreographed_pose};
 
 pub use export::{
-    DEFAULT_PRINT_SPACING_MM, ExportFormat, ExportLayout, compute_print_layout_poses,
-    export_assembly, export_assembly_with_layout, export_stl_bytes, export_stl_bytes_with_layout,
-    export_threemf_bytes, export_threemf_bytes_with_layout,
+    DEFAULT_PRINT_SPACING_MM, ExportFormat, ExportLayout, compute_flat_pack_poses,
+    compute_print_layout_poses, export_assembly, export_assembly_with_layout,
+    export_assembly_with_poses, export_stl_bytes, export_stl_bytes_with_layout,
+    export_stl_bytes_with_poses, export_threemf_bytes, export_threemf_bytes_with_layout,
+    export_threemf_bytes_with_poses, posed_bounds, rotation_aligning_up,
 };
 pub use ipc::{
     BED_CONTACT_TOLERANCE_MM, BridgeCommand, BridgeResponse, DEFAULT_BRIDGE_PORT,
@@ -468,5 +470,69 @@ mod tests {
         let check_json = serde_json::to_value(&check_input).unwrap();
         assert!(check_json.get("params").is_none());
         assert_eq!(check_json["sweep_force_n"], 2.0);
+    }
+
+    #[test]
+    fn rotation_aligning_up_handles_axes_antiparallel_and_invalid() {
+        for (dir, expected_z) in [
+            ([0.0, 0.0, 1.0], Vec3::Z),
+            ([1.0, 0.0, 0.0], Vec3::Z),
+            ([-1.0, 0.0, 0.0], Vec3::Z),
+            ([0.0, 1.0, 0.0], Vec3::Z),
+            ([0.0, 0.0, -1.0], Vec3::Z),
+            ([1.0, 1.0, 1.0], Vec3::Z),
+        ] {
+            let q = rotation_aligning_up(dir);
+            let mapped = q * Vec3::from(dir).normalize();
+            assert!((mapped - expected_z).length() < 1e-5, "{dir:?} -> {mapped:?}");
+        }
+        assert_eq!(rotation_aligning_up([0.0, 0.0, 0.0]), glam::Quat::IDENTITY);
+        assert_eq!(rotation_aligning_up([f32::NAN, 0.0, 1.0]), glam::Quat::IDENTITY);
+    }
+
+    #[test]
+    fn print_layout_honours_local_print_up_even_on_rotated_initial_pose() {
+        // Thin bar 60 mm tall along Z, 10 mm thick along X, staged with a 90° Z rotation and
+        // local `print_up: [1, 0, 0]` so laying it flat gives a 10 mm Z height.
+        let mesh = unit_cube().transformed(Mat4::from_scale(Vec3::new(10.0, 20.0, 60.0)));
+        let mut part = Part {
+            name: "tall_bar".into(),
+            mesh,
+            color: [0.5, 0.5, 0.5, 1.0],
+            material: Material::default(),
+            infill: 0.2,
+            mass_override_g: None,
+            is_payload: false,
+            fixed: false,
+            initial_pose: Pose::from_pos_euler_deg([5.0, -3.0, 12.0], [0.0, 0.0, 90.0]),
+            collider_hint: ColliderHint::AutoVhacd,
+            explode_dir: None,
+            print_up: Some([1.0, 0.0, 0.0]),
+            stats: PartStats::default(),
+        };
+        part.recompute_stats();
+        let asm = Assembly {
+            name: "bar".into(),
+            parts: vec![part],
+            ..Default::default()
+        };
+
+        let oriented = compute_print_layout_poses(&asm, false, 6.0);
+        let oriented_bounds = posed_bounds(&asm, &oriented, false);
+        assert!(oriented_bounds.min[2].abs() < 1e-4, "{oriented_bounds:?}");
+        assert!(
+            (oriented_bounds.size()[2] - 10.0).abs() < 1e-3,
+            "expected flat 10 mm height, got {:?}",
+            oriented_bounds.size()
+        );
+
+        // Flat pack preserves modeled rotation (60 mm tall).
+        let flat = compute_flat_pack_poses(&asm, false, 6.0);
+        let flat_bounds = posed_bounds(&asm, &flat, false);
+        assert!(
+            (flat_bounds.size()[2] - 60.0).abs() < 1e-3,
+            "expected 60 mm modeled height, got {:?}",
+            flat_bounds.size()
+        );
     }
 }

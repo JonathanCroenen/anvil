@@ -668,3 +668,17 @@ fn class_constructors_are_rejected_and_reference_hint_is_scoped() {
         "TDZ ReferenceError should not suggest reading params: {err}"
     );
 }
+
+#[test]
+fn object_returns_reject_unknown_keys_after_checking_passed() {
+    assert_error(
+        "(res) => ({ passed: false, reason: 'tilted' })",
+        &["unknown key", "\"reason\"", "passed, message, messages"],
+    );
+    assert_error(
+        "(res) => ({ passed: true, extra: 1 })",
+        &["unknown key", "\"extra\"", "passed, message, messages"],
+    );
+    // Strict proxy on `res` still fires on `passed` before key inspection.
+    assert_error("(res) => res", &["res has no property \"passed\""]);
+}

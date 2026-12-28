@@ -293,6 +293,17 @@ impl Sandbox {
                 type_name(&passed)
             )
         })?;
+        let keys: Vec<String> = eval::<Function>(ctx, PRELUDE_NAME, "Object.keys")
+            .and_then(|f| f.call::<_, Vec<String>>((returned.clone(),)))
+            .catch(ctx)
+            .map_err(|e| self.explain(src, &e))?;
+        for key in keys {
+            ensure!(
+                matches!(key.as_str(), "passed" | "message" | "messages"),
+                "check() returned an object with unknown key {:?}; supported keys: passed, message, messages",
+                key
+            );
+        }
         let mut reasons = Vec::new();
         let message = field("message")?;
         if is_given(&message) {
