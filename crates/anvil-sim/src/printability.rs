@@ -325,17 +325,45 @@ fn shelf_pack(
     (used_width, used_depth, poses)
 }
 
+/// Computes the print-export poses for `assembly`, matching GUI, CLI, and MCP export identically.
+///
+/// When `auto_orient` is `false`, printable parts honour their declared `print_up` and are
+/// shelf-packed onto `Z = 0`. When `auto_orient` is `true`, printable parts are oriented onto
+/// their best print face for `overhang_angle_deg` and packed onto `bed_xy`; if `include_payloads`
+/// is also `true`, printable parts keep their chosen orientations and are packed together with
+/// payloads without re-applying `print_up`.
+pub fn compute_print_export_poses(
+    assembly: &Assembly,
+    auto_orient: bool,
+    include_payloads: bool,
+    overhang_angle_deg: f32,
+    spacing_mm: f32,
+    bed_xy: Option<[f32; 2]>,
+) -> BTreeMap<String, Pose> {
+    if !auto_orient {
+        return anvil_core::compute_print_layout_poses(assembly, include_payloads, spacing_mm);
+    }
+    let poses = compute_optimal_print_layout_for_bed(assembly, overhang_angle_deg, spacing_mm, bed_xy);
+    if !include_payloads {
+        return poses;
+    }
+    let mut copy = assembly.clone();
+    for part in &mut copy.parts {
+        if !part.is_payload
+            && let Some(&pose) = poses.get(&part.name)
+        {
+            part.initial_pose.rotation = pose.rotation;
+            part.print_up = None;
+        }
+    }
+    anvil_core::compute_flat_pack_poses(&copy, true, spacing_mm)
+}
+
 fn best_print_rotation(part: &Part, overhang_angle_deg: f32) -> Quat {
     if let Some(up) = part.print_up {
         let local_up = DVec3::new(f64::from(up[0]), f64::from(up[1]), f64::from(up[2]));
         if local_up.is_finite() && local_up.length() > 1e-6 {
-            let unit = local_up.normalize();
-            let q = if unit.dot(DVec3::Z) < -0.999_999 {
-                DQuat::from_rotation_x(std::f64::consts::PI)
-            } else {
-                DQuat::from_rotation_arc(unit, DVec3::Z)
-            };
-            return q.as_quat().normalize();
+            return anvil_core::rotation_aligning_up(up);
         }
     }
     let base_rot = {

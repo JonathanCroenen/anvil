@@ -96,7 +96,7 @@ impl ClearanceMonitor {
                     continue;
                 }
                 let is_free = |i: usize| !plan.parts[i].fixed && !topology.jointed[i];
-                let pushes_apart = !plan.ignored_contacts.contains(&(a, b));
+                let pushes_apart = !plan.joint_disabled_contacts.contains(&(a, b));
                 let relation = if is_free(a) || is_free(b) {
                     Relation::Resting
                 } else if full_contact && pushes_apart {

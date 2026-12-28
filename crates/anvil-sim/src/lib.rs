@@ -25,5 +25,6 @@ pub use physics::{
 pub use printability::{
     analyze_printability, analyze_printability_with_poses, compute_optimal_print_layout,
     compute_optimal_print_layout_for_bed, compute_overhang_severity_per_triangle,
+    compute_print_export_poses,
 };
 pub use stress::analyze_stress;
