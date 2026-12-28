@@ -1,7 +1,9 @@
 //! Headless GUI tests for physics solver controls, test selection, and the 3D section gizmo.
 
 use super::*;
-use crate::section_gizmo::section_handle_screen_pos;
+use crate::section_gizmo::{
+    section_axis_chip_screen_pos, section_flip_button_screen_pos, section_handle_screen_pos,
+};
 use eframe::egui::Rect;
 
 const MULTI_TEST_JS: &str = r#"
@@ -213,7 +215,8 @@ fn section_gizmo_drag_updates_offset_without_losing_state_and_paints_on_top() {
     gui.click_text("Section");
     assert!(gui.app.section_enabled);
     assert_eq!(gui.app.section_axis, SectionAxis::Z);
-    assert!(gui.shows_text("Flip"));
+    // Axis selection and flip live exclusively in the 3D viewport gizmo, not the bottom dock.
+    assert!(!gui.shows_text("Flip"));
 
     let rect = viewport_rect(gui.frame());
     let initial_offset = gui.app.section_offset;
@@ -281,6 +284,80 @@ fn section_gizmo_drag_updates_offset_without_losing_state_and_paints_on_top() {
     gui.button(handle_pos + egui::vec2(0.0, -42.0), false);
     assert!(gui.app.section_drag.is_none());
     assert!((gui.app.section_offset - dragged_offset).abs() < 1e-4);
+}
+
+#[test]
+fn section_gizmo_in_viewport_axis_and_flip_controls_work_without_orbiting() {
+    let mut gui = Gui::new(PLATE_JS);
+    gui.click_text("Section");
+    assert!(gui.app.section_enabled);
+    assert_eq!(gui.app.section_axis, SectionAxis::Z);
+    assert!(!gui.app.section_flip);
+
+    let rect = viewport_rect(gui.frame());
+    let initial_camera = gui.app.camera;
+
+    let find_axis_pos = |gui: &mut Gui, target: SectionAxis| {
+        let mut found = None;
+        let _ = gui.ctx.run_ui(egui::RawInput::default(), |ui| {
+            found = section_axis_chip_screen_pos(
+                ui,
+                rect,
+                &gui.app.camera,
+                &gui.app.assembly.bounds(),
+                gui.app.section_axis,
+                gui.app.section_offset,
+                gui.app.section_flip,
+                target,
+            );
+        });
+        found.expect("in-viewport axis chip position")
+    };
+    let find_flip_pos = |gui: &mut Gui| {
+        let mut found = None;
+        let _ = gui.ctx.run_ui(egui::RawInput::default(), |ui| {
+            found = section_flip_button_screen_pos(
+                ui,
+                rect,
+                &gui.app.camera,
+                &gui.app.assembly.bounds(),
+                gui.app.section_axis,
+                gui.app.section_offset,
+                gui.app.section_flip,
+            );
+        });
+        found.expect("in-viewport flip button position")
+    };
+
+    // Click X chip inside the 3D viewport gizmo.
+    let x_pos = find_axis_pos(&mut gui, SectionAxis::X);
+    gui.click_at(x_pos);
+    assert_eq!(gui.app.section_axis, SectionAxis::X);
+    assert_eq!(gui.app.camera, initial_camera);
+    assert_eq!(
+        gui.app.render_options.section_plane.unwrap().axis,
+        [1.0, 0.0, 0.0]
+    );
+
+    // Click Y chip inside the 3D viewport gizmo.
+    let y_pos = find_axis_pos(&mut gui, SectionAxis::Y);
+    gui.click_at(y_pos);
+    assert_eq!(gui.app.section_axis, SectionAxis::Y);
+    assert_eq!(gui.app.camera, initial_camera);
+    assert_eq!(
+        gui.app.render_options.section_plane.unwrap().axis,
+        [0.0, 1.0, 0.0]
+    );
+
+    // Click Flip icon button inside the 3D viewport gizmo.
+    let flip_pos = find_flip_pos(&mut gui);
+    gui.click_at(flip_pos);
+    assert!(gui.app.section_flip);
+    assert_eq!(gui.app.camera, initial_camera);
+    assert_eq!(
+        gui.app.render_options.section_plane.unwrap().axis,
+        [0.0, -1.0, 0.0]
+    );
 }
 
 #[test]

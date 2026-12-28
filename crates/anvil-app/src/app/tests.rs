@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::bridge::handle_command;
-use crate::examples::{MESHING_GEARS_JS, PHONE_STAND_JS};
+use crate::examples::{EXAMPLE_SCRIPTS, MESHING_GEARS_JS, PHONE_STAND_JS};
 use anvil_core::{BridgeCommand, BridgeResponse, PartMotionSummary, Pose, PushDef, SimKeyframe};
 use anvil_render::pick_visible_surface;
 use eframe::egui::{Color32, Pos2, Shape};
@@ -442,7 +442,7 @@ fn script_evaluation_does_not_overwrite_a_concurrent_mcp_script() {
     gui.assert_consistent();
 
     gui.mcp_script(PLATE_JS);
-    gui.app.load_example(&BUILT_IN_EXAMPLES[1]);
+    let _ = gui.app.open_design(MESHING_GEARS_JS.to_owned(), None);
     assert_eq!(gui.app.active_script, PLATE_JS);
     gui.assert_consistent();
 }
@@ -554,7 +554,7 @@ fn geometry_changes_clear_picks_and_other_designs_clear_annotations() {
     assert!(!has_picks(&gui));
     assert_eq!(gui.app.annotations.len(), 1, "still the same design");
 
-    gui.app.load_example(&BUILT_IN_EXAMPLES[0]);
+    gui.app.open_design(PHONE_STAND_JS.to_owned(), None).unwrap();
     assert!(gui.app.annotations.is_empty());
     gui.assert_consistent();
 
@@ -591,7 +591,7 @@ fn contact_mode_follows_the_script_until_the_user_picks_one() {
     assert_eq!(evaluate(&mut gui, "full_contact"), ContactMode::FullContact);
 
     gui.app.set_contact_mode(ContactMode::Hybrid);
-    gui.app.load_example(&BUILT_IN_EXAMPLES[1]);
+    gui.app.open_design(MESHING_GEARS_JS.to_owned(), None).unwrap();
     assert_eq!(gui.app.contact_mode_override, None);
 }
 
@@ -761,7 +761,7 @@ fn ortho_button_changes_only_the_projection() {
 
     // The projection outlasts fitting and loading another design.
     gui.click_text("Fit");
-    gui.app.load_example(&BUILT_IN_EXAMPLES[1]);
+    gui.app.open_design(MESHING_GEARS_JS.to_owned(), None).unwrap();
     assert!(gui.app.camera.orthographic);
 
     gui.click_text("Ortho");
@@ -1029,68 +1029,70 @@ fn live_simulation_stops_keyframe_playback() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn failed_dialogs_stay_open_with_the_typed_path() {
-    let dir = TempDir::new("dialogs");
-    let missing = dir.0.join("missing/model.js").display().to_string();
-    let broken = dir.file("broken.js", "{{{").display().to_string();
-    let not_a_dir = dir.file("file", "").join("a.js").display().to_string();
-    let stl = |path: &str| FileDialogState::Export {
-        format: ExportFormat::Stl,
-        path: path.to_owned(),
-        include_payloads: true,
-        layout: ExportLayout::Print,
-    };
+fn native_file_picker_opens_saves_and_reports_errors() {
+    let dir = TempDir::new("native_picker");
+    let missing = dir.0.join("missing/model.js");
+    let broken = dir.file("broken.js", "{{{");
+    let not_a_dir = dir.file("file", "").join("a.js");
+    let saved = dir.0.join("new/saved.js");
+    let guide = dir.0.join("guide.md");
+
     let mut gui = Gui::new(PLATE_JS);
-    let entered = |gui: &Gui| match gui.app.dialog.as_ref().expect("the dialog is open") {
-        FileDialogState::OpenFile { path }
-        | FileDialogState::SaveFile { path }
-        | FileDialogState::Export { path, .. }
-        | FileDialogState::ExportGuide { path } => path.clone(),
-    };
-    for (path, dialog) in [
-        (
-            &missing,
-            FileDialogState::OpenFile {
-                path: missing.clone(),
-            },
-        ),
-        (
-            &broken,
-            FileDialogState::OpenFile {
-                path: broken.clone(),
-            },
-        ),
-        (
-            &not_a_dir,
-            FileDialogState::SaveFile {
-                path: not_a_dir.clone(),
-            },
-        ),
-        (&not_a_dir, stl(&not_a_dir)),
-        (
-            &not_a_dir,
-            FileDialogState::ExportGuide {
-                path: not_a_dir.clone(),
-            },
-        ),
+
+    // Failed open / save / guide operations surface an error banner without changing current_file.
+    for (trigger, path) in [
+        ("open", &missing),
+        ("open", &broken),
+        ("save", &not_a_dir),
+        ("guide", &not_a_dir),
     ] {
-        gui.app.submit_dialog(dialog);
+        let p = path.clone();
+        gui.app.file_picker_hook = Some(Box::new(move |_| Some(p.clone())));
+        let ctx = gui.ctx.clone();
+        match trigger {
+            "open" => gui.app.open_native_script_picker(&ctx),
+            "save" => gui.app.open_native_save_picker(&ctx),
+            "guide" => gui.app.open_native_guide_picker(&ctx, "guide.md".into()),
+            _ => unreachable!(),
+        }
         gui.frame();
-        assert_eq!(&entered(&gui), path);
-        assert!(gui.app.dialog_error.is_some());
+        assert!(
+            gui.app.active_status().is_some_and(|(_, is_err)| is_err),
+            "expected error for {trigger} {}",
+            path.display()
+        );
         assert_eq!(gui.app.current_file, None);
     }
 
-    let saved = dir.0.join("new/saved.js");
-    gui.app.show_dialog(FileDialogState::SaveFile {
-        path: saved.display().to_string(),
-    });
-    assert_eq!(gui.app.dialog_error, None);
-    let dialog = gui.app.dialog.take().unwrap();
-    gui.app.submit_dialog(dialog);
-    assert!(gui.app.dialog.is_none() && gui.app.dialog_error.is_none());
+    // Cancelling the native picker is a silent no-op.
+    gui.app.status_banner = None;
+    gui.app.file_picker_hook = Some(Box::new(|_| None));
+    let ctx = gui.ctx.clone();
+    gui.app.open_native_script_picker(&ctx);
+    gui.frame();
+    assert!(gui.app.active_status().is_none());
+    assert_eq!(gui.app.current_file, None);
+
+    // Saving a script writes the editor text and records current_file.
+    let saved_clone = saved.clone();
+    gui.app.file_picker_hook = Some(Box::new(move |req| {
+        assert!(matches!(req, FilePickRequest::SaveScript { .. }));
+        Some(saved_clone.clone())
+    }));
+    gui.app.open_native_save_picker(&ctx);
+    gui.frame();
     assert_eq!(std::fs::read_to_string(&saved).unwrap(), PLATE_JS);
     assert_eq!(gui.app.current_file, Some(saved));
+
+    // Exporting a build guide writes Markdown.
+    let guide_clone = guide.clone();
+    gui.app.file_picker_hook = Some(Box::new(move |req| {
+        assert!(matches!(req, FilePickRequest::ExportGuide { .. }));
+        Some(guide_clone.clone())
+    }));
+    gui.app.open_native_guide_picker(&ctx, "guide.md".into());
+    gui.frame();
+    assert!(std::fs::read_to_string(&guide).unwrap().contains("plate"));
 }
 
 #[test]
@@ -1113,17 +1115,22 @@ fn export_dialog_offers_a_print_plate() {
         ("assembled.stl", Some("Assembled"), &assembled),
     ] {
         let file = dir.0.join(name);
+        let file_clone = file.clone();
+        gui.app.file_picker_hook = Some(Box::new(move |req| {
+            assert!(matches!(req, FilePickRequest::ExportModel { .. }));
+            Some(file_clone.clone())
+        }));
         gui.app.show_dialog(FileDialogState::Export {
             format: ExportFormat::Stl,
-            path: file.display().to_string(),
             include_payloads: false,
             layout: ExportLayout::Assembled,
         });
         if let Some(choice) = choice {
             gui.click_text(choice);
         }
-        gui.click_text("Export");
-        assert!(gui.app.dialog.is_none(), "{:?}", gui.app.dialog_error);
+        gui.click_text("Export…");
+        gui.frame();
+        assert!(gui.app.dialog.is_none());
         assert!(std::fs::read(&file).unwrap() == *contents, "{name}");
     }
 }
@@ -1147,7 +1154,7 @@ fn printability_report_is_outdated_by_any_input() {
         gui.frame();
         assert!(gui.app.print_report.is_some() && gui.app.print_report_outdated());
     }
-    gui.app.load_example(&BUILT_IN_EXAMPLES[0]);
+    gui.app.open_design(PHONE_STAND_JS.to_owned(), None).unwrap();
     assert!(gui.app.print_report.is_none(), "a report of another design");
 }
 
@@ -1191,10 +1198,10 @@ fn timed_messages_wake_an_idle_window() {
 }
 
 #[test]
-fn built_in_examples_open_and_draw_across_all_modes() {
+fn example_scripts_open_and_draw_across_all_modes() {
     let mut gui = Gui::new(PLATE_JS);
-    for example in BUILT_IN_EXAMPLES {
-        gui.app.load_example(example);
+    for script in EXAMPLE_SCRIPTS {
+        gui.app.open_design((*script).to_owned(), None).unwrap();
         for mode in WorkspaceMode::ALL {
             gui.app.set_mode(mode);
             for open in [true, false] {
@@ -1208,8 +1215,7 @@ fn built_in_examples_open_and_draw_across_all_modes() {
             gui.app.cad_drawer_tab = tab;
             gui.frame();
         }
-        assert_eq!(gui.app.active_example_id, Some(example.id));
-        assert_eq!(gui.app.active_script, example.script);
+        assert_eq!(gui.app.active_script, *script);
         assert!(gui.app.params.is_empty());
         gui.assert_consistent();
     }

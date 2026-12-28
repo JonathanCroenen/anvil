@@ -143,11 +143,51 @@ fn sidebar_stays_as_the_user_left_it_across_modes() {
 }
 
 #[test]
-fn clicking_a_name_toggles_the_highlight() {
+fn hovering_and_clicking_anywhere_on_a_part_card_highlights_it() {
     let mut gui = sidebar_in(WorkspaceMode::Cad);
-    gui.click_text("wall");
+    let wall_collider = in_card(&mut gui, "wall", "Collider");
+    let block_collider = in_card(&mut gui, "block", "Collider");
+
+    // Hovering anywhere on a card previews the highlight without mutating the pinned highlight.
+    gui.move_to(wall_collider);
+    assert_eq!(gui.app.sidebar_hover_part.as_deref(), Some("wall"));
+    assert_eq!(
+        gui.app.effective_render_options().highlight_part.as_deref(),
+        Some("wall")
+    );
+    assert_eq!(gui.app.render_options.highlight_part, None);
+
+    // Moving the pointer out of the sidebar clears the transient hover highlight.
+    gui.move_to(Pos2::new(700.0, 450.0));
+    assert_eq!(gui.app.sidebar_hover_part, None);
+    assert_eq!(gui.app.effective_render_options().highlight_part, None);
+
+    // Clicking anywhere on the card body (not just the name) toggles the persistent highlight.
+    gui.click_at(wall_collider);
     assert_eq!(gui.app.render_options.highlight_part.as_deref(), Some("wall"));
-    gui.click_text("wall");
+
+    // Hovering another card previews it while preserving the pinned highlight once unhovered.
+    gui.move_to(block_collider);
+    assert_eq!(
+        gui.app.effective_render_options().highlight_part.as_deref(),
+        Some("block")
+    );
+    gui.move_to(Pos2::new(700.0, 450.0));
+    assert_eq!(
+        gui.app.effective_render_options().highlight_part.as_deref(),
+        Some("wall")
+    );
+
+    // Clicking an inner card control (Eye / 50%) does NOT toggle the card highlight.
+    click_control(&mut gui, "wall", Control::Eye);
+    assert_eq!(gui.app.render_options.highlight_part.as_deref(), Some("wall"));
+    click_control(&mut gui, "wall", Control::Eye);
+    let opacity_btn = in_card(&mut gui, "wall", "50%");
+    gui.click_at(opacity_btn);
+    assert_eq!(gui.app.render_options.highlight_part.as_deref(), Some("wall"));
+
+    // Clicking the card body again clears the persistent highlight.
+    gui.click_at(wall_collider);
     assert_eq!(gui.app.render_options.highlight_part, None);
 }
 

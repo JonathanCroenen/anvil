@@ -5,14 +5,16 @@ use crate::bridge::{
     AgentStressEntry, BridgeServer, BridgeSharedState, is_different_design, lock_state,
 };
 use crate::cli::{OpenArgs, write_file};
-use crate::examples::{BUILT_IN_EXAMPLES, BuiltInExample};
+use crate::file_picker::{
+    FilePickPurpose, FilePickRequest, PendingFilePick, default_start_dir, spawn_native_picker,
+};
 use crate::overlay::{OverlayData, ViewportTool, draw_viewport_overlay};
 use crate::panels::{CadDrawerTab, FileDialogState, SectionAxis};
 use crate::placement::Placement;
 use crate::section_gizmo::{
     SectionDrag, SectionGizmoResult, interact_section_gizmo, paint_section_gizmo,
 };
-use crate::theme::apply_studio_theme;
+use crate::theme::{IconKind, apply_studio_theme};
 use crate::viewcube::{CameraTransition, ViewCubeAction, draw_viewcube, preset_yaw_pitch};
 use anvil_core::ipc::BridgeViewSync;
 use anvil_core::{
@@ -87,6 +89,16 @@ impl WorkspaceMode {
         }
     }
 
+    pub fn icon(self) -> IconKind {
+        match self {
+            Self::Cad => IconKind::Cube,
+            Self::Print => IconKind::Printer,
+            Self::Physics => IconKind::Physics,
+            Self::Stress => IconKind::Flame,
+            Self::Assembly => IconKind::Steps,
+        }
+    }
+
     pub fn drawer_title(self) -> &'static str {
         match self {
             Self::Cad => "Inspector",
@@ -156,6 +168,9 @@ enum Commit {
     Superseded,
 }
 
+#[cfg(test)]
+pub(crate) type FilePickerHook = Box<dyn FnMut(&FilePickRequest) -> Option<PathBuf>>;
+
 /// Open right-click context menu anchored inside the 3D viewport.
 #[derive(Debug, Clone)]
 pub(crate) struct ViewportContextMenu {
@@ -179,7 +194,6 @@ pub struct AnvilApp {
     pub(crate) script_editor: String,
     pub(crate) active_script: String,
     pub(crate) current_file: Option<PathBuf>,
-    pub(crate) active_example_id: Option<&'static str>,
     pub(crate) params: ParamOverrides,
     pub(crate) assembly: Arc<Assembly>,
     /// The design in the pose of the stress case or physics test on screen, with the overrides it
@@ -302,10 +316,16 @@ pub struct AnvilApp {
     pub(crate) active_grab: Option<ActiveGrab>,
     pub(crate) hover_part: Option<String>,
     pub(crate) last_hover_pos: Option<egui::Pos2>,
+    /// Transient part hovered in the left Parts sidebar; highlights in the 3D viewport without
+    /// overwriting the user's pinned `render_options.highlight_part`.
+    pub(crate) sidebar_hover_part: Option<String>,
 
-    // Modal dialogs & transient status notifications
+    // Modal dialogs, native file picker & transient status notifications
     pub(crate) dialog: Option<FileDialogState>,
     pub(crate) dialog_error: Option<String>,
+    pub(crate) pending_file_pick: Option<PendingFilePick>,
+    #[cfg(test)]
+    pub(crate) file_picker_hook: Option<FilePickerHook>,
     pub(crate) status_banner: Option<(String, bool, Instant)>,
 }
 
@@ -481,7 +501,6 @@ impl AnvilApp {
             script_editor: design.script.clone(),
             active_script: design.script,
             current_file: design.file,
-            active_example_id: None,
             params: ParamOverrides::new(),
             assembly: design.assembly,
             staged_assembly: None,
@@ -585,9 +604,13 @@ impl AnvilApp {
             active_grab: None,
             hover_part: None,
             last_hover_pos: None,
+            sidebar_hover_part: None,
 
             dialog: None,
             dialog_error: None,
+            pending_file_pick: None,
+            #[cfg(test)]
+            file_picker_hook: None,
             status_banner: None,
         }
     }
@@ -1108,16 +1131,109 @@ impl AnvilApp {
         self.dialog_error = None;
     }
 
-    pub(crate) fn load_example(&mut self, example: &'static BuiltInExample) {
-        if let Err(err) = self.open_design(example.script.to_owned(), None, Some(example.id)) {
-            self.set_status(err, true);
+    pub(crate) fn open_native_script_picker(&mut self, ctx: &egui::Context) {
+        let start_dir = default_start_dir(self.current_file.as_ref(), true);
+        self.start_file_pick(ctx, FilePickRequest::OpenScript { start_dir });
+    }
+
+    pub(crate) fn open_native_save_picker(&mut self, ctx: &egui::Context) {
+        let start_dir = default_start_dir(self.current_file.as_ref(), false);
+        let default_name = self
+            .current_file
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("{}.js", crate::panels::safe_stem(&self.assembly.name)));
+        self.start_file_pick(
+            ctx,
+            FilePickRequest::SaveScript {
+                start_dir,
+                default_name,
+            },
+        );
+    }
+
+    pub(crate) fn open_native_export_picker(
+        &mut self,
+        ctx: &egui::Context,
+        format: ExportFormat,
+        include_payloads: bool,
+        layout: ExportLayout,
+        default_name: String,
+    ) {
+        let start_dir = default_start_dir(self.current_file.as_ref(), false);
+        self.start_file_pick(
+            ctx,
+            FilePickRequest::ExportModel {
+                format,
+                include_payloads,
+                layout,
+                start_dir,
+                default_name,
+            },
+        );
+    }
+
+    pub(crate) fn open_native_guide_picker(&mut self, ctx: &egui::Context, default_name: String) {
+        let start_dir = default_start_dir(self.current_file.as_ref(), false);
+        self.start_file_pick(
+            ctx,
+            FilePickRequest::ExportGuide {
+                start_dir,
+                default_name,
+            },
+        );
+    }
+
+    fn start_file_pick(&mut self, ctx: &egui::Context, request: FilePickRequest) {
+        if self.pending_file_pick.is_some() {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(hook) = &mut self.file_picker_hook {
+            let purpose = request.purpose();
+            let picked = hook(&request);
+            self.pending_file_pick = Some(PendingFilePick::resolved(purpose, picked));
+            return;
+        }
+        self.pending_file_pick = Some(spawn_native_picker(ctx, request));
+    }
+
+    fn poll_native_file_pick(&mut self) {
+        let Some(pending) = &self.pending_file_pick else {
+            return;
+        };
+        let picked = match pending.try_recv() {
+            Ok(path) => path,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        let purpose = pending.purpose;
+        self.pending_file_pick = None;
+
+        let Some(path) = picked else {
+            return;
+        };
+        let outcome = match purpose {
+            FilePickPurpose::OpenScript => self.open_script_file(&path),
+            FilePickPurpose::SaveScript => self.save_script_file(&path),
+            FilePickPurpose::ExportModel {
+                format,
+                include_payloads,
+                layout,
+            } => self.export_to_path(&path, format, include_payloads, layout),
+            FilePickPurpose::ExportGuide => self.export_build_guide(&path),
+        };
+        match outcome {
+            Ok(msg) => self.set_status(msg, false),
+            Err(err) => self.set_status(err, true),
         }
     }
 
     pub(crate) fn open_script_file(&mut self, path: &Path) -> Result<String, String> {
         let script =
             std::fs::read_to_string(path).map_err(|err| format!("Open failed: {err}"))?;
-        self.open_design(script, Some(path.to_owned()), None)?;
+        self.open_design(script, Some(path.to_owned()))?;
         Ok(format!("Loaded {}", path.display()))
     }
 
@@ -1183,18 +1299,13 @@ impl AnvilApp {
         Ok(format!("Exported {}", path.display()))
     }
 
-    fn open_design(
-        &mut self,
-        script: String,
-        file: Option<PathBuf>,
-        example_id: Option<&'static str>,
-    ) -> Result<(), String> {
+    fn open_design(&mut self, script: String, file: Option<PathBuf>) -> Result<(), String> {
         let before = self.snapshot();
         match self.commit_design(script.clone(), ParamOverrides::new(), Intent::Open) {
             Commit::Applied => {
                 self.record_change(before);
                 self.script_editor = script;
-                self.start_document(file, example_id);
+                self.start_document(file);
                 Ok(())
             }
             Commit::Invalid(err) => Err(format!("Script failed: {err}")),
@@ -1442,7 +1553,7 @@ impl AnvilApp {
             if script != self.active_script {
                 self.script_editor = script.clone();
                 self.active_script = script;
-                self.start_document(None, None);
+                self.start_document(None);
             }
             self.params = params;
             self.record_change(before);
@@ -2192,8 +2303,14 @@ impl AnvilApp {
         self.set_status(msg, false);
     }
 
-    pub(crate) fn built_in_examples(&self) -> &'static [BuiltInExample] {
-        BUILT_IN_EXAMPLES
+    /// Effective render options sent to the 3D viewport, overlaying transient sidebar card hover
+    /// highlight on top of any persistent `highlight_part` without mutating it.
+    pub(crate) fn effective_render_options(&self) -> RenderOptions {
+        let mut opts = self.render_options.clone();
+        if let Some(hovered) = &self.sidebar_hover_part {
+            opts.highlight_part = Some(hovered.clone());
+        }
+        opts
     }
 
     fn schedule_timed_repaints(&self, ctx: &egui::Context) {
@@ -2244,8 +2361,10 @@ impl AnvilApp {
 
         self.poll_bridge_updates();
         self.poll_background_sim_test();
+        self.poll_native_file_pick();
         self.handle_history_keys(&ctx);
         self.step_simulations(&ctx);
+        self.sidebar_hover_part = None;
 
         // Minimal studio top header bar with the 5 dedicated mode tabs
         egui::Panel::top("anvil_top_toolbar")
@@ -2289,10 +2408,11 @@ impl AnvilApp {
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let prev_camera = self.camera;
             let assembly = Arc::clone(self.display_assembly());
-            let mut view = show_viewport(ui, &assembly, &mut self.camera, &self.render_options);
+            let effective_opts = self.effective_render_options();
+            let mut view = show_viewport(ui, &assembly, &mut self.camera, &effective_opts);
             viewport_rect = view.response.rect;
 
-            // Interactive 3D section plane handle in CAD mode intercepts drag before orbit
+            // Interactive 3D section plane gizmo in CAD mode intercepts drag & axis/flip clicks before orbit
             let mut section_gizmo = SectionGizmoResult::default();
             if self.mode == WorkspaceMode::Cad && self.section_enabled {
                 let range = self.section_offset_range();
@@ -2308,21 +2428,34 @@ impl AnvilApp {
                     range,
                     &mut self.section_drag,
                 );
+                let mut plane_changed = false;
+                if let Some(axis) = section_gizmo.new_axis {
+                    self.section_axis = axis;
+                    self.section_offset = Self::default_section_offset(&self.assembly, axis);
+                    self.sync_section_plane();
+                    plane_changed = true;
+                }
+                if section_gizmo.toggle_flip {
+                    self.section_flip = !self.section_flip;
+                    self.sync_section_plane();
+                    plane_changed = true;
+                }
                 if let Some(new_offset) = section_gizmo.new_offset {
                     self.section_offset = new_offset;
                     self.sync_section_plane();
+                    plane_changed = true;
                 }
-                if section_gizmo.dragging {
+                if section_gizmo.dragging || section_gizmo.consumed {
                     let camera_moved = self.camera != prev_camera;
                     if camera_moved {
                         self.camera = prev_camera;
                     }
-                    if camera_moved || section_gizmo.new_offset.is_some() {
+                    if camera_moved || plane_changed {
                         let scene = ViewportCallback::new(
                             view.response.id,
                             Arc::clone(&assembly),
                             self.camera,
-                            self.render_options.clone(),
+                            self.effective_render_options(),
                         );
                         ui.painter().add(scene.into_shape(viewport_rect));
                     }
@@ -2331,9 +2464,9 @@ impl AnvilApp {
             } else {
                 self.section_drag = None;
             }
-            let section_gizmo_active = section_gizmo.dragging;
+            let section_gizmo_busy = section_gizmo.dragging || section_gizmo.consumed;
 
-            if !section_gizmo_active {
+            if !section_gizmo_busy {
                 self.update_grab(ui, &mut view, prev_camera);
                 if self.camera != prev_camera && view.response.dragged() {
                     self.camera_transition = None;
@@ -2350,7 +2483,8 @@ impl AnvilApp {
                     self.section_axis,
                     self.section_offset,
                     self.section_flip,
-                    section_gizmo.dragging || section_gizmo.hovered,
+                    section_gizmo.dragging,
+                    section_gizmo.hover_target,
                 );
             }
 
@@ -2362,7 +2496,7 @@ impl AnvilApp {
                     pos,
                     part: hit.map(|h| h.part_name),
                 });
-            } else if view.response.clicked() && !section_gizmo_active {
+            } else if view.response.clicked() && !section_gizmo_busy && !section_gizmo.hovered {
                 self.context_menu = None;
                 let hit = view.pick(self.display_assembly(), &self.render_options);
                 let ray_dir = view.pointer_ray.map(|(_, d)| d);

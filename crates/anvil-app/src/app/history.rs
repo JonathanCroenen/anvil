@@ -15,7 +15,6 @@ pub struct Snapshot {
     params: ParamOverrides,
     document_id: u64,
     file: Option<PathBuf>,
-    example_id: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +73,6 @@ impl AnvilApp {
             params: self.params.clone(),
             document_id: self.document_id,
             file: self.current_file.clone(),
-            example_id: self.active_example_id,
         }
     }
 
@@ -112,12 +110,11 @@ impl AnvilApp {
         self.param_gesture = None;
     }
 
-    /// Notes that the script on screen has nothing to do with the previous file or example.
-    pub(super) fn start_document(&mut self, file: Option<PathBuf>, example: Option<&'static str>) {
+    /// Notes that the script on screen has nothing to do with the previous file.
+    pub(super) fn start_document(&mut self, file: Option<PathBuf>) {
         self.last_document_id += 1;
         self.document_id = self.last_document_id;
         self.current_file = file;
-        self.active_example_id = example;
     }
 
     pub(crate) fn undo(&mut self) {
@@ -146,7 +143,6 @@ impl AnvilApp {
                 if reopens {
                     self.document_id = target.document_id;
                     self.current_file = target.file;
-                    self.active_example_id = target.example_id;
                 }
                 self.history.advance(direction, current);
             }

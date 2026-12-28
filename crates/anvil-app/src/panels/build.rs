@@ -1,24 +1,24 @@
 //! Assembly mode collapsible drawer: printed parts BOM, hardware BOM, step outline & MD export.
 
-use super::{FileDialogState, safe_stem};
+use super::safe_stem;
 use crate::app::AnvilApp;
 use crate::theme::{
-    ACCENT_HOVER, ACCENT_SURFACE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, primary_button,
-    section_label, status_pill, studio_card,
+    ACCENT_HOVER, ACCENT_SURFACE, IconKind, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    primary_icon_button, section_label, status_pill, studio_card,
 };
 use anvil_core::{Assembly, Part};
 use eframe::egui::{self, RichText};
 
 impl AnvilApp {
     pub(super) fn draw_build_drawer(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let assembly = self.assembly.clone();
         egui::ScrollArea::vertical()
             .id_salt("build_scroll")
             .show(ui, |ui| {
-                if primary_button(ui, "Export Build Guide (.md)").clicked() {
-                    self.show_dialog(FileDialogState::ExportGuide {
-                        path: format!("{}_build_guide.md", safe_stem(&assembly.name)),
-                    });
+                if primary_icon_button(ui, IconKind::Export, "Export Build Guide (.md)").clicked() {
+                    let default_name = format!("{}_build_guide.md", safe_stem(&assembly.name));
+                    self.open_native_guide_picker(&ctx, default_name);
                 }
 
                 ui.add_space(10.0);

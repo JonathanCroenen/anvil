@@ -5,8 +5,8 @@ use super::{draw_error_banner, draw_messages, draw_outdated_label};
 use crate::app::AnvilApp;
 use crate::strength::{Safety, format_safety_factor};
 use crate::theme::{
-    ACCENT_HOVER, ACCENT_SURFACE, AMBER, GREEN, RED, TEXT_MUTED, TEXT_SECONDARY, dock_toggle,
-    primary_button, section_label, status_pill, studio_card,
+    ACCENT_HOVER, ACCENT_SURFACE, AMBER, GREEN, IconKind, RED, TEXT_MUTED, TEXT_SECONDARY,
+    dock_toggle, primary_icon_button, section_label, status_pill, studio_card,
 };
 use anvil_core::{StressReport, StressResolution, SupportMode};
 use eframe::egui::{self, RichText};
@@ -95,7 +95,7 @@ impl AnvilApp {
                     self.draw_load_case(ui);
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if primary_button(ui, "Analyze Stress").clicked() {
+                        if primary_icon_button(ui, IconKind::Flame, "Analyze Stress").clicked() {
                             self.run_stress_analysis();
                         }
                         if ui

@@ -4,13 +4,13 @@
 use crate::app::{AnvilApp, BridgeStatus, WorkspaceMode};
 use crate::theme::{
     ACCENT, ACCENT_HOVER, ACCENT_SURFACE, AMBER, BG_CARD, BG_INPUT, BG_PILL, BORDER_SUBTLE, GREEN,
-    GREEN_SURFACE, RED, RED_SURFACE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, dock_toggle,
-    mode_tab, primary_button, section_label, sim_status_badge, status_pill, studio_card,
+    GREEN_SURFACE, IconKind, RED, RED_SURFACE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    colored_icon_button, dock_icon_toggle, dock_toggle, icon_menu_row, icon_pill_button,
+    mode_icon_tab, primary_icon_button, section_label, sim_status_badge, status_pill, studio_card,
 };
 use anvil_core::{ContactMode, ExportFormat, ExportLayout, InterferenceEvent, ParamOverrides};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke, Vec2};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 mod build;
 mod dock;
@@ -59,42 +59,24 @@ impl SectionAxis {
 
 #[derive(Debug, Clone)]
 pub enum FileDialogState {
-    OpenFile {
-        path: String,
-    },
-    SaveFile {
-        path: String,
-    },
     Export {
         format: ExportFormat,
-        path: String,
         include_payloads: bool,
         layout: ExportLayout,
-    },
-    ExportGuide {
-        path: String,
     },
 }
 
 impl AnvilApp {
-    pub(super) fn show_open_dialog(&mut self) {
-        let path = self
-            .current_file
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "examples/phone_stand.js".into());
-        self.show_dialog(FileDialogState::OpenFile { path });
-    }
-
-    /// Clean 3-zone top studio header bar: File/Examples/Parts | 5 Mode Tabs | Bridge & Drawer toggle.
+    /// Clean 3-zone top studio header bar: File & Parts | 5 Mode Tabs | Bridge, Follow & Inspector.
     pub(crate) fn draw_top_toolbar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.spacing_mut().interact_size.y = 28.0;
             // The mode tabs keep their room in a small window.
-            let narrow = ui.available_width() < 1080.0;
+            let narrow = ui.available_width() < 1180.0;
 
-            // --- Left: Brand, File menu, Undo/Redo, Examples, Parts sidebar toggle ---
+            // --- Left: Brand, File menu, Parts sidebar toggle, subtle model title ---
             ui.label(
                 RichText::new("ANVIL")
                     .strong()
@@ -102,30 +84,38 @@ impl AnvilApp {
                     .color(ACCENT_HOVER),
             );
 
-            ui.menu_button(RichText::new("File ▾").size(12.5).color(TEXT_PRIMARY), |ui| {
-                ui.set_min_width(170.0);
-                if ui.button("Open .js...").clicked() {
-                    self.show_open_dialog();
+            let file_btn = colored_icon_button(
+                ui,
+                IconKind::FolderOpen,
+                "File ▾",
+                BG_PILL,
+                BORDER_SUBTLE,
+                TEXT_PRIMARY,
+                CornerRadius::same(7),
+                28.0,
+            );
+            egui::Popup::menu(&file_btn).show(|ui| {
+                ui.set_min_width(188.0);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                if icon_menu_row(ui, IconKind::FolderOpen, "Open .js…", false).clicked() {
+                    self.open_native_script_picker(&ctx);
                     ui.close();
                 }
-                if ui.button("Save .js...").clicked() {
-                    let default_path = self
-                        .current_file
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| format!("{}.js", safe_stem(&self.assembly.name)));
-                    self.show_dialog(FileDialogState::SaveFile { path: default_path });
+                if icon_menu_row(ui, IconKind::Save, "Save .js…", false).clicked() {
+                    self.open_native_save_picker(&ctx);
                     ui.close();
                 }
                 ui.separator();
                 let has_model = !self.assembly.parts.is_empty();
                 if ui
-                    .add_enabled(has_model, egui::Button::new("Export STL..."))
+                    .add_enabled_ui(has_model, |ui| {
+                        icon_menu_row(ui, IconKind::Export, "Export STL…", false)
+                    })
+                    .inner
                     .clicked()
                 {
                     self.show_dialog(FileDialogState::Export {
                         format: ExportFormat::Stl,
-                        path: format!("{}.stl", safe_stem(&self.assembly.name)),
                         include_payloads: false,
                         layout: if self.mode == WorkspaceMode::Print {
                             ExportLayout::Print
@@ -136,12 +126,14 @@ impl AnvilApp {
                     ui.close();
                 }
                 if ui
-                    .add_enabled(has_model, egui::Button::new("Export 3MF..."))
+                    .add_enabled_ui(has_model, |ui| {
+                        icon_menu_row(ui, IconKind::Export, "Export 3MF…", false)
+                    })
+                    .inner
                     .clicked()
                 {
                     self.show_dialog(FileDialogState::Export {
                         format: ExportFormat::ThreeMf,
-                        path: format!("{}.3mf", safe_stem(&self.assembly.name)),
                         include_payloads: false,
                         layout: if self.mode == WorkspaceMode::Print {
                             ExportLayout::Print
@@ -153,17 +145,20 @@ impl AnvilApp {
                 }
                 ui.separator();
                 if ui
-                    .add_enabled(self.history.can_undo(), egui::Button::new("Undo  (Ctrl+Z)"))
+                    .add_enabled_ui(self.history.can_undo(), |ui| {
+                        icon_menu_row(ui, IconKind::Undo, "Undo  (Ctrl+Z)", false)
+                    })
+                    .inner
                     .clicked()
                 {
                     self.undo();
                     ui.close();
                 }
                 if ui
-                    .add_enabled(
-                        self.history.can_redo(),
-                        egui::Button::new("Redo  (Ctrl+Shift+Z)"),
-                    )
+                    .add_enabled_ui(self.history.can_redo(), |ui| {
+                        icon_menu_row(ui, IconKind::Redo, "Redo  (Ctrl+Shift+Z)", false)
+                    })
+                    .inner
                     .clicked()
                 {
                     self.redo();
@@ -171,31 +166,20 @@ impl AnvilApp {
                 }
             });
 
-            let current_label = self
-                .active_example_id
-                .and_then(|id| self.built_in_examples().iter().find(|e| e.id == id))
-                .map(|e| e.label)
-                .or((!self.assembly.parts.is_empty()).then_some(self.assembly.name.as_str()))
-                .unwrap_or("No model");
-            egui::ComboBox::from_id_salt("example_switcher")
-                .selected_text(RichText::new(current_label).size(12.5))
-                .width(if narrow { 112.0 } else { 168.0 })
-                .truncate()
-                .show_ui(ui, |ui| {
-                    for ex in self.built_in_examples() {
-                        let selected = self.active_example_id == Some(ex.id);
-                        if ui.selectable_label(selected, ex.label).clicked() {
-                            self.load_example(ex);
-                        }
-                    }
-                });
-
             self.draw_parts_toggle(ui, narrow);
+
+            if !self.assembly.parts.is_empty() && !narrow {
+                let model_name = self.assembly.name.as_str();
+                ui.add(
+                    egui::Label::new(RichText::new(model_name).size(12.0).color(TEXT_MUTED))
+                        .truncate(),
+                );
+            }
 
             // --- Center: Dedicated 5-mode segmented tab bar ---
             let avail_w = ui.available_width();
-            let tabs_w = 376.0;
-            let right_w = 248.0;
+            let tabs_w = 468.0;
+            let right_w = 274.0;
             // Centered in the window, so that they stay in place when the texts next to them change.
             let centered = ui.max_rect().center().x - tabs_w * 0.5 - ui.cursor().left();
             let lead_space = centered.min(avail_w - tabs_w - right_w).max(8.0);
@@ -210,50 +194,46 @@ impl AnvilApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
                         for mode in WorkspaceMode::ALL {
-                            if mode_tab(ui, self.mode == mode, mode.label()).clicked() {
+                            if mode_icon_tab(ui, mode.icon(), self.mode == mode, mode.label())
+                                .clicked()
+                            {
                                 self.set_mode(mode);
                             }
                         }
                     });
                 });
 
-            // --- Right: Subtle MCP bridge dot + contextual Inspector drawer toggle ---
+            // --- Right: Subtle MCP bridge dot + Follow + contextual Inspector drawer toggle ---
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
 
-                let drawer_label = if self.drawer_open {
-                    format!("{} ▸", self.mode.drawer_title())
-                } else {
-                    format!("◂ {}", self.mode.drawer_title())
-                };
                 let fill = if self.drawer_open {
                     ACCENT_SURFACE
                 } else {
                     BG_PILL
                 };
-                let stroke = Stroke::new(
-                    1.0,
-                    if self.drawer_open {
-                        ACCENT
-                    } else {
-                        BORDER_SUBTLE
-                    },
-                );
+                let border = if self.drawer_open {
+                    ACCENT
+                } else {
+                    BORDER_SUBTLE
+                };
                 let fg = if self.drawer_open {
                     ACCENT_HOVER
                 } else {
                     TEXT_PRIMARY
                 };
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(drawer_label).size(12.0).color(fg))
-                            .fill(fill)
-                            .stroke(stroke)
-                            .corner_radius(CornerRadius::same(7))
-                            .min_size(Vec2::new(0.0, 28.0)),
-                    )
-                    .on_hover_text("Toggle collapsible inspector drawer")
-                    .clicked()
+                if colored_icon_button(
+                    ui,
+                    IconKind::SidebarRight,
+                    self.mode.drawer_title(),
+                    fill,
+                    border,
+                    fg,
+                    CornerRadius::same(7),
+                    28.0,
+                )
+                .on_hover_text("Toggle collapsible inspector drawer")
+                .clicked()
                 {
                     self.drawer_open = !self.drawer_open;
                 }
@@ -264,33 +244,32 @@ impl AnvilApp {
                 } else {
                     BG_PILL
                 };
-                let follow_stroke = Stroke::new(
-                    1.0,
-                    if self.follow_mcp {
-                        ACCENT
-                    } else {
-                        BORDER_SUBTLE
-                    },
-                );
+                let follow_border = if self.follow_mcp {
+                    ACCENT
+                } else {
+                    BORDER_SUBTLE
+                };
                 let follow_fg = if self.follow_mcp {
                     ACCENT_HOVER
                 } else {
                     TEXT_MUTED
                 };
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Follow").size(12.0).color(follow_fg))
-                            .fill(follow_fill)
-                            .stroke(follow_stroke)
-                            .corner_radius(CornerRadius::same(7))
-                            .min_size(Vec2::new(0.0, 28.0)),
-                    )
-                    .on_hover_text(if self.follow_mcp {
-                        "Following MCP agent camera, mode, section plane & visibility (click to pause)"
-                    } else {
-                        "MCP Follow paused — click to automatically track the agent's viewport"
-                    })
-                    .clicked()
+                if colored_icon_button(
+                    ui,
+                    IconKind::Follow,
+                    "Follow",
+                    follow_fill,
+                    follow_border,
+                    follow_fg,
+                    CornerRadius::same(7),
+                    28.0,
+                )
+                .on_hover_text(if self.follow_mcp {
+                    "Following MCP agent camera, mode, section plane & visibility (click to pause)"
+                } else {
+                    "MCP Follow paused — click to automatically track the agent's viewport"
+                })
+                .clicked()
                 {
                     self.follow_mcp = !self.follow_mcp;
                 }
@@ -392,7 +371,16 @@ impl AnvilApp {
             section_label(ui, &self.assembly.name);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add_enabled(!self.params.is_empty(), egui::Button::new("Reset All"))
+                    .add_enabled_ui(!self.params.is_empty(), |ui| {
+                        icon_pill_button(
+                            ui,
+                            IconKind::Reset,
+                            Some("Reset All"),
+                            false,
+                            "Restore all parameters to their script defaults",
+                        )
+                    })
+                    .inner
                     .clicked()
                 {
                     self.edit_params(ParamOverrides::clear);
@@ -555,7 +543,7 @@ impl AnvilApp {
         });
 
         ui.horizontal(|ui| {
-            if primary_button(ui, "Evaluate").clicked() || ctrl_enter {
+            if primary_icon_button(ui, IconKind::Play, "Evaluate").clicked() || ctrl_enter {
                 self.evaluate_script_text();
             }
             ui.label(RichText::new("Ctrl+Enter").small().color(TEXT_MUTED));
@@ -737,7 +725,9 @@ impl AnvilApp {
                 ui.add_space(4.0);
                 studio_card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        if ui.button("Step 1/60s").clicked() {
+                        if dock_icon_toggle(ui, IconKind::StepForward, false, "Step 1/60s")
+                            .clicked()
+                        {
                             self.step_live_sim();
                             ctx.request_repaint();
                         }
@@ -896,7 +886,9 @@ impl AnvilApp {
                 "Run Verification Test"
             };
             if ui
-                .add_enabled_ui(!running, |ui| primary_button(ui, label))
+                .add_enabled_ui(!running, |ui| {
+                    primary_icon_button(ui, IconKind::Play, label)
+                })
                 .inner
                 .on_hover_text("Run the full scripted physics test & force sweep")
                 .clicked()
@@ -991,7 +983,7 @@ impl AnvilApp {
     }
 
     // -----------------------------------------------------------------------------------------
-    // Modal File & Export Dialogs
+    // Modal Export Options Dialog (triggers native file picker for destination)
     // -----------------------------------------------------------------------------------------
 
     pub(crate) fn draw_dialogs(&mut self, ctx: &egui::Context) {
@@ -1000,16 +992,13 @@ impl AnvilApp {
         };
 
         let mut keep_open = true;
-        let mut action: Option<DialogAction> = None;
+        let mut trigger_export: Option<(ExportFormat, bool, ExportLayout)> = None;
 
         let title = match &dialog {
-            FileDialogState::OpenFile { .. } => "Open Script (.js)",
-            FileDialogState::SaveFile { .. } => "Save Script (.js)",
             FileDialogState::Export { format, .. } => match format {
                 ExportFormat::Stl => "Export Binary STL",
                 ExportFormat::ThreeMf => "Export 3MF Assembly",
             },
-            FileDialogState::ExportGuide { .. } => "Export Build Guide (.md)",
         };
 
         egui::Window::new(title)
@@ -1017,90 +1006,34 @@ impl AnvilApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_min_width(420.0);
+                ui.set_min_width(340.0);
                 match &mut dialog {
-                    FileDialogState::OpenFile { path } => {
-                        ui.label(RichText::new("Script file path").small().color(TEXT_SECONDARY));
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(path).desired_width(f32::INFINITY),
-                        );
-                        let enter =
-                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            if primary_button(ui, "Open").clicked() || enter {
-                                action = Some(DialogAction::Open(PathBuf::from(path.trim())));
-                            }
-                            if ui.button("Cancel").clicked() {
-                                keep_open = false;
-                            }
-                        });
-                    }
-                    FileDialogState::SaveFile { path } => {
-                        ui.label(RichText::new("Destination path").small().color(TEXT_SECONDARY));
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(path).desired_width(f32::INFINITY),
-                        );
-                        let enter =
-                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            if primary_button(ui, "Save").clicked() || enter {
-                                action = Some(DialogAction::Save(PathBuf::from(path.trim())));
-                            }
-                            if ui.button("Cancel").clicked() {
-                                keep_open = false;
-                            }
-                        });
-                    }
                     FileDialogState::Export {
                         format,
-                        path,
                         include_payloads,
                         layout,
                     } => {
-                        ui.label(RichText::new("Output path").small().color(TEXT_SECONDARY));
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(path).desired_width(f32::INFINITY),
-                        );
-                        let enter =
-                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Layout:").color(TEXT_SECONDARY));
-                            ui.selectable_value(layout, ExportLayout::Assembled, "Assembled");
-                            ui.selectable_value(layout, ExportLayout::Print, "Print Plate");
+                            if dock_toggle(ui, *layout == ExportLayout::Assembled, "Assembled")
+                                .clicked()
+                            {
+                                *layout = ExportLayout::Assembled;
+                            }
+                            if dock_toggle(ui, *layout == ExportLayout::Print, "Print Plate")
+                                .clicked()
+                            {
+                                *layout = ExportLayout::Print;
+                            }
                         });
+                        ui.add_space(6.0);
                         ui.checkbox(include_payloads, "Include payload parts");
-                        ui.add_space(10.0);
+                        ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if primary_button(ui, "Export").clicked() || enter {
-                                action = Some(DialogAction::Export {
-                                    path: PathBuf::from(path.trim()),
-                                    format: *format,
-                                    include_payloads: *include_payloads,
-                                    layout: *layout,
-                                });
+                            if primary_icon_button(ui, IconKind::Export, "Export…").clicked() {
+                                trigger_export = Some((*format, *include_payloads, *layout));
                             }
-                            if ui.button("Cancel").clicked() {
-                                keep_open = false;
-                            }
-                        });
-                    }
-                    FileDialogState::ExportGuide { path } => {
-                        ui.label(RichText::new("Output Markdown path").small().color(TEXT_SECONDARY));
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(path).desired_width(f32::INFINITY),
-                        );
-                        let enter =
-                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            if primary_button(ui, "Export").clicked() || enter {
-                                action =
-                                    Some(DialogAction::ExportGuide(PathBuf::from(path.trim())));
-                            }
-                            if ui.button("Cancel").clicked() {
+                            if dock_icon_toggle(ui, IconKind::Clear, false, "Cancel").clicked() {
                                 keep_open = false;
                             }
                         });
@@ -1112,19 +1045,19 @@ impl AnvilApp {
                 }
             });
 
-        if let Some(act) = action {
-            let outcome = self.execute_dialog_action(act);
-            match outcome {
-                Ok(msg) => {
-                    self.set_status(msg, false);
-                    self.dialog_error = None;
-                    keep_open = false;
-                }
-                Err(err) => {
-                    self.dialog_error = Some(err);
-                    keep_open = true;
-                }
-            }
+        if let Some((format, include_payloads, layout)) = trigger_export {
+            let ext = match format {
+                ExportFormat::Stl => "stl",
+                ExportFormat::ThreeMf => "3mf",
+            };
+            let suffix = if layout == ExportLayout::Print {
+                "_print"
+            } else {
+                ""
+            };
+            let default_name = format!("{}{suffix}.{ext}", safe_stem(&self.assembly.name));
+            self.open_native_export_picker(ctx, format, include_payloads, layout, default_name);
+            keep_open = false;
         }
 
         if keep_open {
@@ -1133,65 +1066,6 @@ impl AnvilApp {
             self.dialog_error = None;
         }
     }
-
-    fn execute_dialog_action(&mut self, act: DialogAction) -> Result<String, String> {
-        match act {
-            DialogAction::Open(path) => self.open_script_file(&path),
-            DialogAction::Save(path) => self.save_script_file(&path),
-            DialogAction::Export {
-                path,
-                format,
-                include_payloads,
-                layout,
-            } => self.export_to_path(&path, format, include_payloads, layout),
-            DialogAction::ExportGuide(path) => self.export_build_guide(&path),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn submit_dialog(&mut self, dialog: FileDialogState) {
-        let act = match &dialog {
-            FileDialogState::OpenFile { path } => DialogAction::Open(PathBuf::from(path.trim())),
-            FileDialogState::SaveFile { path } => DialogAction::Save(PathBuf::from(path.trim())),
-            FileDialogState::Export {
-                format,
-                path,
-                include_payloads,
-                layout,
-            } => DialogAction::Export {
-                path: PathBuf::from(path.trim()),
-                format: *format,
-                include_payloads: *include_payloads,
-                layout: *layout,
-            },
-            FileDialogState::ExportGuide { path } => {
-                DialogAction::ExportGuide(PathBuf::from(path.trim()))
-            }
-        };
-        match self.execute_dialog_action(act) {
-            Ok(msg) => {
-                self.set_status(msg, false);
-                self.dialog = None;
-                self.dialog_error = None;
-            }
-            Err(err) => {
-                self.dialog = Some(dialog);
-                self.dialog_error = Some(err);
-            }
-        }
-    }
-}
-
-enum DialogAction {
-    Open(PathBuf),
-    Save(PathBuf),
-    Export {
-        path: PathBuf,
-        format: ExportFormat,
-        include_payloads: bool,
-        layout: ExportLayout,
-    },
-    ExportGuide(PathBuf),
 }
 
 pub(super) fn safe_stem(name: &str) -> String {

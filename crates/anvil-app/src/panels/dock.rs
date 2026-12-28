@@ -3,15 +3,15 @@
 //! Each workspace mode surfaces only its core controls cleanly inside the viewport so the 3D scene
 //! stays front-and-center and secondary details stay tucked inside the collapsible drawer.
 
-use super::{FileDialogState, SectionAxis, contact_mode_label, safe_stem};
+use super::{contact_mode_label, safe_stem};
 use crate::app::{AnvilApp, PoseSource, StressContextStyle, WorkspaceMode};
 use crate::overlay::{ViewportTool, bottom_dock_id};
 use crate::strength::{Safety, format_safety_factor};
 use crate::theme::{
-    ACCENT, ACCENT_HOVER, ACCENT_SURFACE, AMBER, AMBER_SURFACE, BG_PILL, BORDER_SUBTLE, GREEN,
-    GREEN_SURFACE, IconKind, RED, RED_SURFACE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    dock_divider, dock_toggle, floating_card_frame, floating_dock_frame, icon_menu_row,
-    icon_pill_button, primary_button, sim_status_badge, status_pill,
+    ACCENT_HOVER, ACCENT_SURFACE, AMBER, AMBER_SURFACE, BORDER_SUBTLE, GREEN, GREEN_SURFACE,
+    IconKind, RED, RED_SURFACE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, colored_icon_button,
+    dock_divider, dock_icon_toggle, dock_toggle, floating_card_frame, floating_dock_frame,
+    icon_menu_row, icon_pill_button, primary_icon_button, sim_status_badge, status_pill,
 };
 use anvil_core::{ExportFormat, ExportLayout};
 use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
@@ -68,12 +68,12 @@ impl AnvilApp {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                for tool in [
-                    ViewportTool::Inspect,
-                    ViewportTool::Measure,
-                    ViewportTool::Annotate,
+                for (tool, icon) in [
+                    (ViewportTool::Inspect, IconKind::Cursor),
+                    (ViewportTool::Measure, IconKind::Ruler),
+                    (ViewportTool::Annotate, IconKind::Annotate),
                 ] {
-                    if dock_toggle(ui, self.active_tool == tool, tool.label())
+                    if dock_icon_toggle(ui, icon, self.active_tool == tool, tool.label())
                         .on_hover_text(tool.hint())
                         .clicked()
                     {
@@ -83,7 +83,7 @@ impl AnvilApp {
 
                 if self.active_tool == ViewportTool::Measure
                     && (self.measure_a.is_some() || self.measure_b.is_some())
-                    && ui.button("Clear").clicked()
+                    && dock_icon_toggle(ui, IconKind::Clear, false, "Clear").clicked()
                 {
                     self.measure_a = None;
                     self.measure_b = None;
@@ -91,8 +91,8 @@ impl AnvilApp {
 
                 dock_divider(ui);
 
-                if dock_toggle(ui, self.section_enabled, "Section")
-                    .on_hover_text("Slice the model with an interactive section plane")
+                if dock_icon_toggle(ui, IconKind::Section, self.section_enabled, "Section")
+                    .on_hover_text("Toggle interactive 3D section cut gizmo in the viewport")
                     .clicked()
                 {
                     self.section_enabled = !self.section_enabled;
@@ -101,23 +101,6 @@ impl AnvilApp {
                             Self::default_section_offset(&self.assembly, self.section_axis);
                     }
                     self.sync_section_plane();
-                }
-
-                if self.section_enabled {
-                    for axis in [SectionAxis::X, SectionAxis::Y, SectionAxis::Z] {
-                        if dock_toggle(ui, self.section_axis == axis, axis.label()).clicked() {
-                            self.section_axis = axis;
-                            self.section_offset = Self::default_section_offset(&self.assembly, axis);
-                            self.sync_section_plane();
-                        }
-                    }
-                    if dock_toggle(ui, self.section_flip, "Flip")
-                        .on_hover_text("Flip which side of the section plane is kept")
-                        .clicked()
-                    {
-                        self.section_flip = !self.section_flip;
-                        self.sync_section_plane();
-                    }
                 }
 
                 dock_divider(ui);
@@ -131,13 +114,18 @@ impl AnvilApp {
 
                 dock_divider(ui);
 
-                if dock_toggle(ui, self.render_options.show_payloads, "Payloads")
-                    .on_hover_text("Show or hide reference payload objects")
-                    .clicked()
+                if dock_icon_toggle(
+                    ui,
+                    IconKind::Cube,
+                    self.render_options.show_payloads,
+                    "Payloads",
+                )
+                .on_hover_text("Show or hide reference payload objects")
+                .clicked()
                 {
                     self.render_options.show_payloads = !self.render_options.show_payloads;
                 }
-                if dock_toggle(ui, self.render_options.show_grid, "Grid")
+                if dock_icon_toggle(ui, IconKind::Grid, self.render_options.show_grid, "Grid")
                     .on_hover_text("Toggle build grid")
                     .clicked()
                 {
@@ -179,10 +167,10 @@ impl AnvilApp {
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if primary_button(ui, "Add Pin").clicked() || enter {
+                        if primary_icon_button(ui, IconKind::Pin, "Add Pin").clicked() || enter {
                             self.add_annotation_from_draft();
                         }
-                        if ui.button("Cancel").clicked() {
+                        if dock_icon_toggle(ui, IconKind::Clear, false, "Cancel").clicked() {
                             self.pending_annotation = None;
                             self.annotation_draft.clear();
                         }
@@ -280,23 +268,34 @@ impl AnvilApp {
     }
 
     fn draw_print_dock(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         floating_dock_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                if dock_toggle(ui, self.print_show_heatmap, "Overhang Heatmap")
-                    .on_hover_text("Highlight faces steeper than the overhang angle threshold")
-                    .clicked()
+                if dock_icon_toggle(
+                    ui,
+                    IconKind::Flame,
+                    self.print_show_heatmap,
+                    "Overhang Heatmap",
+                )
+                .on_hover_text("Highlight faces steeper than the overhang angle threshold")
+                .clicked()
                 {
                     self.print_show_heatmap = !self.print_show_heatmap;
                     self.render_options.overhang_heatmap = self.print_show_heatmap;
                 }
 
-                if dock_toggle(ui, self.print_auto_orient, "Auto-Orient")
-                    .on_hover_text(
-                        "Automatically lay each part flat on the face with minimal overhangs",
-                    )
-                    .clicked()
+                if dock_icon_toggle(
+                    ui,
+                    IconKind::AutoOrient,
+                    self.print_auto_orient,
+                    "Auto-Orient",
+                )
+                .on_hover_text(
+                    "Automatically lay each part flat on the face with minimal overhangs",
+                )
+                .clicked()
                 {
                     self.print_auto_orient = !self.print_auto_orient;
                     self.refresh_print_plate();
@@ -307,21 +306,25 @@ impl AnvilApp {
                 }
                 dock_divider(ui);
 
-                if primary_button(ui, "Export STL").clicked() {
-                    self.show_dialog(FileDialogState::Export {
-                        format: ExportFormat::Stl,
-                        path: format!("{}_print.stl", safe_stem(&self.assembly.name)),
-                        include_payloads: false,
-                        layout: ExportLayout::Print,
-                    });
+                if primary_icon_button(ui, IconKind::Export, "Export STL").clicked() {
+                    let default_name = format!("{}_print.stl", safe_stem(&self.assembly.name));
+                    self.open_native_export_picker(
+                        &ctx,
+                        ExportFormat::Stl,
+                        false,
+                        ExportLayout::Print,
+                        default_name,
+                    );
                 }
-                if dock_toggle(ui, false, "Export 3MF").clicked() {
-                    self.show_dialog(FileDialogState::Export {
-                        format: ExportFormat::ThreeMf,
-                        path: format!("{}_print.3mf", safe_stem(&self.assembly.name)),
-                        include_payloads: false,
-                        layout: ExportLayout::Print,
-                    });
+                if dock_icon_toggle(ui, IconKind::Export, false, "Export 3MF").clicked() {
+                    let default_name = format!("{}_print.3mf", safe_stem(&self.assembly.name));
+                    self.open_native_export_picker(
+                        &ctx,
+                        ExportFormat::ThreeMf,
+                        false,
+                        ExportLayout::Print,
+                        default_name,
+                    );
                 }
             });
         });
@@ -449,15 +452,20 @@ impl AnvilApp {
                         dock_divider(ui);
                     }
 
-                    if dock_toggle(ui, self.active_tool == ViewportTool::Grab, "Grab")
+                    if dock_icon_toggle(ui, IconKind::Hand, self.active_tool == ViewportTool::Grab, "Grab")
                         .on_hover_text("Drag any movable part live on the table (Shift+drag orbits)")
                         .clicked()
                     {
                         self.active_tool = ViewportTool::Grab;
                     }
-                    if dock_toggle(ui, self.active_tool == ViewportTool::Poke, "Impulse")
-                        .on_hover_text("Click any movable part to apply a crisp impulse")
-                        .clicked()
+                    if dock_icon_toggle(
+                        ui,
+                        IconKind::Bolt,
+                        self.active_tool == ViewportTool::Poke,
+                        "Impulse",
+                    )
+                    .on_hover_text("Click any movable part to apply a crisp impulse")
+                    .clicked()
                     {
                         self.active_tool = ViewportTool::Poke;
                     }
@@ -474,8 +482,12 @@ impl AnvilApp {
 
                     dock_divider(ui);
 
-                    let play_label = if self.live_playing { "Pause" } else { "Play" };
-                    if dock_toggle(ui, self.live_playing, play_label).clicked() {
+                    let (play_icon, play_label) = if self.live_playing {
+                        (IconKind::Pause, "Pause")
+                    } else {
+                        (IconKind::Play, "Play")
+                    };
+                    if dock_icon_toggle(ui, play_icon, self.live_playing, play_label).clicked() {
                         if self.live_playing {
                             self.live_playing = false;
                         } else {
@@ -484,7 +496,7 @@ impl AnvilApp {
                         }
                     }
 
-                    if primary_button(ui, "Reset")
+                    if primary_icon_button(ui, IconKind::Reset, "Reset")
                         .on_hover_text("Reset all parts to their starting positions on the table")
                         .clicked()
                     {
@@ -498,11 +510,16 @@ impl AnvilApp {
                         } else {
                             "Motors: Off"
                         };
-                        if dock_toggle(ui, self.live_motors_enabled, motor_lbl)
-                            .on_hover_text(
-                                "Turn motors off to spin gears & linkages freely by hand; turn on to run scripted motors",
-                            )
-                            .clicked()
+                        if dock_icon_toggle(
+                            ui,
+                            IconKind::Cog,
+                            self.live_motors_enabled,
+                            motor_lbl,
+                        )
+                        .on_hover_text(
+                            "Turn motors off to spin gears & linkages freely by hand; turn on to run scripted motors",
+                        )
+                        .clicked()
                         {
                             self.set_live_motors_enabled(!self.live_motors_enabled);
                             ctx.request_repaint();
@@ -512,9 +529,13 @@ impl AnvilApp {
                     let anchored = self.anchored_part_count();
                     if anchored > 0 {
                         dock_divider(ui);
-                        if amber_pill_button(ui, &format!("{anchored} anchored"))
-                            .on_hover_text("Click to release all anchored parts")
-                            .clicked()
+                        if amber_icon_pill_button(
+                            ui,
+                            IconKind::Anchor,
+                            &format!("{anchored} anchored"),
+                        )
+                        .on_hover_text("Click to release all anchored parts")
+                        .clicked()
                         {
                             self.unpin_all_live_parts();
                             ctx.request_repaint();
@@ -667,29 +688,36 @@ impl AnvilApp {
                     dock_divider(ui);
                 }
 
-                if dock_toggle(ui, self.show_stress_heatmap, "Heatmap").clicked() {
+                if dock_icon_toggle(ui, IconKind::Flame, self.show_stress_heatmap, "Heatmap")
+                    .clicked()
+                {
                     self.show_stress_heatmap = !self.show_stress_heatmap;
                     self.sync_stress_heatmap();
                 }
 
                 if self.display_assembly().parts.len() > 1 {
                     dock_divider(ui);
-                    for style in [
-                        StressContextStyle::Solid,
-                        StressContextStyle::Ghost,
-                        StressContextStyle::Isolate,
+                    for (style, icon) in [
+                        (StressContextStyle::Solid, IconKind::Solid),
+                        (StressContextStyle::Ghost, IconKind::Ghost),
+                        (StressContextStyle::Isolate, IconKind::Isolate),
                     ] {
-                        if dock_toggle(ui, self.stress_context_style == style, style.label())
-                            .on_hover_text(match style {
-                                StressContextStyle::Solid => "Show surrounding parts solid",
-                                StressContextStyle::Ghost => {
-                                    "Make surrounding parts translucent so internal stress stays visible"
-                                }
-                                StressContextStyle::Isolate => {
-                                    "Hide surrounding parts to isolate the stressed part"
-                                }
-                            })
-                            .clicked()
+                        if dock_icon_toggle(
+                            ui,
+                            icon,
+                            self.stress_context_style == style,
+                            style.label(),
+                        )
+                        .on_hover_text(match style {
+                            StressContextStyle::Solid => "Show surrounding parts solid",
+                            StressContextStyle::Ghost => {
+                                "Make surrounding parts translucent so internal stress stays visible"
+                            }
+                            StressContextStyle::Isolate => {
+                                "Hide surrounding parts to isolate the stressed part"
+                            }
+                        })
+                        .clicked()
                         {
                             self.stress_context_style = style;
                             self.stress_part_opacity.clear();
@@ -698,7 +726,7 @@ impl AnvilApp {
                     }
                 }
 
-                if dock_toggle(ui, self.drawer_open, "Custom Load...")
+                if dock_icon_toggle(ui, IconKind::Sliders, self.drawer_open, "Custom Load...")
                     .on_hover_text("Open custom force vector & support settings")
                     .clicked()
                 {
@@ -762,33 +790,29 @@ impl AnvilApp {
                 let last = steps.len().saturating_sub(1);
 
                 if ui
-                    .add_enabled(
-                        idx > 0,
-                        egui::Button::new("◀ Prev")
-                            .fill(BG_PILL)
-                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(7))
-                            .min_size(Vec2::new(66.0, 28.0)),
-                    )
+                    .add_enabled_ui(idx > 0, |ui| {
+                        dock_icon_toggle(ui, IconKind::Prev, false, "Prev")
+                    })
+                    .inner
                     .clicked()
                 {
                     self.assembly_autoplay = false;
                     self.select_build_step(idx - 1);
                 }
 
-                if dock_toggle(ui, false, "↻ Replay")
+                if dock_icon_toggle(ui, IconKind::Reset, false, "Replay")
                     .on_hover_text("Replay this step's slide-in animation")
                     .clicked()
                 {
                     self.replay_build_step();
                 }
 
-                let play_lbl = if self.assembly_autoplay {
-                    "❚❚ Pause"
+                let (play_icon, play_lbl) = if self.assembly_autoplay {
+                    (IconKind::Pause, "Pause")
                 } else {
-                    "▶ Play All"
+                    (IconKind::Play, "Play All")
                 };
-                if dock_toggle(ui, self.assembly_autoplay, play_lbl)
+                if dock_icon_toggle(ui, play_icon, self.assembly_autoplay, play_lbl)
                     .on_hover_text("Animate through all assembly steps automatically")
                     .clicked()
                 {
@@ -796,25 +820,10 @@ impl AnvilApp {
                 }
 
                 if ui
-                    .add_enabled(
-                        idx < last,
-                        egui::Button::new(RichText::new("Next ▶").strong().color(if idx < last {
-                            Color32::WHITE
-                        } else {
-                            TEXT_MUTED
-                        }))
-                        .fill(if idx < last { ACCENT } else { BG_PILL })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if idx < last {
-                                ACCENT_HOVER
-                            } else {
-                                BORDER_SUBTLE
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(7))
-                        .min_size(Vec2::new(72.0, 28.0)),
-                    )
+                    .add_enabled_ui(idx < last, |ui| {
+                        primary_icon_button(ui, IconKind::Next, "Next")
+                    })
+                    .inner
                     .clicked()
                 {
                     self.assembly_autoplay = false;
@@ -833,6 +842,20 @@ fn amber_pill_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
             .stroke(Stroke::new(1.0, AMBER))
             .corner_radius(CornerRadius::same(99))
             .min_size(Vec2::new(0.0, 26.0)),
+    )
+}
+
+/// Clickable amber pill with a leading vector icon.
+fn amber_icon_pill_button(ui: &mut egui::Ui, icon: IconKind, label: &str) -> egui::Response {
+    colored_icon_button(
+        ui,
+        icon,
+        label,
+        AMBER_SURFACE,
+        AMBER,
+        AMBER,
+        CornerRadius::same(99),
+        26.0,
     )
 }
 

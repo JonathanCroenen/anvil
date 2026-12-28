@@ -3,8 +3,9 @@
 use crate::app::{AnvilApp, WorkspaceMode};
 use crate::theme::{
     ACCENT, ACCENT_HOVER, ACCENT_SURFACE, AMBER, AMBER_SURFACE, BG_CARD, BG_PILL, BORDER_STRONG,
-    BORDER_SUBTLE, GREEN, GREEN_SURFACE, IconKind, RED, RED_SURFACE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    compact_pill, icon_pill_button, section_label, status_pill, studio_card,
+    BORDER_SUBTLE, GREEN, GREEN_SURFACE, IconKind, RED, RED_SURFACE, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, colored_icon_button, compact_pill, icon_pill_button, section_label,
+    status_pill, studio_card,
 };
 use anvil_core::{JointDef, Part};
 use eframe::egui::{
@@ -56,16 +57,18 @@ impl AnvilApp {
         } else {
             "List all parts to show, hide, fade or anchor them"
         };
-        let clicked = ui
-            .add(
-                egui::Button::new(RichText::new(label).size(12.0).color(fg))
-                    .fill(fill)
-                    .stroke(Stroke::new(1.0, border))
-                    .corner_radius(CornerRadius::same(7))
-                    .min_size(Vec2::new(0.0, 28.0)),
-            )
-            .on_hover_text(format!("{status}\n{hint}").trim_start())
-            .clicked();
+        let clicked = colored_icon_button(
+            ui,
+            IconKind::SidebarLeft,
+            &label,
+            fill,
+            border,
+            fg,
+            CornerRadius::same(7),
+            28.0,
+        )
+        .on_hover_text(format!("{status}\n{hint}").trim_start())
+        .clicked();
         if clicked {
             self.parts_sidebar_open = !open;
         }
@@ -176,37 +179,62 @@ impl AnvilApp {
     }
 
     fn draw_part_card(&mut self, ui: &mut egui::Ui, part: &Part) {
-        let highlighted = self.render_options.highlight_part.as_deref() == Some(&part.name);
+        let pinned = self.render_options.highlight_part.as_deref() == Some(&part.name);
         let hidden = self.user_hidden_parts.contains(&part.name);
-        let border = if highlighted {
+
+        let mut prepared = egui::Frame::NONE
+            .fill(BG_CARD)
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(9))
+            .begin(ui);
+
+        let control_interacted = {
+            let ui = &mut prepared.content_ui;
+            ui.set_width(ui.available_width());
+            self.draw_part_title(ui, part, pinned, hidden);
+            let size = part.stats.size_mm;
+            ui.label(
+                RichText::new(format!(
+                    "{:.1} g  ·  {:.1} × {:.1} × {:.1} mm  ·  {}",
+                    part.stats.mass_g, size[0], size[1], size[2], part.material.name
+                ))
+                .small()
+                .color(if hidden { TEXT_MUTED } else { TEXT_SECONDARY }),
+            );
+            draw_collider_badge(ui, &part.stats.collider_kind);
+            ui.add_space(2.0);
+            self.draw_part_controls(ui, part, hidden)
+        };
+
+        let card_rect = prepared.allocate_space(ui).rect;
+        let overlay_blocking =
+            egui::Popup::is_any_open(ui.ctx()) || self.dialog.is_some() || self.context_menu.is_some();
+        let card_hovered = !overlay_blocking && ui.rect_contains_pointer(card_rect);
+
+        if card_hovered {
+            self.sidebar_hover_part = Some(part.name.clone());
+            if !control_interacted {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if ui.input(|i| i.pointer.primary_clicked()) {
+                    self.render_options.highlight_part = (!pinned).then(|| part.name.clone());
+                }
+            }
+        }
+
+        let is_pinned_now = self.render_options.highlight_part.as_deref() == Some(&part.name);
+        prepared.frame.fill = if card_hovered { BG_PILL } else { BG_CARD };
+        prepared.frame.stroke = if is_pinned_now {
             Stroke::new(1.5, ACCENT)
+        } else if card_hovered {
+            Stroke::new(1.2, ACCENT_HOVER.gamma_multiply(0.85))
         } else {
             Stroke::new(1.0, BORDER_SUBTLE)
         };
-        egui::Frame::NONE
-            .fill(BG_CARD)
-            .stroke(border)
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::same(9))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                self.draw_part_title(ui, part, highlighted, hidden);
-                let size = part.stats.size_mm;
-                ui.label(
-                    RichText::new(format!(
-                        "{:.1} g  ·  {:.1} × {:.1} × {:.1} mm  ·  {}",
-                        part.stats.mass_g, size[0], size[1], size[2], part.material.name
-                    ))
-                    .small()
-                    .color(if hidden { TEXT_MUTED } else { TEXT_SECONDARY }),
-                );
-                draw_collider_badge(ui, &part.stats.collider_kind);
-                ui.add_space(2.0);
-                self.draw_part_controls(ui, part, hidden);
-            });
+        prepared.paint(ui);
     }
 
-    /// Color swatch, name and badges. Clicking the name highlights the part in the viewport.
+    /// Color swatch, name and badges. Clicking anywhere on the card toggles the part highlight.
     fn draw_part_title(
         &mut self,
         ui: &mut egui::Ui,
@@ -222,6 +250,10 @@ impl AnvilApp {
             if hidden {
                 swatch = swatch.gamma_multiply(0.35);
                 name = name.color(TEXT_MUTED).strikethrough();
+            } else if highlighted {
+                name = name.color(ACCENT_HOVER);
+            } else {
+                name = name.color(TEXT_PRIMARY);
             }
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
             ui.painter().rect(
@@ -252,25 +284,16 @@ impl AnvilApp {
                         .on_hover_text("The script holds this part in place");
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let hint = if highlighted {
-                        "Clear the highlight"
-                    } else {
-                        "Highlight in the 3D viewport"
-                    };
-                    if ui
-                        .add(egui::Button::selectable(highlighted, name).truncate())
-                        .on_hover_text(format!("{}\n{hint}", part.name))
-                        .clicked()
-                    {
-                        self.render_options.highlight_part =
-                            (!highlighted).then(|| part.name.clone());
-                    }
+                    ui.add(egui::Label::new(name).truncate());
                 });
             });
         });
     }
 
-    fn draw_part_controls(&mut self, ui: &mut egui::Ui, part: &Part, hidden: bool) {
+    /// Draws the per-part visibility, isolation, anchor, and opacity buttons.
+    /// Returns `true` if the pointer is hovering or clicking one of those inner controls.
+    fn draw_part_controls(&mut self, ui: &mut egui::Ui, part: &Part, hidden: bool) -> bool {
+        let mut interacted = false;
         let opacity = self.effective_part_opacity(&part.name);
         // Assembly mode only draws the parts that the steps so far have added.
         let not_in_step = self.mode == WorkspaceMode::Assembly && opacity <= 0.0;
@@ -281,7 +304,9 @@ impl AnvilApp {
             } else {
                 (IconKind::Eye, "Hide part in the 3D viewport")
             };
-            if icon_pill_button(ui, icon, None, hidden, hint).clicked() {
+            let eye = icon_pill_button(ui, icon, None, hidden, hint);
+            interacted |= eye.hovered() || eye.clicked();
+            if eye.clicked() {
                 self.toggle_part_hidden(&part.name);
             }
             if self.display_assembly().parts.len() > 1 {
@@ -291,7 +316,9 @@ impl AnvilApp {
                 } else {
                     "Isolate part (hide all others)"
                 };
-                if icon_pill_button(ui, IconKind::Isolate, None, isolated, hint).clicked() {
+                let iso = icon_pill_button(ui, IconKind::Isolate, None, isolated, hint);
+                interacted |= iso.hovered() || iso.clicked();
+                if iso.clicked() {
                     self.isolate_part(&part.name);
                 }
             }
@@ -302,7 +329,9 @@ impl AnvilApp {
                 } else {
                     "Anchor in space: hold this part while you move the others"
                 };
-                if icon_pill_button(ui, IconKind::Pin, None, anchored, hint).clicked() {
+                let pin = icon_pill_button(ui, IconKind::Pin, None, anchored, hint);
+                interacted |= pin.hovered() || pin.clicked();
+                if pin.clicked() {
                     self.toggle_live_pin(&part.name);
                 }
             }
@@ -318,7 +347,7 @@ impl AnvilApp {
             }
         });
         if hidden || not_in_step {
-            return;
+            return interacted;
         }
         ui.horizontal(|ui| {
             let gap = 4.0;
@@ -327,11 +356,14 @@ impl AnvilApp {
             let width = (ui.available_width() - gap * (count - 1.0)) / count;
             for preset in OPACITY_PRESETS {
                 let active = (opacity * 100.0 - preset as f32).abs() < 0.5;
-                if compact_pill(ui, active, &format!("{preset}%"), width).clicked() {
+                let pill = compact_pill(ui, active, &format!("{preset}%"), width);
+                interacted |= pill.hovered() || pill.clicked();
+                if pill.clicked() {
                     self.set_part_opacity(&part.name, preset as f32 / 100.0);
                 }
             }
         });
+        interacted
     }
 }
 

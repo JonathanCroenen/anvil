@@ -81,12 +81,12 @@ fn assembly_mode_installs_and_animates_parts_step_by_step() {
     assert_eq!(opacities(&gui), second);
     assert_eq!(highlight(&gui), Some("post"));
 
-    gui.click_text("Next ▶");
+    gui.click_text("Next");
     assert!(gui.shows_text("STEP 3 / 3"));
     assert_eq!(opacities(&gui), third);
     assert_eq!(highlight(&gui), None, "two parts at once");
 
-    gui.click_text("◀ Prev");
+    gui.click_text("Prev");
     assert_eq!(opacities(&gui), second);
 
     // Leaving Assembly mode clears step opacities and restores normal CAD view.

@@ -3,7 +3,9 @@
 mod app;
 mod bridge;
 mod cli;
+#[cfg(test)]
 mod examples;
+mod file_picker;
 mod http;
 mod overlay;
 mod panels;

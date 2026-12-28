@@ -25,9 +25,17 @@ fn startup_without_a_file_waits_for_a_design() {
         assert_eq!(gui.app.launched_by_mcp, waiting);
         assert!(gui.app.script_editor.is_empty());
         assert!(gui.app.assembly.parts.is_empty());
-        assert_eq!(gui.app.active_example_id, None);
-        for text in ["Anvil CAD Studio", status, "Open .js File…", "No model"] {
+        for text in ["Anvil CAD Studio", status, "Open .js File…"] {
             assert!(gui.shows_text(text), "no `{text}`");
+        }
+        // No built-in examples or example picker appear anywhere in the UI.
+        for absent in [
+            "Load Example",
+            "Phone Stand",
+            "Meshing Gears",
+            "Pixel 8 Pro MagSafe Case",
+        ] {
+            assert!(!gui.shows_text(absent), "unexpected example UI `{absent}`");
         }
 
         let response = handle_command(&gui.app.shared, BridgeCommand::GetState);
@@ -81,18 +89,33 @@ fn an_agent_script_replaces_the_waiting_card() {
 }
 
 #[test]
-fn the_waiting_card_opens_files_and_examples() {
+fn the_waiting_card_opens_files_via_native_picker() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/meshing_gears.js");
     let mut gui = empty_gui(BridgeStatus::Disabled, false);
-    gui.click_text("Open .js File…");
-    assert!(matches!(gui.app.dialog, Some(FileDialogState::OpenFile { .. })));
     assert!(!gui.shows_text("Load Example"));
-    gui.click_text("Cancel");
-    assert!(gui.app.dialog.is_none());
+    assert!(!gui.shows_text("Meshing Gears"));
 
-    gui.click_text("Meshing Gears");
-    assert_eq!(gui.app.active_example_id, Some("meshing_gears"));
+    // Cancelling the native picker keeps the waiting card up cleanly.
+    gui.app.file_picker_hook = Some(Box::new(|req| {
+        assert!(matches!(req, FilePickRequest::OpenScript { .. }));
+        None
+    }));
+    gui.click_text("Open .js File…");
+    gui.frame();
+    assert!(gui.app.is_waiting_for_design());
+
+    // Picking a .js file loads it immediately, dismisses the waiting card, and fits the camera.
+    let picked = path.clone();
+    gui.app.file_picker_hook = Some(Box::new(move |req| {
+        assert!(matches!(req, FilePickRequest::OpenScript { .. }));
+        Some(picked.clone())
+    }));
+    gui.click_text("Open .js File…");
+    gui.frame();
+    assert!(!gui.app.is_waiting_for_design());
+    assert_eq!(gui.app.current_file, Some(path));
     assert_eq!(gui.app.active_script, MESHING_GEARS_JS);
-    assert!(!gui.shows_text("Load Example"));
+    assert!(!gui.shows_text("Anvil CAD Studio"));
     assert_fitted(&gui.app);
     gui.assert_consistent();
 }

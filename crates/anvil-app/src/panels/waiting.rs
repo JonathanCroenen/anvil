@@ -2,19 +2,16 @@
 
 use crate::app::{AnvilApp, BridgeStatus};
 use crate::theme::{
-    AMBER, GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, dock_toggle, floating_card_frame,
-    primary_button,
+    AMBER, GREEN, IconKind, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, floating_card_frame,
+    primary_icon_button,
 };
 use eframe::egui::{self, Align2, Color32, Margin, Rect, RichText, Sense, Vec2};
 
-/// Bundled examples with a button on the card.
-const CARD_EXAMPLES: [&str; 2] = ["phone_stand", "meshing_gears"];
-const CARD_WIDTH: f32 = 440.0;
+const CARD_WIDTH: f32 = 400.0;
 
 impl AnvilApp {
-    /// Says what the empty window waits for, and offers a file or an example instead.
+    /// Says what the empty window waits for, and offers the native file picker to open a script.
     pub(crate) fn draw_waiting_card(&mut self, ctx: &egui::Context, viewport_rect: Rect) {
-        // The file dialog takes the same place.
         if !self.is_waiting_for_design() || self.dialog.is_some() {
             return;
         }
@@ -38,27 +35,20 @@ impl AnvilApp {
                             .color(TEXT_PRIMARY),
                     );
                     ui.horizontal_top(|ui| {
-                        let (dot, _) = ui.allocate_exact_size(Vec2::new(8.0, 16.0), Sense::hover());
+                        let (dot, _) =
+                            ui.allocate_exact_size(Vec2::new(8.0, 16.0), Sense::hover());
                         ui.painter().circle_filled(dot.center(), 4.0, dot_color);
                         ui.add(
-                            egui::Label::new(RichText::new(status).size(13.0).color(TEXT_SECONDARY))
-                                .wrap(),
+                            egui::Label::new(
+                                RichText::new(status).size(13.0).color(TEXT_SECONDARY),
+                            )
+                            .wrap(),
                         );
                     });
                     ui.add_space(12.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if primary_button(ui, "Open .js File…").clicked() {
-                            self.show_open_dialog();
-                        }
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("Load Example").size(12.0).color(TEXT_MUTED));
-                        let examples = self.built_in_examples().iter();
-                        for example in examples.filter(|e| CARD_EXAMPLES.contains(&e.id)) {
-                            if dock_toggle(ui, false, example.label).clicked() {
-                                self.load_example(example);
-                            }
-                        }
-                    });
+                    if primary_icon_button(ui, IconKind::FolderOpen, "Open .js File…").clicked() {
+                        self.open_native_script_picker(ctx);
+                    }
                 });
             });
     }

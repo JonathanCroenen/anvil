@@ -77,27 +77,27 @@ fn undo_and_redo_restore_scripts_and_parameters_on_the_bridge() {
 fn undoing_a_switch_brings_back_the_design_and_its_file() {
     let dir = TempDir::new("undo_switch");
     let file = dir.file("mine.js", PLATE_JS);
+    let gears_file = dir.file("gears.js", MESHING_GEARS_JS);
+    let stand_file = dir.file("stand.js", PHONE_STAND_JS);
     let mut gui = Gui::new(PUSHED_JS);
     gui.app.open_script_file(&file).unwrap();
     set_param(&mut gui, "w", 30.0);
-    let (gears, stand) = (&BUILT_IN_EXAMPLES[1], &BUILT_IN_EXAMPLES[0]);
-    gui.app.load_example(gears);
-    gui.app.load_example(stand);
+    gui.app.open_script_file(&gears_file).unwrap();
+    gui.app.open_script_file(&stand_file).unwrap();
     set_param(&mut gui, "width", 80.0);
 
     gui.app.undo();
-    assert_eq!(gui.app.active_example_id, Some(stand.id));
+    assert_eq!(gui.app.current_file.as_deref(), Some(stand_file.as_path()));
     assert!(gui.app.params.is_empty());
     gui.app.undo();
-    assert_eq!(gui.app.active_example_id, Some(gears.id));
-    assert_eq!(gui.app.script_editor, gears.script);
+    assert_eq!(gui.app.current_file.as_deref(), Some(gears_file.as_path()));
+    assert_eq!(gui.app.script_editor, MESHING_GEARS_JS);
     let bounds = gui.app.assembly.bounds();
     assert!(near(gui.app.camera.target.to_array(), bounds.center()));
     gui.app.undo();
     assert_eq!(gui.app.active_script, PLATE_JS);
     assert_eq!(gui.app.params, overrides(&[("w", 30.0)]));
     assert_eq!(gui.app.current_file.as_deref(), Some(file.as_path()));
-    assert_eq!(gui.app.active_example_id, None);
     gui.assert_consistent();
 
     // A file that this design was saved to since the change is not forgotten.
