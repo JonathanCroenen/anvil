@@ -371,17 +371,39 @@ pub fn posed(assembly: &Assembly, poses: &BTreeMap<String, Pose>) -> Assembly {
 /// Overhangs of the printed parts from diagonally below and from straight below, with the parts at
 /// `print_poses`.
 ///
-/// By default the parts of a multi-part assembly keep their designed orientation and are laid out
-/// on `Z = 0` spaced apart, so lower parts do not hide upper parts' undersides.
+/// In [`anvil_core::PrintMode::Separate`], a multi-part assembly without `print_poses` is laid out
+/// flat on `Z = 0` spaced apart so lower parts do not hide upper parts' undersides. In
+/// [`anvil_core::PrintMode::InPlace`], assembled poses are kept relative to a single shared build
+/// plate at `Z = 0` so suspended captive parts show overhangs accurately.
 pub fn overhang_heatmap(
     renderer: &OffscreenRenderer,
     assembly: &Assembly,
     overhang_angle_deg: f32,
     print_poses: Option<&BTreeMap<String, Pose>>,
+    print_mode: anvil_core::PrintMode,
+    bed_xy_mm: [f32; 2],
 ) -> Result<Vec<u8>> {
     let grid = Grid::for_count(2);
+    let in_place = print_poses.is_none() && print_mode == anvil_core::PrintMode::InPlace;
     let assembly = &match print_poses {
         Some(poses) => posed(assembly, poses),
+        None if in_place => {
+            let bounds = assembly
+                .printable_parts()
+                .fold(anvil_core::Aabb3::empty(), |acc, part| {
+                    acc.union(&part.mesh.transformed(part.initial_pose.to_mat4()).bounds())
+                });
+            let shift_z = if bounds.is_valid() { -bounds.min[2] } else { 0.0 };
+            let shifted: BTreeMap<String, Pose> = assembly
+                .printable_parts()
+                .map(|part| {
+                    let mut pose = part.initial_pose;
+                    pose.position[2] += shift_z;
+                    (part.name.clone(), pose)
+                })
+                .collect();
+            posed(assembly, &shifted)
+        }
         None if assembly.printable_parts().count() > 1 => posed(
             assembly,
             &anvil_core::compute_flat_pack_poses(assembly, false, DEFAULT_PRINT_SPACING_MM),
@@ -395,6 +417,11 @@ pub fn overhang_heatmap(
         overhang_angle_deg,
         show_payloads: false,
         show_grid: false,
+        stage: if in_place {
+            anvil_render::SceneStage::PrintBed { size_mm: bed_xy_mm }
+        } else {
+            anvil_render::SceneStage::StudioGrid
+        },
         ..RenderOptions::default()
     };
     let [width, height] = grid.cell_size([options.width, options.height]);

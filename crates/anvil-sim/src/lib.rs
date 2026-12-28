@@ -23,8 +23,8 @@ pub use physics::{
     run_simulation, run_simulation_with_options, run_simulation_with_timeout,
 };
 pub use printability::{
-    analyze_printability, analyze_printability_with_poses, compute_optimal_print_layout,
-    compute_optimal_print_layout_for_bed, compute_overhang_severity_per_triangle,
-    compute_print_export_poses,
+    analyze_printability, analyze_printability_with_mode, analyze_printability_with_poses,
+    compute_optimal_print_layout, compute_optimal_print_layout_for_bed,
+    compute_overhang_severity_per_triangle, compute_print_export_poses, part_fits_bed,
 };
 pub use stress::analyze_stress;

@@ -7,10 +7,11 @@ use crate::geom::{MAX_COMPOUND_UNION_HULLS, Solid, convex_hull_points, rotation_
 use crate::runtime::HostRef;
 use anvil_core::{
     Assembly, AssemblyStep, BomItem, ColliderHint, JointDef, JointKind, LoadCase, Material,
-    MotionExpectation, ParamDef, ParamOverrides, Part, PartStats, PhysicsSceneDef, Pose, PushDef,
-    SimTestDef, StepCameraView, StepPartMotion, StressCaseDef, StressResolution, SupportMode,
+    MotionExpectation, OverlapAllowance, ParamDef, ParamOverrides, Part, PartStats,
+    PhysicsSceneDef, Pose, PushDef, SimTestDef, StepCameraView, StepPartMotion, StressCaseDef,
+    StressResolution, SupportMode,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use anyhow::{Result as AnyResult, bail, ensure};
 use glam::DQuat;
 use rquickjs::class::{JsClass, Readable, Trace, Tracer};
@@ -60,7 +61,7 @@ pub const ASSEMBLY_METHODS: &[Entry] = &[
         add_part(a, "payload", true)
     }),
     (
-        "joint({ name, kind, parent, child, anchor, axis, limits?, motor_velocity?, motor_max_force?, gear_ratio? })",
+        "joint({ name, kind, parent, child, anchor, axis, limits?, motor_velocity?, motor_max_force?, gear_ratio?, contacts? })",
         add_joint,
     ),
     ("test(name, opts?)", add_test),
@@ -436,11 +437,24 @@ fn add_joint<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         "motor_velocity",
         "motor_max_force",
         "gear_ratio",
+        "contacts",
     ];
     let unnamed = a.opts(0, "joint()", keys)?;
     let name = unnamed.require("name", unnamed.string("name")?)?;
     let o = a.opts(0, &format!("joint({name:?})"), keys)?;
     let kind: JointKind = o.require("kind", o.choice("kind")?)?;
+    let contacts = o.boolean("contacts")?.unwrap_or(false);
+    if contacts
+        && !matches!(
+            kind,
+            JointKind::Revolute | JointKind::Prismatic | JointKind::Spherical
+        )
+    {
+        return Err(o.error(
+            "`contacts: true` is only supported on \"revolute\", \"prismatic\", and \"spherical\" joints \
+             (use `contact_mode: \"full_contact\"` for tooth contact on gears/racks)",
+        ));
+    }
 
     let mut anchor = f32_vec(&o, "anchor")?;
     let mut axis = o.direction("axis")?;
@@ -469,6 +483,7 @@ fn add_joint<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         motor_velocity: f32_opt(&o, "motor_velocity")?,
         motor_max_force: f32_non_neg(&o, "motor_max_force")?,
         gear_ratio: f32_opt(&o, "gear_ratio")?,
+        contacts,
         name,
     };
     let mut assembly = a.host.assembly.borrow_mut();
@@ -555,6 +570,19 @@ fn parse_param_overrides<'js>(o: &Opts<'js>) -> Result<ParamOverrides> {
     Ok(map)
 }
 
+fn add_overlap_allowance(o: &Opts<'_>) -> Result<OverlapAllowance> {
+    let a = o.require("a", o.string("a")?)?;
+    let b = o.require("b", o.string("b")?)?;
+    if a.trim().is_empty() || b.trim().is_empty() {
+        return Err(o.error("`a` and `b` must be non-empty part names"));
+    }
+    if a == b {
+        return Err(o.error(format!("`a` and `b` are both {a:?}")));
+    }
+    let max_mm = o.require("max_mm", f32_non_neg(o, "max_mm")?)?;
+    Ok(OverlapAllowance { a, b, max_mm })
+}
+
 fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
     let name = a.string(0, "name")?;
     let keys = &[
@@ -574,6 +602,8 @@ fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         "params",
         "expect",
         "check",
+        "allow_overlap",
+        "clearance_samples",
     ];
     let o = a.opts(1, &format!("test({name:?})"), keys)?;
     let push_keys = &["target", "point", "dir", "force_n", "start_s", "duration_s"];
@@ -587,6 +617,35 @@ fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         "max_tilt_deg",
     ];
     let expect = o.list("expect", expect_keys)?;
+    let overlap_keys = &["a", "b", "max_mm"];
+    let allow_overlap_opts = o.list("allow_overlap", overlap_keys)?;
+    let allow_overlap: Vec<OverlapAllowance> = allow_overlap_opts
+        .iter()
+        .map(add_overlap_allowance)
+        .collect::<Result<_>>()?;
+    let mut seen_pairs = HashSet::new();
+    for entry in &allow_overlap {
+        let pair = if entry.a <= entry.b {
+            (entry.a.as_str(), entry.b.as_str())
+        } else {
+            (entry.b.as_str(), entry.a.as_str())
+        };
+        if !seen_pairs.insert(pair) {
+            return Err(o.error(format!(
+                "`allow_overlap` lists pair ({:?}, {:?}) more than once",
+                entry.a, entry.b
+            )));
+        }
+    }
+    let clearance_samples = match o.count("clearance_samples")? {
+        Some(n) if !(2..=2000).contains(&n) => {
+            return Err(o.error(format!(
+                "`clearance_samples` must be between 2 and 2000, got {n}"
+            )));
+        }
+        Some(n) => Some(n as usize),
+        None => None,
+    };
     let check = o
         .function_source("check")?
         .map(|source| validate_sim_check(&source).map_err(|e| o.error(e)))
@@ -612,6 +671,8 @@ fn add_test<'js>(a: &Args<'js>) -> Result<Value<'js>> {
         params,
         expect: expect.iter().map(add_expectation).collect::<Result<_>>()?,
         check,
+        allow_overlap,
+        clearance_samples,
         name,
     };
     let mut assembly = a.host.assembly.borrow_mut();
@@ -925,6 +986,10 @@ pub fn finish(mut assembly: Assembly, overrides: &ParamOverrides) -> AnyResult<A
         }
         for exp in &test.expect {
             require_part(format!("test({:?})", test.name), "expect part", &exp.part)?;
+        }
+        for entry in &test.allow_overlap {
+            require_part(format!("test({:?})", test.name), "allow_overlap.a", &entry.a)?;
+            require_part(format!("test({:?})", test.name), "allow_overlap.b", &entry.b)?;
         }
         for param_name in test.params.keys() {
             require_param(format!("test({:?})", test.name), param_name)?;

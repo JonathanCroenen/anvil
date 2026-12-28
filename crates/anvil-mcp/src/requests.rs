@@ -1,7 +1,8 @@
 //! Arguments of the MCP tools. The field docs become the descriptions in the tools' JSON schemas.
 
 use anvil_core::{
-    ExportFormat, ExportLayout, ParamOverrides, SimTestDef, StressResolution, SupportMode,
+    ExportFormat, ExportLayout, ParamOverrides, PrintMode, SimTestDef, StressResolution,
+    SupportMode,
 };
 use anvil_render::SectionPlane;
 use schemars::JsonSchema;
@@ -134,6 +135,10 @@ pub struct AnalyzePrintabilityRequest {
     /// like `export_model` does with `layout: "print"` (default false, which checks the parts as
     /// designed). The heatmap shows the same poses. Clearances between parts are then left out.
     pub auto_orient: Option<bool>,
+    /// How parts rest on the build plate: `"separate"` (default, each part on its own lowest Z) or
+    /// `"in_place"` (all printable parts share one global build plate at the assembly's lowest Z,
+    /// incompatible with `auto_orient: true`).
+    pub print_mode: Option<PrintMode>,
     /// Attach an image of the overhangs seen from below (default true).
     pub render_heatmap: Option<bool>,
 }

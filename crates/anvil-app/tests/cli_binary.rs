@@ -114,7 +114,7 @@ fn binary_render_and_export_write_valid_artifacts() {
 }
 
 #[test]
-fn binary_check_fails_for_designs_that_cannot_be_printed_as_is() {
+fn binary_check_fails_for_intrinsic_defects_and_opt_in_rules() {
     let dir = temp_dir("check_exit");
     let stand = example_path("phone_stand.js");
     let overlapping = dir.join("overlapping.js");
@@ -123,14 +123,46 @@ fn binary_check_fails_for_designs_that_cannot_be_printed_as_is() {
         r#"assembly("o").part("a", box(10, 10, 10)).part("b", box(10, 10, 10).translate(5, 0, 0));"#,
     )
     .unwrap();
+    let suspended = dir.join("suspended.js");
+    std::fs::write(
+        &suspended,
+        r#"assembly("p").part("base", box(20, 20, 4)).part("lid", box(10, 10, 4).translate(5, 5, 10));"#,
+    )
+    .unwrap();
+
+    // Overlapping parts exit 0 by default (advisory warnings printed), and exit 1 with --fail-on clearance.
+    let ok = Command::new(anvil_bin())
+        .args(["check", overlapping.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(ok.status.code(), Some(0), "{ok:?}");
+    let ok_json = Command::new(anvil_bin())
+        .args(["check", overlapping.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(ok_json.status.code(), Some(0));
+    let ok_report: serde_json::Value = serde_json::from_slice(&ok_json.stdout).unwrap();
+    assert_eq!(ok_report["clearances"][0]["relation"], "unrelated");
 
     for args in [
         vec!["check", stand.to_str().unwrap(), "--bed", "50,50,50"],
-        vec!["check", overlapping.to_str().unwrap()],
+        vec![
+            "check",
+            overlapping.to_str().unwrap(),
+            "--fail-on",
+            "clearance",
+        ],
+        vec![
+            "check",
+            suspended.to_str().unwrap(),
+            "--print-mode",
+            "in-place",
+        ],
     ] {
         let text = Command::new(anvil_bin()).args(&args).output().unwrap();
         assert_eq!(text.status.code(), Some(1), "{args:?}");
-        assert!(!text.stdout.is_empty(), "the report is still printed");
+        let stdout = String::from_utf8_lossy(&text.stdout);
+        assert!(stdout.contains("Check failed:"), "{args:?}: {stdout}");
 
         let json = Command::new(anvil_bin())
             .args(&args)
@@ -138,9 +170,75 @@ fn binary_check_fails_for_designs_that_cannot_be_printed_as_is() {
             .output()
             .unwrap();
         assert_eq!(json.status.code(), Some(1), "{args:?}");
-        let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
-        assert!(!report["warnings"].as_array().unwrap().is_empty());
+        let report: serde_json::Value =
+            serde_json::from_slice(&json.stdout).expect("stdout must stay pure JSON");
+        assert!(report["parts"].is_array());
     }
+
+    // --print-mode in-place combined with --auto-orient is rejected.
+    let conflict = Command::new(anvil_bin())
+        .args([
+            "check",
+            suspended.to_str().unwrap(),
+            "--print-mode",
+            "in-place",
+            "--auto-orient",
+        ])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).contains("in-place"),
+        "{conflict:?}"
+    );
+
+    // Wide two-part layout fits individually (exit 0) but fails with --fail-on layout (exit 1).
+    let wide = dir.join("wide.js");
+    std::fs::write(
+        &wide,
+        r#"assembly("w").part("a", box(40, 20, 4)).part("b", box(40, 20, 4).translate(80, 0, 0));"#,
+    )
+    .unwrap();
+    let wide_ok = Command::new(anvil_bin())
+        .args(["check", wide.to_str().unwrap(), "--bed", "100,100,100"])
+        .output()
+        .unwrap();
+    assert_eq!(wide_ok.status.code(), Some(0), "{wide_ok:?}");
+    assert!(String::from_utf8_lossy(&wide_ok.stdout).contains("[LAYOUT EXCEEDS BED]"));
+    let wide_fail = Command::new(anvil_bin())
+        .args([
+            "check",
+            wide.to_str().unwrap(),
+            "--bed",
+            "100,100,100",
+            "--fail-on",
+            "layout",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(wide_fail.status.code(), Some(1), "{wide_fail:?}");
+    assert!(String::from_utf8_lossy(&wide_fail.stdout).contains("Check failed:"));
+
+    // --auto-orient flattens a tilted plate onto the bed cleanly.
+    let tilted = dir.join("tilted.js");
+    std::fs::write(
+        &tilted,
+        r#"assembly("t").part("plate", box(60, 40, 4).rotate(30, 0, 0));"#,
+    )
+    .unwrap();
+    let oriented = Command::new(anvil_bin())
+        .args(["check", tilted.to_str().unwrap(), "--auto-orient", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(oriented.status.code(), Some(0), "{oriented:?}");
+    let oriented_json: serde_json::Value = serde_json::from_slice(&oriented.stdout).unwrap();
+    assert!(
+        oriented_json["parts"][0]["overhang_area_mm2"]
+            .as_f64()
+            .unwrap()
+            < 1.0
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

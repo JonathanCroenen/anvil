@@ -439,6 +439,23 @@ mod tests {
             }],
             interference_events: Vec::new(),
             min_observed_clearance_mm: Some(0.5),
+            pair_clearances: vec![PairClearanceSummary {
+                part_a: "a".into(),
+                part_b: "b".into(),
+                start_distance_mm: 0.5,
+                min_distance_mm: 0.25,
+                max_overlap_growth_mm: 0.0,
+                min_time_s: 1.0,
+                contact_enabled: true,
+            }],
+            clearance_snapshots: 42,
+            resolved: SimResolvedInfo {
+                colliders: std::collections::BTreeMap::from([("stand".into(), "convex_hull".into())]),
+                ignored_contact_pairs: Vec::new(),
+                default_motor_limits: Vec::new(),
+                sweep_push: None,
+                ground_z_mm: Some(0.0),
+            },
             warnings: Vec::new(),
             failures: Vec::new(),
             keyframes: Vec::new(),
@@ -455,6 +472,9 @@ mod tests {
         assert_eq!(round_tripped.force_sweep.len(), 1);
         assert_eq!(round_tripped.force_sweep[0].status, SimStatus::Failed);
         assert_eq!(round_tripped.force_sweep[0].failures.len(), 1);
+        assert_eq!(round_tripped.clearance_snapshots, 42);
+        assert_eq!(round_tripped.pair_clearances.len(), 1);
+        assert_eq!(round_tripped.resolved.ground_z_mm, Some(0.0));
 
         let check_input = SimCheckInput {
             test_name: "check_test".into(),
@@ -464,12 +484,95 @@ mod tests {
             parts: std::collections::BTreeMap::from([("stand".into(), summary)]),
             interference_events: Vec::new(),
             min_observed_clearance_mm: Some(0.5),
+            pair_clearances: Vec::new(),
+            clearance_snapshots: 42,
+            resolved: SimResolvedInfo::default(),
             warnings: Vec::new(),
             params: ParamOverrides::from([("angle".into(), 45.0)]),
         };
         let check_json = serde_json::to_value(&check_input).unwrap();
         assert!(check_json.get("params").is_none());
         assert_eq!(check_json["sweep_force_n"], 2.0);
+        // Empty arrays and None options stay present so strict JS proxies never throw on access.
+        assert!(check_json["pair_clearances"].is_array());
+        assert_eq!(check_json["clearance_snapshots"], 42);
+        assert!(check_json["resolved"]["ignored_contact_pairs"].is_array());
+        assert!(check_json["resolved"]["default_motor_limits"].is_array());
+        assert!(check_json["resolved"]["sweep_push"].is_null());
+        assert!(check_json["resolved"]["ground_z_mm"].is_null());
+
+        let joint: JointDef = serde_json::from_value(serde_json::json!({
+            "name": "h",
+            "kind": "revolute",
+            "parent": "a",
+            "child": "b",
+            "anchor": [0.0, 0.0, 0.0],
+            "axis": [0.0, 0.0, 1.0],
+            "contacts": true,
+        }))
+        .unwrap();
+        assert!(joint.contacts);
+        let default_joint: JointDef = serde_json::from_value(serde_json::json!({
+            "name": "h2",
+            "kind": "revolute",
+            "parent": "a",
+            "child": "b",
+            "anchor": [0.0, 0.0, 0.0],
+            "axis": [0.0, 0.0, 1.0],
+        }))
+        .unwrap();
+        assert!(!default_joint.contacts);
+
+        let allowance = OverlapAllowance {
+            a: "a".into(),
+            b: "b".into(),
+            max_mm: 0.15,
+        };
+        let rt_allowance: OverlapAllowance =
+            serde_json::from_str(&serde_json::to_string(&allowance).unwrap()).unwrap();
+        assert_eq!(rt_allowance, allowance);
+
+        let print_report = PrintabilityReport {
+            nozzle_mm: 0.4,
+            overhang_angle_deg: 45.0,
+            bed_size_mm: [220.0; 3],
+            print_mode: PrintMode::InPlace,
+            fits_bed: false,
+            layout_fits_bed: false,
+            total_filament_g: 5.0,
+            parts: vec![PartPrintReport {
+                name: "p".into(),
+                watertight: true,
+                size_mm: [10.0; 3],
+                mass_g: 5.0,
+                overhang_area_mm2: 0.0,
+                overhang_percent: 0.0,
+                severe_overhang_percent: 0.0,
+                bridge_area_mm2: 0.0,
+                min_wall_estimate_mm: Some(2.0),
+                min_wall_point_mm: Some([5.0, 5.0, 5.0]),
+                min_floor_estimate_mm: Some(0.6),
+                bed_contact_area_mm2: 100.0,
+                floating_parts: false,
+                warnings: Vec::new(),
+            }],
+            clearances: vec![ClearancePair {
+                part_a: "p".into(),
+                part_b: "q".into(),
+                signed_distance_mm: 0.3,
+                status: "ok".into(),
+                relation: Some("jointed".into()),
+                closest_point_a_mm: None,
+                closest_point_b_mm: None,
+            }],
+            warnings: Vec::new(),
+        };
+        let rt_print: PrintabilityReport =
+            serde_json::from_str(&serde_json::to_string(&print_report).unwrap()).unwrap();
+        assert_eq!(rt_print.print_mode, PrintMode::InPlace);
+        assert!(!rt_print.layout_fits_bed);
+        assert_eq!(rt_print.parts[0].min_floor_estimate_mm, Some(0.6));
+        assert_eq!(rt_print.clearances[0].relation.as_deref(), Some("jointed"));
     }
 
     #[test]

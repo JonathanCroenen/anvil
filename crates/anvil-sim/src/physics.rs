@@ -25,7 +25,8 @@ use crate::drivetrain::{Drivetrain, Load, MOTOR_DAMPING, Motor, limits_si};
 use crate::topology::{Link, Topology};
 use anvil_core::{
     Assembly, ContactMode, ForceSweepEntry, JointDef, JointKind, MotionExpectation,
-    PartMotionSummary, Pose, PushDef, SimKeyframe, SimResult, SimTestDef,
+    OverlapAllowance, PartMotionSummary, Pose, PushDef, SimKeyframe, SimResolvedInfo, SimResult,
+    SimTestDef,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use rapier3d::math::{Pose as RPose, Rotation, Vector};
@@ -50,8 +51,10 @@ const MAX_STEPS: f64 = 500_000.0;
 
 /// Evenly spaced playback intervals recorded over a test.
 const KEYFRAME_INTERVALS: usize = 45;
-/// Instants at which clearances are evaluated over a test.
+/// Default internal golden-ratio clearance samples (plus endpoints `0` and `steps` => 42 total).
 const CLEARANCE_SAMPLES: usize = 40;
+const MIN_CLEARANCE_SAMPLES: usize = 2;
+const MAX_CLEARANCE_SAMPLES: usize = 2000;
 
 /// Wall-clock limit of a run and the instant at which it is reached.
 type Deadline = Option<(Duration, Instant)>;
@@ -171,6 +174,9 @@ pub fn run_simulation_with_options(
         force_sweep,
         interference_events: Vec::new(),
         min_observed_clearance_mm: monitor.min_clearance_mm(),
+        pair_clearances: monitor.pair_clearances(),
+        clearance_snapshots: monitor.sample_count,
+        resolved: plan.resolved.clone(),
         warnings,
         failures,
         keyframes,
@@ -191,7 +197,7 @@ fn run_schedule(
     let plan = sim.plan.clone();
     let test = &plan.test;
     let (steps, dt) = plan.schedule();
-    let clearance_steps = clearance_steps(steps);
+    let clearance_steps = clearance_steps(steps, test.clearance_samples);
     for step in 0..=steps {
         if step > 0 {
             sim.advance_with_deadline(dt, deadline, step, steps)?;
@@ -311,11 +317,17 @@ fn with_test_overrides<'a>(
 
 /// Clearance instants spread over the test with a golden-ratio offset inside each interval, so
 /// that they do not fall in step with a periodic motion such as tooth passage.
-fn clearance_steps(steps: usize) -> BTreeSet<usize> {
+fn clearance_steps(steps: usize, requested: Option<usize>) -> BTreeSet<usize> {
     const GOLDEN: f64 = 0.618_033_988_749_895;
-    let inner = (0..CLEARANCE_SAMPLES).map(|k| {
-        let offset = (k as f64 * GOLDEN).fract();
-        ((k as f64 + offset) * steps as f64 / CLEARANCE_SAMPLES as f64) as usize
+    let inner_count = requested
+        .map(|n| n.saturating_sub(2))
+        .unwrap_or(CLEARANCE_SAMPLES);
+    if inner_count == 0 {
+        return BTreeSet::from([0, steps]);
+    }
+    let inner = (0..inner_count).map(|k| {
+        let offset = ((k + 1) as f64 * GOLDEN).fract();
+        ((k as f64 + offset) * steps as f64 / inner_count as f64) as usize
     });
     inner.chain([0, steps]).collect()
 }
@@ -348,8 +360,12 @@ struct Plan {
     /// Pairs whose contact is disabled by a physical joint, coupling, weld, or starting overlap
     /// (used by `ClearanceMonitor` to apply the strict penetration limit).
     joint_disabled_contacts: HashSet<(usize, usize)>,
-    /// Static setup warnings collected once for the test (e.g. unsupported joint limits).
+    /// Ordered part pairs explicitly opted into physical contact via `JointDef::contacts`.
+    explicit_contact_pairs: HashSet<(usize, usize)>,
+    /// Static setup warnings collected once for the test (e.g. unsupported joint limits, collider fallbacks).
     warnings: Vec<String>,
+    /// Resolved physics setup reported alongside simulation results.
+    resolved: SimResolvedInfo,
     /// Ground height in meters.
     ground_z: Option<f32>,
     /// Whether the mechanism works through contact alone, so that the parts of it must not give way
@@ -390,10 +406,34 @@ impl Plan {
         for expected in &test.expect {
             validate_expectation(expected)?;
         }
+        validate_allow_overlap(&test.allow_overlap, &names)?;
+        if let Some(samples) = test.clearance_samples
+            && !(MIN_CLEARANCE_SAMPLES..=MAX_CLEARANCE_SAMPLES).contains(&samples)
+        {
+            bail!(
+                "test '{}' clearance_samples must be between {MIN_CLEARANCE_SAMPLES} and {MAX_CLEARANCE_SAMPLES}, got {samples}",
+                test.name
+            );
+        }
+        for joint in &assembly.joints {
+            if joint.contacts
+                && !matches!(
+                    joint.kind,
+                    JointKind::Revolute | JointKind::Prismatic | JointKind::Spherical
+                )
+            {
+                bail!(
+                    "joint '{}': contacts: true is only supported on revolute, prismatic, and spherical joints",
+                    joint.name
+                );
+            }
+        }
         let assembly = &*with_test_overrides(assembly, &test)?;
 
         let topology = Topology::new(assembly)?;
         let mut parts = Vec::with_capacity(assembly.parts.len());
+        let mut colliders = BTreeMap::new();
+        let mut warnings = Vec::new();
         for (i, part) in assembly.parts.iter().enumerate() {
             if let Some((limit, end)) = deadline
                 && Instant::now() >= end
@@ -408,10 +448,13 @@ impl Plan {
                     part.name
                 );
             }
-            let shape = PartShape::of(part);
-            if shape.is_none() {
-                tracing::warn!(part = %part.name, "part has no usable collision geometry");
+            let built = PartShape::build(part);
+            colliders.insert(part.name.clone(), built.actual_kind.to_string());
+            if let Some(warning) = built.warning {
+                tracing::warn!(part = %part.name, "{warning}");
+                warnings.push(warning);
             }
+            let shape = built.shape;
             let solid = shape
                 .as_ref()
                 .map_or_else(|| SharedShape::ball(SCALE), |s| s.meters.clone());
@@ -433,19 +476,60 @@ impl Plan {
         let coupled = test.contact_mode != ContactMode::FullContact;
         let articulated = topology.links.iter().any(|l| l.kind != JointKind::Fixed);
         let train = Drivetrain::new(assembly, &topology, &masses, &starts, coupled)?;
-        let ground_z = test.ground_plane.then(|| {
-            test.ground_z_mm
-                .unwrap_or_else(|| lowest_point_mm(assembly))
-                * SCALE
-        });
-        let joint_disabled_contacts = joint_disabled_contacts(&parts, &topology, test.contact_mode);
-        let ignored_contacts =
-            ignored_contacts(&parts, &topology, test.contact_mode, &joint_disabled_contacts);
-        let warnings = joint_setup_warnings(&assembly.joints, &topology, train.as_ref());
-        Ok(Self {
+        let ground_z_mm = test
+            .ground_plane
+            .then(|| test.ground_z_mm.unwrap_or_else(|| lowest_point_mm(assembly)));
+        let ground_z = ground_z_mm.map(|z| z * SCALE);
+        let explicit_contact_pairs = explicit_contact_pairs(&assembly.joints, &topology);
+        let joint_disabled_contacts = joint_disabled_contacts(
+            &parts,
+            &assembly.joints,
+            &topology,
+            test.contact_mode,
+            &explicit_contact_pairs,
+        );
+        let ignored_contacts = ignored_contacts(
+            &parts,
+            &topology,
+            test.contact_mode,
+            &joint_disabled_contacts,
+            &explicit_contact_pairs,
+        );
+        warnings.extend(joint_setup_warnings(
+            &assembly.joints,
+            &topology,
+            train.as_ref(),
+        ));
+        let mut ignored_contact_pairs: Vec<[String; 2]> = ignored_contacts
+            .iter()
+            .map(|&(a, b)| {
+                let (na, nb) = (&parts[a].name, &parts[b].name);
+                if na <= nb {
+                    [na.clone(), nb.clone()]
+                } else {
+                    [nb.clone(), na.clone()]
+                }
+            })
+            .collect();
+        ignored_contact_pairs.sort();
+        let default_motor_limits: Vec<String> = assembly
+            .joints
+            .iter()
+            .filter(|j| Motor::of(j).is_some() && j.motor_max_force.is_none())
+            .map(|j| j.name.clone())
+            .collect();
+        let mut plan = Self {
             ignored_contacts,
             joint_disabled_contacts,
+            explicit_contact_pairs,
             warnings,
+            resolved: SimResolvedInfo {
+                colliders,
+                ignored_contact_pairs,
+                default_motor_limits,
+                sweep_push: None,
+                ground_z_mm,
+            },
             joints: assembly.joints.clone(),
             test,
             parts,
@@ -454,7 +538,16 @@ impl Plan {
             ground_z,
             stiff_contacts: !coupled && articulated,
             articulated,
-        })
+        };
+        if plan
+            .test
+            .sweep_forces_n
+            .as_deref()
+            .is_some_and(|forces| !forces.is_empty())
+        {
+            plan.resolved.sweep_push = plan.sweep_push();
+        }
+        Ok(plan)
     }
 
     /// Number of test steps and their exact length, so that they end on the test's duration.
@@ -568,19 +661,79 @@ fn lowest_point_mm(assembly: &Assembly) -> f32 {
         .unwrap_or(0.0)
 }
 
+fn validate_allow_overlap(
+    entries: &[OverlapAllowance],
+    names: &HashSet<&String>,
+) -> Result<()> {
+    let mut seen = HashSet::new();
+    for entry in entries {
+        if !names.contains(&entry.a) {
+            bail!("allow_overlap refers to unknown part '{}'", entry.a);
+        }
+        if !names.contains(&entry.b) {
+            bail!("allow_overlap refers to unknown part '{}'", entry.b);
+        }
+        if entry.a == entry.b {
+            bail!("allow_overlap lists part '{}' against itself", entry.a);
+        }
+        if !(entry.max_mm.is_finite() && entry.max_mm >= 0.0) {
+            bail!(
+                "allow_overlap for ('{}', '{}') needs a finite max_mm >= 0, got {}",
+                entry.a,
+                entry.b,
+                entry.max_mm
+            );
+        }
+        let key = if entry.a <= entry.b {
+            (entry.a.as_str(), entry.b.as_str())
+        } else {
+            (entry.b.as_str(), entry.a.as_str())
+        };
+        if !seen.insert(key) {
+            bail!(
+                "allow_overlap lists pair ('{}', '{}') more than once",
+                entry.a,
+                entry.b
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Ordered `(parent, child)` part pairs connected by a mechanical joint whose `contacts` flag is `true`.
+fn explicit_contact_pairs(joints: &[JointDef], topology: &Topology) -> HashSet<(usize, usize)> {
+    let ordered = |a: usize, b: usize| (a.min(b), a.max(b));
+    let mut pairs = HashSet::new();
+    for link in &topology.links {
+        if !link.is_coupling()
+            && joints[link.joint].contacts
+            && let Some(parent) = link.parent
+        {
+            pairs.insert(ordered(parent, link.child));
+        }
+    }
+    pairs
+}
+
 /// Pairs that do not push on each other because a physical joint, coupling, weld, or initial
 /// overlap already relates them.
 fn joint_disabled_contacts(
     parts: &[PartPlan],
+    joints: &[JointDef],
     topology: &Topology,
     mode: ContactMode,
+    explicit_pairs: &HashSet<(usize, usize)>,
 ) -> HashSet<(usize, usize)> {
     let ordered = |a: usize, b: usize| (a.min(b), a.max(b));
     let mut ignored = HashSet::new();
     for link in &topology.links {
-        // Teeth may push on each other in `FullContact`, while the two sides of a mechanical joint
-        // never push on each other.
-        let excludes_contact = !link.is_coupling() || mode != ContactMode::FullContact;
+        // Teeth may push on each other in `FullContact`; mechanical joints suppress parent-child
+        // contact by default unless `contacts: true` was declared on the joint.
+        let excludes_contact = if link.is_coupling() {
+            mode != ContactMode::FullContact
+        } else {
+            !joints[link.joint].contacts
+        };
         if let Some(parent) = link.parent.filter(|_| excludes_contact) {
             ignored.insert(ordered(parent, link.child));
         }
@@ -590,7 +743,10 @@ fn joint_disabled_contacts(
             let (ga, gb) = (topology.group_of[a], topology.group_of[b]);
             if ga == gb {
                 ignored.insert((a, b));
-            } else if topology.adjacent(ga, gb) && start_overlapping(&parts[a], &parts[b]) {
+            } else if !explicit_pairs.contains(&(a, b))
+                && topology.adjacent(ga, gb)
+                && start_overlapping(&parts[a], &parts[b])
+            {
                 // A pin and the bore it turns in, modeled as separate parts: the joint already
                 // carries the load, and a convex bore would eject the pin.
                 ignored.insert((a, b));
@@ -602,17 +758,22 @@ fn joint_disabled_contacts(
 
 /// All pairs ignored by Rapier's contact filter. In `KinematicCoupled`, inter-part contact impulses
 /// among jointed and fixed-vs-jointed mechanism parts are also disabled so kinematic previews run
-/// without contact solver interference, while free bodies and payloads keep normal contact.
+/// without contact solver interference, while free bodies, payloads, and explicit `contacts: true`
+/// joints keep normal contact.
 fn ignored_contacts(
     parts: &[PartPlan],
     topology: &Topology,
     mode: ContactMode,
     joint_disabled: &HashSet<(usize, usize)>,
+    explicit_pairs: &HashSet<(usize, usize)>,
 ) -> HashSet<(usize, usize)> {
     let mut ignored = joint_disabled.clone();
     if mode == ContactMode::KinematicCoupled {
         for a in 0..parts.len() {
             for b in a + 1..parts.len() {
+                if explicit_pairs.contains(&(a, b)) {
+                    continue;
+                }
                 let mech_pair = (topology.jointed[a] && topology.jointed[b])
                     || (parts[a].fixed && topology.jointed[b])
                     || (parts[b].fixed && topology.jointed[a]);
@@ -1383,7 +1544,7 @@ fn rapier_joint(plan: &Plan, link: &Link, driven_by_train: bool) -> Option<Gener
     let mut joint = GenericJointBuilder::new(locked)
         .local_frame1(local(link.parent))
         .local_frame2(local(Some(link.child)))
-        .contacts_enabled(false);
+        .contacts_enabled(def.contacts);
     if let Some(axis) = axis {
         if let Some([low, high]) = limits_si(def) {
             let full_turn = axis == JointAxis::AngX && high.max(-low) >= std::f64::consts::PI;

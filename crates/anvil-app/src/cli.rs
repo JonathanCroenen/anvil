@@ -3,7 +3,7 @@
 use crate::strength::{Safety, format_safety_factor};
 use anvil_core::{
     Assembly, AssemblyStep, BomItem, ContactMode, DEFAULT_BRIDGE_PORT, DEFAULT_PRINT_SPACING_MM,
-    ExportFormat, ExportLayout, LoadCase, ParamOverrides, PrintabilityReport, SimResult,
+    ExportFormat, ExportLayout, LoadCase, ParamOverrides, PrintMode, PrintabilityReport, SimResult,
     StressReport, StressResolution, SupportMode,
 };
 use anvil_render::{OffscreenRenderer, RenderOptions, SectionPlane, ViewPreset};
@@ -311,6 +311,36 @@ pub struct SimArgs {
     pub params: Vec<(String, f64)>,
 }
 
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[value(rename_all = "kebab-case")]
+pub enum CliPrintMode {
+    /// Each printable part rests on its own lowest Z plane.
+    #[default]
+    Separate,
+    /// All printable parts share one global build plate at the assembly's lowest Z.
+    InPlace,
+}
+
+impl From<CliPrintMode> for PrintMode {
+    fn from(mode: CliPrintMode) -> Self {
+        match mode {
+            CliPrintMode::Separate => PrintMode::Separate,
+            CliPrintMode::InPlace => PrintMode::InPlace,
+        }
+    }
+}
+
+/// Optional assembly-level conditions that make `anvil check` exit non-zero when requested via
+/// `--fail-on`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+#[value(rename_all = "kebab-case")]
+pub enum CheckFailRule {
+    /// Fail when any non-`fixed` clearance pair is tighter than `--clearance` or overlapping.
+    Clearance,
+    /// Fail when the evaluated multi-part layout exceeds `--bed` even if individual parts fit.
+    Layout,
+}
+
 #[derive(Args, Debug, Clone)]
 pub struct CheckArgs {
     /// Path to the `.js` CAD script.
@@ -327,6 +357,15 @@ pub struct CheckArgs {
     /// Minimum desired clearance between separate parts (mm).
     #[arg(long, default_value_t = 0.2, allow_hyphen_values = true, value_parser = parse_non_negative)]
     pub clearance: f32,
+    /// Turn each part onto its best print face and pack on the bed before checking.
+    #[arg(long)]
+    pub auto_orient: bool,
+    /// How printable parts sit on the build plate (`separate` or `in-place`).
+    #[arg(long, value_enum, default_value_t = CliPrintMode::Separate)]
+    pub print_mode: CliPrintMode,
+    /// Additional conditions that trigger a non-zero exit code (comma-separated: `clearance`, `layout`).
+    #[arg(long, value_enum, value_delimiter = ',')]
+    pub fail_on: Vec<CheckFailRule>,
     /// Print the full [`PrintabilityReport`] as JSON.
     #[arg(long)]
     pub json: bool,
@@ -678,9 +717,23 @@ pub fn run_sim(args: &SimArgs) -> Result<SimResult> {
 }
 
 pub fn run_check(args: &CheckArgs) -> Result<PrintabilityReport> {
+    let print_mode: PrintMode = args.print_mode.into();
+    if print_mode == PrintMode::InPlace && args.auto_orient {
+        bail!("--print-mode in-place cannot be combined with --auto-orient");
+    }
     let assembly = load_and_evaluate(&args.file, &args.params)?;
-    Ok(anvil_sim::analyze_printability(
+    let poses = args.auto_orient.then(|| {
+        anvil_sim::compute_optimal_print_layout_for_bed(
+            &assembly,
+            args.overhang,
+            DEFAULT_PRINT_SPACING_MM,
+            Some([args.bed[0], args.bed[1]]),
+        )
+    });
+    Ok(anvil_sim::analyze_printability_with_mode(
         &assembly,
+        poses.as_ref(),
+        print_mode,
         args.nozzle,
         args.overhang,
         args.bed,
@@ -688,14 +741,50 @@ pub fn run_check(args: &CheckArgs) -> Result<PrintabilityReport> {
     ))
 }
 
-/// Whether `anvil check` succeeds: every part can be printed as it is, on the given bed.
-pub fn check_passes(report: &PrintabilityReport) -> bool {
-    report.fits_bed
-        && report.warnings.is_empty()
-        && report
-            .parts
+/// Lists every failing condition for `anvil check`.
+///
+/// Intrinsic part defects (no printable parts, non-watertight mesh, floating shells, or an
+/// individual part exceeding the bed) always fail. Assembly clearances and multi-part layout fit
+/// fail only when explicitly requested in `fail_on`.
+pub fn check_failures(report: &PrintabilityReport, fail_on: &[CheckFailRule]) -> Vec<String> {
+    let mut failures = Vec::new();
+    if report.parts.is_empty() {
+        failures.push("no printable parts".to_string());
+    }
+    for part in &report.parts {
+        if !part.watertight {
+            failures.push(format!("'{}' is not watertight", part.name));
+        }
+        if part.floating_parts {
+            failures.push(format!("'{}' has floating shell(s)", part.name));
+        }
+        if !anvil_sim::part_fits_bed(part.size_mm, report.bed_size_mm) {
+            failures.push(format!("'{}' exceeds the print bed", part.name));
+        }
+    }
+    if fail_on.contains(&CheckFailRule::Clearance) {
+        let bad_pairs: Vec<&str> = report
+            .clearances
             .iter()
-            .all(|part| part.watertight && !part.floating_parts)
+            .filter(|c| c.status != "ok" && c.relation.as_deref() != Some("fixed"))
+            .map(|c| c.status.as_str())
+            .collect();
+        if !bad_pairs.is_empty() {
+            failures.push(format!(
+                "{} clearance issue(s) (--fail-on clearance)",
+                bad_pairs.len()
+            ));
+        }
+    }
+    if fail_on.contains(&CheckFailRule::Layout) && !report.layout_fits_bed {
+        failures.push("multi-part layout exceeds the print bed (--fail-on layout)".to_string());
+    }
+    failures
+}
+
+/// Whether `anvil check` succeeds under the requested `fail_on` rules.
+pub fn check_passes(report: &PrintabilityReport, fail_on: &[CheckFailRule]) -> bool {
+    check_failures(report, fail_on).is_empty()
 }
 
 #[derive(Debug, Clone)]
@@ -1068,12 +1157,29 @@ pub fn format_sim_summary(result: &SimResult) -> String {
     out
 }
 
-pub fn format_printability_report(report: &PrintabilityReport) -> String {
+pub fn format_printability_report(
+    report: &PrintabilityReport,
+    fail_on: &[CheckFailRule],
+) -> String {
     let mut out = String::new();
-    let bed_badge = if report.fits_bed { "FITS BED" } else { "EXCEEDS BED" };
+    let all_parts_fit = report
+        .parts
+        .iter()
+        .all(|p| anvil_sim::part_fits_bed(p.size_mm, report.bed_size_mm));
+    let bed_badge = if !all_parts_fit {
+        "EXCEEDS BED"
+    } else if !report.layout_fits_bed {
+        "LAYOUT EXCEEDS BED"
+    } else {
+        "FITS BED"
+    };
+    let mode_tag = match report.print_mode {
+        PrintMode::Separate => "separate",
+        PrintMode::InPlace => "in-place",
+    };
     let _ = writeln!(
         out,
-        "[{bed_badge}] Nozzle {:.2} mm | Overhang > {:.0} deg | Bed {:.0}x{:.0}x{:.0} mm | Total filament: {:.1} g",
+        "[{bed_badge}] Mode {mode_tag} | Nozzle {:.2} mm | Overhang > {:.0} deg | Bed {:.0}x{:.0}x{:.0} mm | Total filament: {:.1} g",
         report.nozzle_mm,
         report.overhang_angle_deg,
         report.bed_size_mm[0],
@@ -1085,11 +1191,14 @@ pub fn format_printability_report(report: &PrintabilityReport) -> String {
         let wall = part
             .min_wall_estimate_mm
             .map_or_else(|| "n/a".to_owned(), |w| format!("{w:.2} mm"));
+        let floor = part
+            .min_floor_estimate_mm
+            .map_or_else(String::new, |f| format!(", min floor {f:.2} mm"));
         let wt = if part.watertight { "watertight" } else { "OPEN" };
         let float_flag = if part.floating_parts { " FLOATING" } else { "" };
         let _ = writeln!(
             out,
-            "  - {} ({wt}{float_flag}): {:.1}x{:.1}x{:.1} mm, {:.1} g, overhang {:.1}% (severe {:.1}%), min wall {wall}, bed contact {:.0} mm^2",
+            "  - {} ({wt}{float_flag}): {:.1}x{:.1}x{:.1} mm, {:.1} g, overhang {:.1}% (severe {:.1}%), min wall {wall}{floor}, bed contact {:.0} mm^2",
             part.name,
             part.size_mm[0],
             part.size_mm[1],
@@ -1106,9 +1215,13 @@ pub fn format_printability_report(report: &PrintabilityReport) -> String {
     if !report.clearances.is_empty() {
         let _ = writeln!(out, "Clearances:");
         for c in &report.clearances {
+            let rel = c
+                .relation
+                .as_deref()
+                .map_or_else(String::new, |r| format!(", {r}"));
             let _ = writeln!(
                 out,
-                "  - `{}` <-> `{}`: {:.3} mm ({})",
+                "  - `{}` <-> `{}`: {:.3} mm ({}{rel})",
                 c.part_a, c.part_b, c.signed_distance_mm, c.status
             );
         }
@@ -1118,6 +1231,10 @@ pub fn format_printability_report(report: &PrintabilityReport) -> String {
         for w in &report.warnings {
             let _ = writeln!(out, "  ! {w}");
         }
+    }
+    let failures = check_failures(report, fail_on);
+    if !failures.is_empty() {
+        let _ = writeln!(out, "Check failed: {}", failures.join("; "));
     }
     out
 }
@@ -1474,14 +1591,17 @@ mod tests {
             overhang: 45.0,
             bed: [220.0, 220.0, 220.0],
             clearance: 0.2,
+            auto_orient: false,
+            print_mode: CliPrintMode::Separate,
+            fail_on: vec![],
             json: false,
             params: vec![],
         })
         .expect("check phone_stand");
         assert!(report.fits_bed);
         assert_eq!(report.parts.len(), 1);
-        assert!(check_passes(&report));
-        assert!(!format_printability_report(&report).is_empty());
+        assert!(check_passes(&report, &[]));
+        assert!(!format_printability_report(&report, &[]).is_empty());
 
         // Export STL (inferred format)
         let stl_path = dir.join("stand.stl");
@@ -1549,13 +1669,16 @@ mod tests {
             overhang: 45.0,
             bed: [220.0, 220.0, 220.0],
             clearance: 0.2,
+            auto_orient: false,
+            print_mode: CliPrintMode::Separate,
+            fail_on: vec![],
             json: false,
             params: vec![],
         })
         .expect("check meshing_gears");
         assert!(report.fits_bed);
         assert_eq!(report.parts.len(), 3);
-        assert!(check_passes(&report));
+        assert!(check_passes(&report, &[]));
 
         let stl_path = dir.join("gears.stl");
         run_export(&ExportArgs {
@@ -1882,12 +2005,14 @@ mod tests {
     }
 
     #[test]
-    fn check_fails_on_anything_that_cannot_be_printed_as_is() {
+    fn check_fails_on_intrinsic_defects_and_opt_in_rules() {
         let good = PrintabilityReport {
             nozzle_mm: 0.4,
             overhang_angle_deg: 45.0,
             bed_size_mm: [220.0; 3],
+            print_mode: PrintMode::Separate,
             fits_bed: true,
+            layout_fits_bed: true,
             total_filament_g: 1.0,
             parts: vec![anvil_core::PartPrintReport {
                 name: "body".into(),
@@ -1900,6 +2025,7 @@ mod tests {
                 bridge_area_mm2: 0.0,
                 min_wall_estimate_mm: None,
                 min_wall_point_mm: None,
+                min_floor_estimate_mm: None,
                 bed_contact_area_mm2: 100.0,
                 floating_parts: false,
                 warnings: vec!["thin walls".into()],
@@ -1907,17 +2033,51 @@ mod tests {
             clearances: Vec::new(),
             warnings: Vec::new(),
         };
-        assert!(check_passes(&good), "advice on a part is not a failure");
+        assert!(check_passes(&good, &[]), "advice on a part is not a failure");
 
-        let edited = |edit: fn(&mut PrintabilityReport)| {
+        let edited = |edit: fn(&mut PrintabilityReport), rules: &[CheckFailRule]| {
             let mut report = good.clone();
             edit(&mut report);
-            check_passes(&report)
+            check_passes(&report, rules)
         };
-        assert!(!edited(|r| r.fits_bed = false));
-        assert!(!edited(|r| r.warnings.push("overlap".into())));
-        assert!(!edited(|r| r.parts[0].watertight = false));
-        assert!(!edited(|r| r.parts[0].floating_parts = true));
+        // Intrinsic part defects always fail.
+        assert!(!edited(|r| r.parts.clear(), &[]));
+        assert!(!edited(|r| r.parts[0].watertight = false, &[]));
+        assert!(!edited(|r| r.parts[0].floating_parts = true, &[]));
+        assert!(!edited(|r| r.parts[0].size_mm = [300.0, 10.0, 10.0], &[]));
+
+        // Multi-part layout overflow passes by default and fails with --fail-on layout.
+        assert!(edited(|r| r.layout_fits_bed = false, &[]));
+        assert!(!edited(|r| r.layout_fits_bed = false, &[CheckFailRule::Layout]));
+
+        // Non-fixed clearance issues pass by default and fail with --fail-on clearance.
+        let add_overlap = |r: &mut PrintabilityReport| {
+            r.clearances.push(anvil_core::ClearancePair {
+                part_a: "a".into(),
+                part_b: "b".into(),
+                signed_distance_mm: -0.5,
+                status: "intersecting".into(),
+                relation: Some("unrelated".into()),
+                closest_point_a_mm: None,
+                closest_point_b_mm: None,
+            });
+        };
+        assert!(edited(add_overlap, &[]));
+        assert!(!edited(add_overlap, &[CheckFailRule::Clearance]));
+
+        // Fixed-welded pairs never fail even with --fail-on clearance.
+        let add_fixed_overlap = |r: &mut PrintabilityReport| {
+            r.clearances.push(anvil_core::ClearancePair {
+                part_a: "a".into(),
+                part_b: "b".into(),
+                signed_distance_mm: -0.5,
+                status: "intersecting".into(),
+                relation: Some("fixed".into()),
+                closest_point_a_mm: None,
+                closest_point_b_mm: None,
+            });
+        };
+        assert!(edited(add_fixed_overlap, &[CheckFailRule::Clearance]));
     }
 
     #[test]

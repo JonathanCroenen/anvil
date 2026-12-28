@@ -313,6 +313,9 @@ fn sim_result(part: &str, poses: &[Pose]) -> SimResult {
         force_sweep: Vec::new(),
         interference_events: Vec::new(),
         min_observed_clearance_mm: None,
+        pair_clearances: Vec::new(),
+        clearance_snapshots: 0,
+        resolved: anvil_core::SimResolvedInfo::default(),
         warnings: Vec::new(),
         failures: Vec::new(),
         keyframes: poses

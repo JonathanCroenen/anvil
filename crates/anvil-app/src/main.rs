@@ -89,9 +89,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                print!("{}", cli::format_printability_report(&report));
+                print!("{}", cli::format_printability_report(&report, &args.fail_on));
             }
-            if cli::check_passes(&report) {
+            if cli::check_passes(&report, &args.fail_on) {
                 Ok(ExitCode::SUCCESS)
             } else {
                 Ok(ExitCode::FAILURE)

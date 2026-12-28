@@ -2,8 +2,8 @@
 
 use anvil_cad::{evaluate_script, evaluate_sim_check, scripting_api_reference, validate_sim_check};
 use anvil_core::{
-    ContactMode, InterferenceEvent, ParamOverrides, PartMotionSummary, Pose, SimCheckInput,
-    SimCheckOutcome,
+    ContactMode, InterferenceEvent, PairClearanceSummary, ParamOverrides, PartMotionSummary, Pose,
+    SimCheckInput, SimCheckOutcome, SimResolvedInfo,
 };
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -51,6 +51,26 @@ fn input() -> SimCheckInput {
             signed_distance_mm: 0.1,
         }],
         min_observed_clearance_mm: None,
+        pair_clearances: vec![PairClearanceSummary {
+            part_a: "brush".into(),
+            part_b: "stand".into(),
+            start_distance_mm: 0.2,
+            min_distance_mm: 0.1,
+            max_overlap_growth_mm: 0.0,
+            min_time_s: 0.5,
+            contact_enabled: true,
+        }],
+        clearance_snapshots: 42,
+        resolved: SimResolvedInfo {
+            colliders: BTreeMap::from([
+                ("brush".into(), "convex_hull".into()),
+                ("stand".into(), "vhacd".into()),
+            ]),
+            ignored_contact_pairs: Vec::new(),
+            default_motor_limits: Vec::new(),
+            sweep_push: None,
+            ground_z_mm: Some(0.0),
+        },
         warnings: vec!["careful".into()],
         params: ParamOverrides::from([("angle".into(), 65.0), ("width".into(), 40.0)]),
     }
@@ -593,6 +613,8 @@ fn reference_example_runs_and_every_input_field_is_documented() {
         fields(&json),
         fields(&json["parts"]["stand"]),
         fields(&json["interference_events"][0]),
+        fields(&json["pair_clearances"][0]),
+        fields(&json["resolved"]),
     ];
     for field in documented.concat() {
         assert!(section.contains(&field), "`{field}` is not documented");

@@ -241,7 +241,7 @@ fn describe_clearances(min_clearance_mm: f32, monitor: &ClearanceMonitor) -> Vec
                 between(teeth)
             )
         } else {
-            "meshing teeth never overlapped".into()
+            format!("no tooth overlap observed in {} samples", monitor.sample_count)
         });
     }
     if let Some(closest) = &monitor.closest {

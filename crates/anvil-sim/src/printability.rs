@@ -1,10 +1,10 @@
 //! FDM printability analysis: overhangs, bed adhesion, loose shells, wall thickness and bed fit.
 
-use crate::geometry::{DisjointSets, Solid, WeldedMesh, surface_distance};
+use crate::geometry::{Solid, WeldedMesh, surface_distance};
 use crate::measure::clearances_between;
 use anvil_core::{
-    Assembly, BED_CONTACT_TOLERANCE_MM, DEFAULT_PRINT_SPACING_MM, JointKind, MeshData,
-    OVERHANG_ANGLE_TOLERANCE_DEG, Part, PartPrintReport, Pose, PrintabilityReport,
+    Assembly, BED_CONTACT_TOLERANCE_MM, DEFAULT_PRINT_SPACING_MM, MeshData,
+    OVERHANG_ANGLE_TOLERANCE_DEG, Part, PartPrintReport, Pose, PrintMode, PrintabilityReport,
 };
 use glam::{DQuat, DVec3, Mat4, Quat};
 use rapier3d::math::{Pose as RPose, Vector};
@@ -64,17 +64,51 @@ pub fn analyze_printability_with_poses(
     bed_size_mm: [f32; 3],
     min_clearance_mm: f32,
 ) -> PrintabilityReport {
+    analyze_printability_with_mode(
+        assembly,
+        poses,
+        PrintMode::Separate,
+        nozzle_mm,
+        overhang_angle_deg,
+        bed_size_mm,
+        min_clearance_mm,
+    )
+}
+
+/// Checks every printable part in the given print-bed `poses` and `print_mode`.
+///
+/// In [`PrintMode::Separate`], each part rests on its own lowest Z plane. In
+/// [`PrintMode::InPlace`] (with `poses == None`), all printable parts share one global build
+/// plate at the assembly's lowest Z, so suspended parts report zero bed contact and floating
+/// shells.
+pub fn analyze_printability_with_mode(
+    assembly: &Assembly,
+    poses: Option<&BTreeMap<String, Pose>>,
+    print_mode: PrintMode,
+    nozzle_mm: f32,
+    overhang_angle_deg: f32,
+    bed_size_mm: [f32; 3],
+    min_clearance_mm: f32,
+) -> PrintabilityReport {
     let pose_of = |part: &Part| {
         poses
             .and_then(|map| map.get(&part.name).copied())
             .unwrap_or(part.initial_pose)
     };
+    let layout = assembly
+        .printable_parts()
+        .fold(anvil_core::Aabb3::empty(), |bounds, part| {
+            bounds.union(&world_mesh_at(part, pose_of(part)).bounds())
+        });
+    let global_bed_z = (print_mode == PrintMode::InPlace && poses.is_none() && layout.is_valid())
+        .then_some(layout.min[2]);
     let parts: Vec<PartPrintReport> = assembly
         .printable_parts()
         .map(|part| {
             analyze_part_at(
                 part,
                 pose_of(part),
+                global_bed_z,
                 nozzle_mm,
                 overhang_angle_deg,
                 bed_size_mm,
@@ -84,9 +118,9 @@ pub fn analyze_printability_with_poses(
     let clearances = if poses.is_some() {
         Vec::new()
     } else {
-        clearances_between(assembly.printable_parts(), min_clearance_mm)
+        clearances_between(assembly, assembly.printable_parts(), min_clearance_mm)
     };
-    let fits_bed = parts.iter().all(|p| fits(p.size_mm, bed_size_mm));
+    let all_parts_fit = parts.iter().all(|p| fits(p.size_mm, bed_size_mm));
 
     let mut warnings = Vec::new();
     if parts.is_empty() {
@@ -95,19 +129,16 @@ pub fn analyze_printability_with_poses(
     for part in parts.iter().filter(|p| !fits(p.size_mm, bed_size_mm)) {
         warnings.push(format!("'{}' does not fit the print bed", part.name));
     }
-    let layout = assembly
-        .printable_parts()
-        .fold(anvil_core::Aabb3::empty(), |bounds, part| {
-            bounds.union(&world_mesh_at(part, pose_of(part)).bounds())
-        });
-    let layout_fits = if poses.is_some() {
+    let layout_fits = if parts.is_empty() || !layout.is_valid() {
+        true
+    } else if poses.is_some() {
         layout.size()[0] <= bed_size_mm[0]
             && layout.size()[1] <= bed_size_mm[1]
             && layout.size()[2] <= bed_size_mm[2]
     } else {
         fits(layout.size(), bed_size_mm)
     };
-    if fits_bed && !layout_fits {
+    if all_parts_fit && !layout_fits {
         warnings.push(if poses.is_some() {
             if parts.len() > 1 {
                 "the parts fit the bed one by one, but the packed print plate exceeds bed bounds"
@@ -116,13 +147,15 @@ pub fn analyze_printability_with_poses(
                 "the part's current bed orientation exceeds bed bounds (enable Auto-Orient or rotate 90°)"
                     .to_string()
             }
+        } else if print_mode == PrintMode::InPlace {
+            "the parts fit the bed one by one, but the print-in-place assembly exceeds bed bounds"
+                .to_string()
         } else {
             "the parts fit the bed one by one, but not in their assembled layout".to_string()
         });
     }
-    let mut welded = welded_pairs(assembly);
     for pair in &clearances {
-        if pair.status == "ok" || welded(&pair.part_a, &pair.part_b) {
+        if pair.status == "ok" || pair.relation.as_deref() == Some("fixed") {
             continue;
         }
         let (a, b, d) = (&pair.part_a, &pair.part_b, pair.signed_distance_mm);
@@ -140,7 +173,10 @@ pub fn analyze_printability_with_poses(
         nozzle_mm,
         overhang_angle_deg,
         bed_size_mm,
-        fits_bed: fits_bed && (poses.is_none() || layout_fits),
+        print_mode,
+        fits_bed: all_parts_fit
+            && ((poses.is_none() && print_mode == PrintMode::Separate) || layout_fits),
+        layout_fits_bed: all_parts_fit && layout_fits,
         total_filament_g: parts.iter().map(|p| p.mass_g).sum(),
         parts,
         clearances,
@@ -495,25 +531,6 @@ fn rotation_to_neg_z(normal: DVec3) -> Quat {
     Quat::from_xyzw(dq.x as f32, dq.y as f32, dq.z as f32, dq.w as f32).normalize()
 }
 
-/// Tells whether two parts are held together by `Fixed` joints, directly or through other parts.
-fn welded_pairs(assembly: &Assembly) -> impl FnMut(&str, &str) -> bool {
-    let index = |name: &str| assembly.parts.iter().position(|p| p.name == name);
-    let mut groups = DisjointSets::new(assembly.parts.len());
-    for joint in assembly
-        .joints
-        .iter()
-        .filter(|j| j.kind == JointKind::Fixed)
-    {
-        if let (Some(parent), Some(child)) = (index(&joint.parent), index(&joint.child)) {
-            groups.union(parent, child);
-        }
-    }
-    move |a, b| match (index(a), index(b)) {
-        (Some(a), Some(b)) => groups.find(a) == groups.find(b),
-        _ => false,
-    }
-}
-
 /// Overhang severity of every triangle, in mesh order, for heatmaps: 0 when the face prints
 /// without support, rising to 1 for a horizontal ceiling.
 ///
@@ -570,6 +587,11 @@ fn rests_on_bed(tri: &Triangle, min_z: f32) -> bool {
         .all(|v| v.z <= min_z + BED_CONTACT_TOLERANCE_MM)
 }
 
+/// Whether a part with bounding-box `size_mm` fits on `bed_size_mm`, rotated 90° about Z if needed.
+pub fn part_fits_bed(size_mm: [f32; 3], bed_size_mm: [f32; 3]) -> bool {
+    fits(size_mm, bed_size_mm)
+}
+
 /// Whether a part fits the bed, turned by 90° about Z if needed.
 fn fits(size: [f32; 3], bed: [f32; 3]) -> bool {
     let within = |x: f32, y: f32| x <= bed[0] && y <= bed[1];
@@ -583,6 +605,7 @@ fn world_mesh_at(part: &Part, pose: Pose) -> MeshData {
 fn analyze_part_at(
     part: &Part,
     pose: Pose,
+    bed_z_override: Option<f32>,
     nozzle_mm: f32,
     overhang_angle_deg: f32,
     bed_size_mm: [f32; 3],
@@ -590,7 +613,7 @@ fn analyze_part_at(
     let mesh = world_mesh_at(part, pose);
     let bounds = mesh.bounds();
     let size_mm = bounds.size();
-    let min_z = bounds.min[2];
+    let min_z = bed_z_override.unwrap_or(bounds.min[2]);
     let watertight = part.stats.watertight;
     let mut warnings = Vec::new();
     if !watertight {
@@ -611,6 +634,7 @@ fn analyze_part_at(
             bridge_area_mm2: 0.0,
             min_wall_estimate_mm: None,
             min_wall_point_mm: None,
+            min_floor_estimate_mm: None,
             bed_contact_area_mm2: 0.0,
             floating_parts: false,
             warnings,
@@ -660,8 +684,8 @@ fn analyze_part_at(
         ));
     }
 
-    let thinnest = min_wall_thickness(&welded);
-    if let Some((wall, _)) = thinnest
+    let (thinnest_wall, thinnest_floor) = min_wall_and_floor_thickness(&welded);
+    if let Some((wall, _)) = thinnest_wall
         && wall < 2.0 * nozzle_mm - WALL_TOLERANCE_MM
     {
         warnings.push(format!(
@@ -688,8 +712,9 @@ fn analyze_part_at(
         overhang_percent: percent(faces.overhang),
         severe_overhang_percent: percent(faces.severe),
         bridge_area_mm2: faces.bridge,
-        min_wall_estimate_mm: thinnest.map(|(wall, _)| wall),
-        min_wall_point_mm: thinnest.map(|(_, middle)| middle),
+        min_wall_estimate_mm: thinnest_wall.map(|(wall, _)| wall),
+        min_wall_point_mm: thinnest_wall.map(|(_, middle)| middle),
+        min_floor_estimate_mm: thinnest_floor,
         bed_contact_area_mm2: faces.bed_contact,
         floating_parts: !floating.is_empty(),
         warnings,
@@ -750,27 +775,39 @@ fn bridged_share(solid: &Solid, ceiling: &Triangle) -> f64 {
     bridged as f64 / (divisions * divisions) as f64
 }
 
-/// Whether the ceiling at `point` reaches a wall on two opposite sides, along X or along Y, within
-/// the length of a bridge. `normal` points out of the ceiling, down into the open.
+/// Whether the ceiling at `point` reaches opposing walls on two opposite sides, along any of 8
+/// horizontal directions spaced every 22.5° (cardinal X/Y tested first for fast early-exit),
+/// within the length of a bridge. `normal` points out of the ceiling, down into the open.
 fn is_bridged(solid: &Solid, point: Vector, normal: Vector) -> bool {
     const TOLERANCE_MM: f32 = 0.01;
-    [Vector::X, Vector::Y].into_iter().any(|axis| {
+    // Cardinal X/Y first, then 45°/135° diagonals, then 22.5° intermediates.
+    const ANGLES_DEG: [f32; 8] = [0.0, 90.0, 45.0, 135.0, 22.5, 67.5, 112.5, 157.5];
+    ANGLES_DEG.into_iter().any(|deg| {
+        let rad = deg.to_radians();
+        let axis = Vector::new(rad.cos(), rad.sin(), 0.0);
         let along = (axis - normal * normal.dot(axis)).normalize_or_zero();
+        if along.length_squared() < 0.25 {
+            return false;
+        }
         let reach = |direction| distance_to_wall(solid, point, normal, direction);
+        let horiz = |n: Vector| Vector::new(n.x, n.y, 0.0).normalize_or_zero();
         reach(along)
             .zip(reach(-along))
-            .is_some_and(|(ahead, behind)| ahead + behind <= MAX_BRIDGE_MM + TOLERANCE_MM)
+            .is_some_and(|((ahead, n_ahead), (behind, n_behind))| {
+                ahead + behind <= MAX_BRIDGE_MM + TOLERANCE_MM
+                    && horiz(n_ahead).dot(horiz(n_behind)) < -0.5
+            })
     })
 }
 
-/// Distance along a ceiling to the wall that carries it. `None` when there is no wall within the
-/// length of a bridge or when the ceiling ends before it.
+/// Distance and outward wall normal along a ceiling to the wall that carries it. `None` when
+/// there is no wall within the length of a bridge or when the ceiling ends before it.
 fn distance_to_wall(
     solid: &Solid,
     point: Vector,
     normal: Vector,
     direction: Vector,
-) -> Option<f32> {
+) -> Option<(f32, Vector)> {
     /// Distance from the ceiling of the rays that follow it, one in the open and one in the
     /// material.
     const OFFSET_MM: f32 = 0.1;
@@ -789,7 +826,7 @@ fn distance_to_wall(
         .mesh
         .cast_local_ray(&inside, (distance - OFFSET_MM).max(0.0), false)
         .is_none();
-    (is_wall && is_continuous).then_some(distance)
+    (is_wall && is_continuous).then_some((distance, facing))
 }
 
 /// Lowest height of every shell that starts above the bed without touching a supported shell.
@@ -833,16 +870,20 @@ fn floating_shells(mesh: &WeldedMesh, min_z: f32) -> Vec<f32> {
         .collect()
 }
 
-/// Thinnest wall found by casting rays from the surface straight into the material, and the point
-/// in the middle of it. `None` when no two faces enclose one.
-fn min_wall_thickness(mesh: &WeldedMesh) -> Option<(f32, [f32; 3])> {
+/// Thinnest vertical/sloped perimeter wall (`|normal.z| <= 0.7`, with its midpoint) and thinnest
+/// horizontal floor/roof (`|normal.z| > 0.7`), found by casting rays straight into the material.
+fn min_wall_and_floor_thickness(mesh: &WeldedMesh) -> (Option<(f32, [f32; 3])>, Option<f32>) {
     /// Distance by which a ray starts below the surface, to skip the face it leaves from.
     const INSET_MM: f32 = 1.0e-3;
     /// Only faces turned at least this much towards each other bound a wall; the converging
     /// sides of an ordinary edge do not.
     const MAX_FACING: f32 = -0.7;
+    /// Normal Z magnitude above which a face counts as a horizontal floor/roof rather than a wall.
+    const HORIZONTAL_NORMAL_Z: f32 = 0.7;
 
-    let solid = Solid::from_welded(mesh)?;
+    let Some(solid) = Solid::from_welded(mesh) else {
+        return (None, None);
+    };
     let count = mesh.indices.len();
     let total: f32 = (0..count).map(|i| mesh.triangle(i).area()).sum();
     let area_per_sample = (total / WALL_SAMPLES).max(1e-6);
@@ -854,7 +895,8 @@ fn min_wall_thickness(mesh: &WeldedMesh) -> Option<(f32, [f32; 3])> {
         0.0
     };
 
-    let mut thinnest: Option<(f32, [f32; 3])> = None;
+    let mut thinnest_wall: Option<(f32, [f32; 3])> = None;
+    let mut thinnest_floor: Option<f32> = None;
     let mut unseen_area = 0.0;
     for (i, corners) in mesh.indices.iter().enumerate() {
         let tri = mesh.triangle(i);
@@ -866,6 +908,7 @@ fn min_wall_thickness(mesh: &WeldedMesh) -> Option<(f32, [f32; 3])> {
         let Some(normal) = tri.normal() else {
             continue;
         };
+        let is_horizontal = normal.z.abs() > HORIZONTAL_NORMAL_Z;
         let divisions = (tri.area() / area_per_sample)
             .sqrt()
             .ceil()
@@ -878,8 +921,13 @@ fn min_wall_thickness(mesh: &WeldedMesh) -> Option<(f32, [f32; 3])> {
             else {
                 continue;
             };
-            let wall = hit.time_of_impact + INSET_MM;
-            if thinnest.is_some_and(|(t, _)| wall >= t) {
+            let thickness = hit.time_of_impact + INSET_MM;
+            let best = if is_horizontal {
+                thinnest_floor
+            } else {
+                thinnest_wall.map(|(t, _)| t)
+            };
+            if best.is_some_and(|t| thickness >= t) {
                 continue;
             }
             // The sides of an edge or tip come arbitrarily close where they meet.
@@ -893,11 +941,15 @@ fn min_wall_thickness(mesh: &WeldedMesh) -> Option<(f32, [f32; 3])> {
                 .is_some_and(|n| n.dot(normal) < MAX_FACING);
             let middle = ray.point_at(0.5 * hit.time_of_impact);
             if !is_adjacent && faces_back && solid.contains(middle) {
-                thinnest = Some((wall, middle.to_array()));
+                if is_horizontal {
+                    thinnest_floor = Some(thickness);
+                } else {
+                    thinnest_wall = Some((thickness, middle.to_array()));
+                }
             }
         }
     }
-    thinnest
+    (thinnest_wall, thinnest_floor)
 }
 
 /// Centroids of the `n * n` congruent triangles that subdivide `tri`.
@@ -922,6 +974,7 @@ mod tests {
     use crate::test_meshes::{
         assembly, box_mesh, grid_solid, hollow_box_mesh, joint, part, part_at, sphere_mesh,
     };
+    use anvil_core::JointKind;
 
     const BED: [f32; 3] = [220.0, 220.0, 250.0];
 
@@ -1129,9 +1182,18 @@ mod tests {
     fn large_thin_plate_is_found_next_to_a_detailed_shape() {
         let ball = sphere_mesh(10.0, 280);
         let plate = box_mesh([20.0, 0.0, -10.0], [40.0, 20.0, -9.7]);
-        let report = single(merged([ball, plate]));
-        let wall = report.min_wall_estimate_mm.unwrap();
-        assert!((wall - 0.3).abs() < 0.01, "{report:?}");
+        let report = single(merged([ball.clone(), plate]));
+        let floor = report.min_floor_estimate_mm.unwrap();
+        assert!((floor - 0.3).abs() < 0.01, "{report:?}");
+        // Flat horizontal sheets do not trigger the two-perimeter vertical wall warning.
+        assert!(!has_warning(&report, "two perimeters"), "{report:?}");
+
+        // A thin vertical fin next to a detailed sphere is still caught as a thin perimeter wall.
+        let fin = box_mesh([20.0, 0.0, -10.0], [20.3, 20.0, 10.0]);
+        let fin_report = single(merged([ball, fin]));
+        let wall = fin_report.min_wall_estimate_mm.unwrap();
+        assert!((wall - 0.3).abs() < 0.01, "{fin_report:?}");
+        assert!(has_warning(&fin_report, "two perimeters"), "{fin_report:?}");
     }
 
     #[test]
@@ -1367,5 +1429,123 @@ mod tests {
         // Standing the 40 mm axis along +Z yields height 40 mm and 10 x 10 mm footprint.
         assert!((bar.size_mm[2] - 40.0).abs() < 0.05, "{bar:?}");
         assert!((bar.bed_contact_area_mm2 - 100.0).abs() < 1.0, "{bar:?}");
+    }
+
+    #[test]
+    fn rotated_short_span_is_detected_as_a_bridge() {
+        let mut rotated = part("p", portal(12.0));
+        rotated.initial_pose = Pose::from_pos_euler_deg([0.0; 3], [0.0, 0.0, 45.0]);
+        let report = analyze(vec![rotated]).parts.remove(0);
+        assert!(
+            (report.bridge_area_mm2 - 480.0).abs() < 2.0,
+            "expected 45°-rotated 12 mm span to be bridged, got {report:?}"
+        );
+        assert!(report.overhang_area_mm2 < 2.0, "{report:?}");
+        assert!(!has_warning(&report, "overhang"), "{report:?}");
+    }
+
+    #[test]
+    fn in_place_print_mode_flags_suspended_captive_part_and_tags_relations() {
+        let base = part_at("base", box_mesh([0.0; 3], [30.0, 30.0, 4.0]), [0.0; 3]);
+        let captive = part_at("captive", box_mesh([10.0, 10.0, 10.0], [20.0, 20.0, 16.0]), [0.0; 3]);
+        let hinged = part_at("hinged", box_mesh([30.2, 0.0, 0.0], [40.2, 30.0, 4.0]), [0.0; 3]);
+        let scene = assembly(
+            vec![base, captive, hinged],
+            vec![joint("h", JointKind::Revolute, "base", "hinged")],
+        );
+
+        // In Separate mode each part is dropped onto its own lowest Z.
+        let sep = analyze_printability_with_mode(&scene, None, PrintMode::Separate, 0.4, 45.0, BED, 0.2);
+        let sep_captive = sep.parts.iter().find(|p| p.name == "captive").unwrap();
+        assert!(!sep_captive.floating_parts);
+        assert!(sep_captive.bed_contact_area_mm2 > 99.0);
+
+        // In InPlace mode all parts share the assembly's lowest Z (0 mm), so captive floats at 10 mm.
+        let pip = analyze_printability_with_mode(&scene, None, PrintMode::InPlace, 0.4, 45.0, BED, 0.2);
+        assert_eq!(pip.print_mode, PrintMode::InPlace);
+        let pip_captive = pip.parts.iter().find(|p| p.name == "captive").unwrap();
+        assert!(pip_captive.floating_parts, "{pip_captive:?}");
+        assert_eq!(pip_captive.bed_contact_area_mm2, 0.0);
+
+        // ClearancePair.relation classifies jointed vs unrelated pairs.
+        let bh = pip
+            .clearances
+            .iter()
+            .find(|c| c.part_a == "base" && c.part_b == "hinged")
+            .unwrap();
+        assert_eq!(bh.relation.as_deref(), Some("jointed"));
+        let bc = pip
+            .clearances
+            .iter()
+            .find(|c| c.part_a == "base" && c.part_b == "captive")
+            .unwrap();
+        assert_eq!(bc.relation.as_deref(), Some("unrelated"));
+
+        // InPlace marks fits_bed false when the assembled layout exceeds the bed even though
+        // individual parts fit.
+        let wide = assembly(
+            vec![
+                part_at("left", box_mesh([0.0; 3], [60.0, 20.0, 4.0]), [0.0; 3]),
+                part_at("right", box_mesh([180.0, 0.0, 0.0], [240.0, 20.0, 4.0]), [0.0; 3]),
+            ],
+            vec![],
+        );
+        let wide_pip =
+            analyze_printability_with_mode(&wide, None, PrintMode::InPlace, 0.4, 45.0, BED, 0.2);
+        assert!(!wide_pip.fits_bed);
+        assert!(!wide_pip.layout_fits_bed);
+        assert!(wide_pip.warnings.iter().any(|w| w.contains("print-in-place")));
+    }
+
+    #[test]
+    fn flat_ceiling_between_opposing_sloped_walls_is_still_a_bridge() {
+        // Two 45°-drafted opposing walls (normals (-0.707, 0, +0.707) and (+0.707, 0, +0.707))
+        // framing a 10 mm flat ceiling at z = 10..12.
+        let wall_l = anvil_core::MeshData::new(
+            vec![
+                [0.0, 0.0, 0.0],
+                [10.0, 0.0, 0.0],
+                [10.0, 20.0, 0.0],
+                [0.0, 20.0, 0.0],
+                [0.0, 0.0, 10.0],
+                [5.0, 0.0, 10.0],
+                [5.0, 20.0, 10.0],
+                [0.0, 20.0, 10.0],
+            ],
+            vec![
+                [0, 2, 1], [0, 3, 2],
+                [4, 5, 6], [4, 6, 7],
+                [0, 1, 5], [0, 5, 4],
+                [2, 3, 7], [2, 7, 6],
+                [0, 4, 7], [0, 7, 3],
+                [1, 2, 6], [1, 6, 5],
+            ],
+        );
+        let wall_r = anvil_core::MeshData::new(
+            vec![
+                [12.0, 0.0, 0.0],
+                [22.0, 0.0, 0.0],
+                [22.0, 20.0, 0.0],
+                [12.0, 20.0, 0.0],
+                [17.0, 0.0, 10.0],
+                [22.0, 0.0, 10.0],
+                [22.0, 20.0, 10.0],
+                [17.0, 20.0, 10.0],
+            ],
+            vec![
+                [0, 2, 1], [0, 3, 2],
+                [4, 5, 6], [4, 6, 7],
+                [0, 1, 5], [0, 5, 4],
+                [2, 3, 7], [2, 7, 6],
+                [0, 4, 7], [0, 7, 3],
+                [1, 2, 6], [1, 6, 5],
+            ],
+        );
+        let cap = box_mesh([0.0, 0.0, 10.0], [22.0, 20.0, 14.0]);
+        let report = single(merged([wall_l, wall_r, cap]));
+        assert!(
+            report.bridge_area_mm2 > 200.0,
+            "expected ceiling between 45° sloped walls to bridge, got {report:?}"
+        );
     }
 }

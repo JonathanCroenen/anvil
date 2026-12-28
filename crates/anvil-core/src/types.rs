@@ -342,6 +342,10 @@ pub struct JointDef {
     /// or RackAndPinion (`v_rack_mm_s = ratio * omega_pinion_rad_s`).
     #[serde(default)]
     pub gear_ratio: Option<f32>,
+    /// Whether Rapier contact forces stay enabled between `parent` and `child` (only for
+    /// mechanical joints: `revolute`, `prismatic`, `spherical`). Defaults to `false`.
+    #[serde(default)]
+    pub contacts: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -403,6 +407,54 @@ pub struct MotionExpectation {
     pub max_tilt_deg: Option<f32>,
 }
 
+/// Per-pair overlap tolerance overriding the default jamming threshold in a simulation test.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OverlapAllowance {
+    pub a: String,
+    pub b: String,
+    /// Maximum overlap depth (mm) tolerated between `a` and `b` before flagging a jam.
+    pub max_mm: f32,
+}
+
+/// Per-pair closest-approach summary observed during a simulation test.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PairClearanceSummary {
+    pub part_a: String,
+    pub part_b: String,
+    /// Signed distance at t = 0 (mm; negative means overlap).
+    pub start_distance_mm: f32,
+    /// Smallest signed distance observed across samples (mm).
+    pub min_distance_mm: f32,
+    /// Additional overlap depth beyond any starting overlap (mm; `>= 0.0`).
+    pub max_overlap_growth_mm: f32,
+    /// Simulation time (s) at which `min_distance_mm` was observed.
+    pub min_time_s: f32,
+    /// Whether Rapier contact impulses were enabled between `part_a` and `part_b`.
+    pub contact_enabled: bool,
+}
+
+/// Resolved physics setup reported alongside every simulation result for transparency.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SimResolvedInfo {
+    /// Actual collider shape built for each part (`"trimesh"`, `"convex_hull"`,
+    /// `"compound_convex"`, `"box"`, `"cylinder"`, `"vhacd"`, or `"none"`).
+    #[serde(default)]
+    pub colliders: BTreeMap<String, String>,
+    /// Sorted part pairs whose contact impulses were disabled in the solver.
+    #[serde(default)]
+    pub ignored_contact_pairs: Vec<[String; 2]>,
+    /// Joint names that received default motor force/torque limits because `motor_max_force` was omitted.
+    #[serde(default)]
+    pub default_motor_limits: Vec<String>,
+    /// Resolved push definition used by `force_sweep` (when `sweep_forces_n` is non-empty).
+    #[serde(default)]
+    pub sweep_push: Option<PushDef>,
+    /// Resolved world Z height (mm) of the ground plane when `ground_plane` is enabled.
+    #[serde(default)]
+    pub ground_z_mm: Option<f32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SimTestDef {
@@ -459,6 +511,12 @@ pub struct SimTestDef {
     /// `"(res, params) => res.parts.stand.max_tilt_deg < 20"` or `"check(res, params) { ... }"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<String>,
+    /// Per-pair overlap tolerances overriding the default jamming threshold (e.g. for press-fits).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_overlap: Vec<OverlapAllowance>,
+    /// Requested total number of clearance snapshots (`2..=2000`, default 42 including endpoints).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearance_samples: Option<usize>,
 }
 
 fn default_sim_duration() -> f32 {
@@ -497,6 +555,8 @@ impl Default for SimTestDef {
             params: ParamOverrides::new(),
             expect: Vec::new(),
             check: None,
+            allow_overlap: Vec::new(),
+            clearance_samples: None,
         }
     }
 }
@@ -1005,6 +1065,15 @@ pub struct SimResult {
     pub force_sweep: Vec<ForceSweepEntry>,
     pub interference_events: Vec<InterferenceEvent>,
     pub min_observed_clearance_mm: Option<f32>,
+    /// Per-pair clearance summaries observed during the run.
+    #[serde(default)]
+    pub pair_clearances: Vec<PairClearanceSummary>,
+    /// Actual number of clearance snapshots evaluated (`0` when `check_interference` is `false`).
+    #[serde(default)]
+    pub clearance_snapshots: usize,
+    /// Actual collider shapes, ignored contacts, motor limits, sweep push, and ground height used.
+    #[serde(default)]
+    pub resolved: SimResolvedInfo,
     #[serde(default)]
     pub warnings: Vec<String>,
     #[serde(default)]
@@ -1035,6 +1104,15 @@ pub struct SimCheckInput {
     pub interference_events: Vec<InterferenceEvent>,
     /// Minimum pairwise clearance observed (mm), or `None` if unchecked / no non-adjacent pair sampled.
     pub min_observed_clearance_mm: Option<f32>,
+    /// Per-pair clearance summaries observed during the run.
+    #[serde(default)]
+    pub pair_clearances: Vec<PairClearanceSummary>,
+    /// Actual number of clearance snapshots evaluated (`0` when `check_interference` is `false`).
+    #[serde(default)]
+    pub clearance_snapshots: usize,
+    /// Actual collider shapes, ignored contacts, motor limits, sweep push, and ground height used.
+    #[serde(default)]
+    pub resolved: SimResolvedInfo,
     pub warnings: Vec<String>,
     /// Evaluated `param()` values of the assembly, passed separately as the second argument
     /// `params` to JavaScript `check(res, params)`.
@@ -1049,6 +1127,17 @@ pub struct SimCheckOutcome {
     pub messages: Vec<String>,
 }
 
+/// How printable parts are arranged on the build plate during printability analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PrintMode {
+    /// Each printable part is evaluated as resting on its own lowest Z plane.
+    #[default]
+    Separate,
+    /// All printable parts share one global build plate (lowest Z across the assembly).
+    InPlace,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ClearancePair {
     pub part_a: String,
@@ -1056,6 +1145,9 @@ pub struct ClearancePair {
     /// Negative => overlapping / penetrating (mm). Positive => gap (mm).
     pub signed_distance_mm: f32,
     pub status: String,
+    /// Topological relationship between the two parts (`"fixed"`, `"coupled"`, `"jointed"`, or `"unrelated"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<String>,
     /// World-space closest point on `part_a` (mm), when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closest_point_a_mm: Option<[f32; 3]>,
@@ -1076,10 +1168,14 @@ pub struct PartPrintReport {
     /// Area (mm²) of short horizontal spans anchored on both sides (bridgeable without supports).
     #[serde(default)]
     pub bridge_area_mm2: f64,
+    /// Thinnest vertical/sloped perimeter wall thickness (`|normal.z| <= 0.7`), in mm.
     pub min_wall_estimate_mm: Option<f32>,
     /// World-space location (mm) where `min_wall_estimate_mm` was measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_wall_point_mm: Option<[f32; 3]>,
+    /// Thinnest horizontal floor/roof thickness (`|normal.z| > 0.7`), in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_floor_estimate_mm: Option<f32>,
     pub bed_contact_area_mm2: f64,
     pub floating_parts: bool,
     pub warnings: Vec<String>,
@@ -1090,7 +1186,12 @@ pub struct PrintabilityReport {
     pub nozzle_mm: f32,
     pub overhang_angle_deg: f32,
     pub bed_size_mm: [f32; 3],
+    #[serde(default)]
+    pub print_mode: PrintMode,
     pub fits_bed: bool,
+    /// Whether the evaluated multi-part layout (assembled or packed) fits `bed_size_mm`.
+    #[serde(default = "default_true")]
+    pub layout_fits_bed: bool,
     pub total_filament_g: f32,
     pub parts: Vec<PartPrintReport>,
     pub clearances: Vec<ClearancePair>,
