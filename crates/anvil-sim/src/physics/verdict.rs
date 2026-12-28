@@ -102,6 +102,9 @@ impl Judge<'_> {
             parts: parts.collect(),
             interference_events: run.monitor.events.clone(),
             min_observed_clearance_mm: run.monitor.min_clearance_mm(),
+            pair_clearances: run.monitor.pair_clearances(),
+            clearance_snapshots: run.monitor.sample_count,
+            resolved: run.sim.plan.resolved.clone(),
             warnings: run.warnings.clone(),
             params: self.params.clone(),
         };

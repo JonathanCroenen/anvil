@@ -1919,3 +1919,80 @@ fn convex_unions_and_custom_collider_solids_produce_compound_colliders() {
         ),
     ]);
 }
+
+#[test]
+fn joint_contacts_and_test_clearance_options_parse_and_validate() {
+    let a = eval(
+        r#"
+        assembly("hinge")
+          .part("base", cube(20), { fixed: true })
+          .part("lid", cube(20).translate(0, 0, 22))
+          .joint({
+            name: "h",
+            kind: "revolute",
+            parent: "base",
+            child: "lid",
+            anchor: [0, 0, 20],
+            axis: [1, 0, 0],
+            contacts: true,
+          })
+          .test("t", {
+            allow_overlap: [{ a: "base", b: "lid", max_mm: 0.15 }],
+            clearance_samples: 80,
+          });
+        "#,
+    );
+    assert!(a.joints[0].contacts);
+    assert_eq!(a.tests[0].clearance_samples, Some(80));
+    assert_eq!(a.tests[0].allow_overlap.len(), 1);
+    assert_eq!(a.tests[0].allow_overlap[0].a, "base");
+    assert_eq!(a.tests[0].allow_overlap[0].b, "lid");
+    assert!((a.tests[0].allow_overlap[0].max_mm - 0.15).abs() < 1e-6);
+
+    assert_rejected(&[
+        (
+            r#"assembly().part("a", cube(5)).part("b", cube(5)).joint({
+              name: "w", kind: "fixed", parent: "a", child: "b", contacts: true
+            });"#,
+            &["`contacts: true` is only supported"],
+        ),
+        (
+            r#"assembly().part("a", cube(5)).part("b", cube(5)).joint({
+              name: "g", kind: "gear", parent: "a", child: "b", gear_ratio: -1, contacts: true
+            });"#,
+            &["`contacts: true` is only supported"],
+        ),
+        (
+            r#"assembly().part("a", cube(5)).part("b", cube(5)).joint({
+              name: "r", kind: "rack_and_pinion", parent: "a", child: "b", gear_ratio: 10, contacts: true
+            });"#,
+            &["`contacts: true` is only supported"],
+        ),
+        (
+            r#"assembly().part("a", cube(5)).test("t", { allow_overlap: [{ a: "a", b: "a", max_mm: 0.1 }] });"#,
+            &["`a` and `b` are both"],
+        ),
+        (
+            r#"assembly().part("a", cube(5)).part("b", cube(5)).test("t", { allow_overlap: [{ a: "a", b: "b", max_mm: -0.1 }] });"#,
+            &["`max_mm`"],
+        ),
+        (
+            r#"assembly().part("a", cube(5)).part("b", cube(5)).test("t", {
+              allow_overlap: [{ a: "a", b: "b", max_mm: 0.1 }, { a: "b", b: "a", max_mm: 0.2 }]
+            });"#,
+            &["more than once"],
+        ),
+        (
+            r#"assembly().part("a", cube(5)).test("t", { allow_overlap: [{ a: "a", b: "ghost", max_mm: 0.1 }] });"#,
+            &["allow_overlap.b", "ghost"],
+        ),
+        (
+            r#"assembly().part("a", cube(5)).test("t", { clearance_samples: 1 });"#,
+            &["`clearance_samples` must be between 2 and 2000"],
+        ),
+        (
+            r#"assembly().part("a", cube(5)).test("t", { clearance_samples: 2001 });"#,
+            &["`clearance_samples` must be between 2 and 2000"],
+        ),
+    ]);
+}

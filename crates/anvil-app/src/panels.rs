@@ -699,6 +699,13 @@ impl AnvilApp {
                                         }),
                                 );
                             }
+                            if let Some(floor) = part.min_floor_estimate_mm {
+                                ui.label(
+                                    RichText::new(format!("Min floor: {floor:.2} mm"))
+                                        .small()
+                                        .color(TEXT_MUTED),
+                                );
+                            }
                             if !part.warnings.is_empty() {
                                 ui.add_space(3.0);
                                 for warn in &part.warnings {

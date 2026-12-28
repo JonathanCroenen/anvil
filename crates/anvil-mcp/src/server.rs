@@ -1020,11 +1020,13 @@ impl AnvilMcpServer {
     /// Checks the design for 3D printing.
     #[tool(
         description = "Check every printed part of the current design for FDM printing: overhangs, \
-                       wall thickness, bed contact, floating pieces, bed fit, filament mass and \
-                       clearances between parts, with concrete warnings. Parts are checked as \
-                       designed, or turned onto their best print face with `auto_orient: true`. \
-                       Attaches a view from below in which faces that need support are colored \
-                       yellow to red.",
+                       bridges, vertical wall vs. horizontal floor thickness, bed contact, \
+                       floating pieces, bed fit, filament mass and clearances (with pair \
+                       relations), with concrete warnings. Parts are checked as designed in \
+                       `print_mode: \"separate\"` (default, each on its own bed plane) or \
+                       `\"in_place\"` (shared global bed plane), or turned onto their best print \
+                       face with `auto_orient: true`. Attaches a view from below in which faces \
+                       that need support are colored yellow to red.",
         annotations(
             title = "Analyze printability",
             read_only_hint = false,
@@ -1046,6 +1048,14 @@ impl AnvilMcpServer {
         let min_clearance = min_clearance(request.min_clearance_mm)?;
         let with_heatmap = request.render_heatmap.unwrap_or(true);
         let auto_orient = request.auto_orient.unwrap_or(false);
+        let print_mode = request.print_mode.unwrap_or_default();
+        if print_mode == anvil_core::PrintMode::InPlace && auto_orient {
+            return Err(anyhow!(
+                "print_mode \"in_place\" cannot be combined with auto_orient: true \
+                 (auto_orient separates and re-packs parts onto the bed)"
+            )
+            .into());
+        }
 
         let design = self.design().await?;
         let design_hash = design.fingerprint();
@@ -1060,16 +1070,24 @@ impl AnvilMcpServer {
                     Some([bed_size[0], bed_size[1]]),
                 )
             });
-            let report = anvil_sim::analyze_printability_with_poses(
+            let report = anvil_sim::analyze_printability_with_mode(
                 &assembly,
                 print_poses.as_ref(),
+                print_mode,
                 nozzle,
                 overhang_angle,
                 bed_size,
                 min_clearance,
             );
             let heatmap = with_heatmap.then(|| {
-                images::overhang_heatmap(&renderer, &assembly, overhang_angle, print_poses.as_ref())
+                images::overhang_heatmap(
+                    &renderer,
+                    &assembly,
+                    overhang_angle,
+                    print_poses.as_ref(),
+                    print_mode,
+                    [bed_size[0], bed_size[1]],
+                )
             });
             Ok((report, heatmap))
         })

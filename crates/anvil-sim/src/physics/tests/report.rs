@@ -2,6 +2,7 @@
 
 use super::working_loads::{full_contact_test, loaded_test, vise};
 use super::*;
+use crate::test_meshes::grid_solid;
 
 /// A slider at 10 mm/s and a hinge at 0.5 rad/s: 20 mm and 57.3° within the two seconds of a test.
 fn slider_and_hinge() -> Assembly {
@@ -374,4 +375,142 @@ fn tilt_beyond_its_limit_fails_the_test() {
         "{failure}"
     );
     assert!(beyond.summary.contains(failure), "{}", beyond.summary);
+}
+
+#[test]
+fn joint_contacts_enables_parent_child_backstop_collision() {
+    // Fixed L-shaped base (floor + vertical backstop wall at y = -8..-2, z = 0..25) and a hinged
+    // arm rotating toward -Y into the backstop.
+    let backstop = grid_solid(
+        &[-10.0, 10.0],
+        &[-8.0, -2.0, 12.0],
+        &[0.0, 4.0, 25.0],
+        |_, j, k| k == 0 || j == 0,
+    );
+    let mut base = part("base", backstop);
+    base.fixed = true;
+    // Lid starts tilted slightly away from the backstop (+Y side) and rotates around +X toward -Y.
+    let lid = part("lid", box_mesh([-8.0, 4.0, 6.0], [8.0, 8.0, 24.0]));
+    let build = |contacts: bool, contact_mode: ContactMode| {
+        let mut hinge = joint("hinge", JointKind::Revolute, "base", "lid");
+        hinge.anchor = [0.0, 6.0, 6.0];
+        hinge.axis = [1.0, 0.0, 0.0];
+        hinge.motor_velocity = Some(1.5);
+        hinge.motor_max_force = Some(0.005);
+        hinge.contacts = contacts;
+        let test = SimTestDef {
+            duration_s: 1.0,
+            gravity: false,
+            ground_plane: false,
+            contact_mode,
+            ..SimTestDef::default()
+        };
+        run_simulation(&assembly(vec![base.clone(), lid.clone()], vec![hinge]), None, Some(test))
+            .unwrap()
+    };
+
+    // With contacts: false, the lid swings unimpeded straight through the backstop (> 80°).
+    let ghost = build(false, ContactMode::Hybrid);
+    assert!(motion(&ghost, "lid").total_rotation_deg > 70.0, "{}", ghost.summary);
+
+    // With contacts: true, the lid collides with the backstop and stops well before 45°, in both
+    // Hybrid and KinematicCoupled modes, without emitting false touching events.
+    for mode in [ContactMode::Hybrid, ContactMode::KinematicCoupled] {
+        let stopped = build(true, mode);
+        assert!(
+            motion(&stopped, "lid").total_rotation_deg < 45.0,
+            "{mode:?}: lid should stop on backstop, got {}",
+            stopped.summary
+        );
+        assert!(
+            stopped.resolved.ignored_contact_pairs.is_empty(),
+            "{mode:?}: {:?}",
+            stopped.resolved.ignored_contact_pairs
+        );
+        let pair = stopped
+            .pair_clearances
+            .iter()
+            .find(|p| p.part_a == "base" && p.part_b == "lid")
+            .expect("base-lid pair should appear in pair_clearances");
+        assert!(pair.contact_enabled);
+        assert!(pair.start_distance_mm > 1.0);
+    }
+}
+
+#[test]
+fn allow_overlap_clearance_samples_and_resolved_info_work_end_to_end() {
+    // Two fixed-axis sliders overlapping by 0.08 mm (exceeds default PENETRATION_MM = 0.05).
+    let mut a = part("a", box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]));
+    a.fixed = true;
+    let mut b = part("b", box_mesh([9.92, 0.0, 0.0], [19.92, 10.0, 10.0]));
+    b.collider_hint = anvil_core::ColliderHint::TriMesh;
+    let mut rail = joint("rail", JointKind::Prismatic, "a", "b");
+    rail.axis = [0.0, 1.0, 0.0];
+    rail.motor_velocity = Some(5.0);
+    let scene = assembly(vec![a, b], vec![rail]);
+
+    // Default test jams at 0.08 mm overlap, emits dynamic trimesh fallback warning, and records resolved info.
+    let default_res = run_simulation(&scene, None, Some(mechanism_test())).unwrap();
+    assert!(default_res.is_failed(), "{}", default_res.summary);
+    assert_eq!(default_res.resolved.colliders.get("a").map(String::as_str), Some("trimesh"));
+    assert_eq!(default_res.resolved.colliders.get("b").map(String::as_str), Some("convex_hull"));
+    assert!(
+        default_res.warnings.iter().any(|w| w.contains("trimesh") && w.contains("dynamic")),
+        "{:?}",
+        default_res.warnings
+    );
+    assert_eq!(default_res.resolved.default_motor_limits, vec!["rail".to_string()]);
+    assert_eq!(default_res.resolved.ground_z_mm, None);
+    assert!(default_res.clearance_snapshots >= 40);
+
+    // With allow_overlap: 0.15 mm and custom clearance_samples: 12, the press-fit completes cleanly.
+    let allowed = SimTestDef {
+        allow_overlap: vec![anvil_core::OverlapAllowance {
+            a: "b".into(),
+            b: "a".into(),
+            max_mm: 0.15,
+        }],
+        clearance_samples: Some(12),
+        ..mechanism_test()
+    };
+    let ok_res = run_simulation(&scene, None, Some(allowed)).unwrap();
+    assert_eq!(ok_res.status, SimStatus::Completed, "{}", ok_res.summary);
+    assert!(ok_res.interference_events.is_empty(), "{:?}", ok_res.interference_events);
+    assert!(
+        (2..=12).contains(&ok_res.clearance_snapshots),
+        "got {}",
+        ok_res.clearance_snapshots
+    );
+    let summary = ok_res
+        .pair_clearances
+        .iter()
+        .find(|p| p.part_a == "a" && p.part_b == "b")
+        .expect("pair summary missing");
+    assert!((summary.start_distance_mm + 0.08).abs() < 0.01, "{summary:?}");
+    assert!((summary.min_distance_mm + 0.08).abs() < 0.01, "{summary:?}");
+    assert!(summary.max_overlap_growth_mm < 0.01, "{summary:?}");
+    assert!(!summary.contact_enabled);
+
+    // Full-contact idle teeth summary reports sample count honestly.
+    let mut gear_scene = vise(100.0);
+    gear_scene.joints[0].motor_velocity = Some(0.1);
+    let gear_res = run_simulation(
+        &gear_scene,
+        None,
+        Some(SimTestDef {
+            clearance_samples: Some(15),
+            ..full_contact_test()
+        }),
+    )
+    .unwrap();
+    assert!(
+        gear_res.summary.contains("samples") || gear_res.summary.contains("tooth overlap"),
+        "{}",
+        gear_res.summary
+    );
+    assert!(
+        (2..=15).contains(&gear_res.clearance_snapshots),
+        "got {}",
+        gear_res.clearance_snapshots
+    );
 }

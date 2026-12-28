@@ -439,6 +439,23 @@ mod tests {
             }],
             interference_events: Vec::new(),
             min_observed_clearance_mm: Some(0.5),
+            pair_clearances: vec![PairClearanceSummary {
+                part_a: "a".into(),
+                part_b: "b".into(),
+                start_distance_mm: 0.5,
+                min_distance_mm: 0.25,
+                max_overlap_growth_mm: 0.0,
+                min_time_s: 1.0,
+                contact_enabled: true,
+            }],
+            clearance_snapshots: 42,
+            resolved: SimResolvedInfo {
+                colliders: std::collections::BTreeMap::from([("stand".into(), "convex_hull".into())]),
+                ignored_contact_pairs: Vec::new(),
+                default_motor_limits: Vec::new(),
+                sweep_push: None,
+                ground_z_mm: Some(0.0),
+            },
             warnings: Vec::new(),
             failures: Vec::new(),
             keyframes: Vec::new(),
@@ -455,6 +472,9 @@ mod tests {
         assert_eq!(round_tripped.force_sweep.len(), 1);
         assert_eq!(round_tripped.force_sweep[0].status, SimStatus::Failed);
         assert_eq!(round_tripped.force_sweep[0].failures.len(), 1);
+        assert_eq!(round_tripped.clearance_snapshots, 42);
+        assert_eq!(round_tripped.pair_clearances.len(), 1);
+        assert_eq!(round_tripped.resolved.ground_z_mm, Some(0.0));
 
         let check_input = SimCheckInput {
             test_name: "check_test".into(),
@@ -464,12 +484,22 @@ mod tests {
             parts: std::collections::BTreeMap::from([("stand".into(), summary)]),
             interference_events: Vec::new(),
             min_observed_clearance_mm: Some(0.5),
+            pair_clearances: Vec::new(),
+            clearance_snapshots: 42,
+            resolved: SimResolvedInfo::default(),
             warnings: Vec::new(),
             params: ParamOverrides::from([("angle".into(), 45.0)]),
         };
         let check_json = serde_json::to_value(&check_input).unwrap();
         assert!(check_json.get("params").is_none());
         assert_eq!(check_json["sweep_force_n"], 2.0);
+        // Empty arrays and None options stay present so strict JS proxies never throw on access.
+        assert!(check_json["pair_clearances"].is_array());
+        assert_eq!(check_json["clearance_snapshots"], 42);
+        assert!(check_json["resolved"]["ignored_contact_pairs"].is_array());
+        assert!(check_json["resolved"]["default_motor_limits"].is_array());
+        assert!(check_json["resolved"]["sweep_push"].is_null());
+        assert!(check_json["resolved"]["ground_z_mm"].is_null());
     }
 
     #[test]

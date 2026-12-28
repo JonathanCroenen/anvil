@@ -2289,3 +2289,84 @@ assembly("flat_print_up")
     );
     assert!(bad_bed.contains("bed_size_mm"), "{bad_bed}");
 }
+
+#[tokio::test]
+async fn topic_2_print_mode_and_simulation_transparency() {
+    let script = r#"
+assembly("pip_and_sim")
+  .part("base", box(40, 40, 5), { fixed: true })
+  .part("captive", box(10, 10, 10).translate(15, 15, 12))
+  .joint({
+    name: "slide",
+    kind: "prismatic",
+    parent: "base",
+    child: "captive",
+    anchor: [20, 20, 17],
+    axis: [1, 0, 0],
+    motor_velocity: 5,
+    contacts: true,
+  })
+  .test("check_transparency", {
+    duration_s: 0.4,
+    gravity: false,
+    clearance_samples: 10,
+    check(res) {
+      return (
+        res.clearance_snapshots > 0 &&
+        res.resolved.colliders.base === "convex_hull" &&
+        Array.isArray(res.pair_clearances) &&
+        res.resolved.ground_z_mm === 0
+      );
+    },
+  });
+"#;
+    let server = loaded(script).await;
+
+    // run_simulation returns resolved, pair_clearances, clearance_snapshots and check() reads them cleanly.
+    let sim = json(
+        server
+            .run_simulation(Parameters(RunSimulationRequest {
+                render_keyframes: Some(false),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(sim["status"], "passed", "{sim}");
+    assert!(sim["clearance_snapshots"].as_u64().unwrap() >= 2);
+    assert_eq!(sim["resolved"]["colliders"]["base"], "convex_hull");
+    assert_eq!(sim["resolved"]["default_motor_limits"], json!(["slide"]));
+    assert!(sim["pair_clearances"].is_array());
+
+    // analyze_printability supports print_mode: "in_place" and rejects in_place + auto_orient.
+    let (pip, imgs) = unpack(
+        server
+            .analyze_printability(Parameters(AnalyzePrintabilityRequest {
+                print_mode: Some(anvil_core::PrintMode::InPlace),
+                render_heatmap: Some(true),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert_eq!(imgs.len(), 1);
+    assert_eq!(pip["print_mode"], "in_place");
+    let captive = pip["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "captive")
+        .unwrap();
+    assert_eq!(captive["floating_parts"], true, "{captive}");
+    assert_eq!(pip["clearances"][0]["relation"], "jointed");
+
+    let conflict = error(
+        server
+            .analyze_printability(Parameters(AnalyzePrintabilityRequest {
+                print_mode: Some(anvil_core::PrintMode::InPlace),
+                auto_orient: Some(true),
+                render_heatmap: Some(false),
+                ..Default::default()
+            }))
+            .await,
+    );
+    assert!(conflict.contains("in_place") && conflict.contains("auto_orient"), "{conflict}");
+}

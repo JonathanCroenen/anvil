@@ -18,12 +18,14 @@ guides and export them. The server holds one design at a time, and every tool wo
    parts, `explode_factor` for assemblies and `custom_camera` for close-ups.
    `scene_name` previews a `.scene()` in one call, with its staged `params`, its `view` and a grid
    if it has a `ground_plane`. Given `views`, `custom_camera` or `show_grid` take precedence.
-3. `measure` gives exact gaps, overlaps, sizes and masses, including `closest_point_a_mm` and
-   `closest_point_b_mm` on each clearance pair. `analyze_printability` checks overhangs, wall
-   thickness (including `min_wall_point_mm` for the thinnest spot), bed fit and clearances, and
-   shows the overhangs from below (multi-part assemblies are laid out flat so lower parts do not
-   hide upper undersides). Parts are checked in their designed orientation; `auto_orient: true`
-   turns each onto its best print face first, as `export_model` does for `layout: "print"`.
+3. `measure` gives exact gaps, overlaps, sizes and masses, including `closest_point_a_mm`,
+   `closest_point_b_mm`, and `relation` (`"fixed"`, `"coupled"`, `"jointed"`, or `"unrelated"`) on
+   each clearance pair. `analyze_printability` checks overhangs, bridges, vertical wall thickness
+   (`min_wall_estimate_mm` + `min_wall_point_mm`) separately from horizontal floor/roof thickness
+   (`min_floor_estimate_mm`), bed fit (`fits_bed` / `layout_fits_bed`), and clearances, and shows
+   the overhangs from below. Pass `print_mode: "in_place"` to evaluate a print-in-place assembly on
+   one shared build plate, or `auto_orient: true` to orient each part onto its best print face
+   first (as `export_model` does for `layout: "print"`).
 4. `analyze_stress` estimates static bending/shear von Mises stress and FDM layer-line peel risk
    on a single part under a force vector, returning safety factors and a 2-view FEA stress heatmap
    with a colorbar legend, a red force arrow, a green support pin and an amber ring at the peak.
@@ -38,7 +40,12 @@ guides and export them. The server holds one design at a time, and every tool wo
    (`"passed"`, `"failed"`, or `"completed"` when no explicit assertions were declared), neutral
    world and local per-part motion telemetry (`part_summaries`), `force_sweep` entries, `warnings`
    (such as stalled motors), `failures` (divergence, interference jams, `expect` bounds, and
-   `check()` failures), and collisions with images of key moments. Add declarative `expect` bounds
+   `check()` failures), `pair_clearances` + `clearance_snapshots`, `resolved` (actual built
+   colliders, ignored contact pairs, default motor limits, sweep push, and ground Z), and
+   collisions with images of key moments. Use `contacts: true` on a mechanical joint when parent
+   and child should physically collide (e.g. a lid hitting a backstop), and `allow_overlap` /
+   `clearance_samples` on `.test()` to tune per-pair tolerances and sampling density. Add
+   declarative `expect` bounds
    or a JS `check(res, params)` predicate in `.test()` (or as a JS function string such as
    `"(res, params) => ..."` in `override_test.check`) to verify mechanisms behave as intended — inside
    `check()`, parts are keyed by name in `res.parts` (whereas MCP JSON uses the `part_summaries`

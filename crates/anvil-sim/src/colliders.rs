@@ -30,37 +30,89 @@ pub(crate) struct PartShape {
     pub bounding_radius_mm: f32,
 }
 
+/// Result of building a part's collision shape, including the actual shape kind and any fallback warning.
+pub(crate) struct BuiltCollider {
+    pub shape: Option<PartShape>,
+    pub actual_kind: &'static str,
+    pub warning: Option<String>,
+}
+
 impl PartShape {
-    /// Returns `None` when the part has no geometry to collide with.
-    pub fn of(part: &Part) -> Option<Self> {
-        let millimeters = build_shape(part)?;
+    /// Builds the collision shape for `part`, recording the actual collider kind produced and any
+    /// fallback or unbuildable-geometry warning.
+    pub fn build(part: &Part) -> BuiltCollider {
+        let (millimeters, actual_kind, mut warning) = build_shape_with_kind(part);
+        let Some(millimeters) = millimeters else {
+            return BuiltCollider {
+                shape: None,
+                actual_kind: "none",
+                warning: Some(format!(
+                    "part '{}' has no usable collision geometry and will pass through other parts",
+                    part.name
+                )),
+            };
+        };
         let local_aabb_mm = millimeters.compute_local_aabb();
         let bounding_radius_mm = local_aabb_mm.half_extents().length();
-        let meters = millimeters.scale_dyn(Vector::splat(SCALE), 32)?;
-        Some(Self {
-            meters: SharedShape(meters.into()),
-            millimeters,
-            local_aabb_mm,
-            bounding_radius_mm,
-        })
+        let Some(meters) = millimeters.scale_dyn(Vector::splat(SCALE), 32) else {
+            return BuiltCollider {
+                shape: None,
+                actual_kind: "none",
+                warning: Some(format!(
+                    "part '{}' collider could not be scaled to solver units and will pass through other parts",
+                    part.name
+                )),
+            };
+        };
+        if !part.fixed && matches!(part.collider_hint, ColliderHint::TriMesh) {
+            warning = Some(format!(
+                "part '{}' requested collider \"trimesh\" on a dynamic body; dynamic bodies require volumetric colliders, so it fell back to \"{actual_kind}\"",
+                part.name
+            ));
+        }
+        BuiltCollider {
+            shape: Some(Self {
+                meters: SharedShape(meters.into()),
+                millimeters,
+                local_aabb_mm,
+                bounding_radius_mm,
+            }),
+            actual_kind,
+            warning,
+        }
+    }
+
+    /// Returns `None` when the part has no geometry to collide with.
+    #[cfg(test)]
+    pub fn of(part: &Part) -> Option<Self> {
+        Self::build(part).shape
     }
 }
 
+#[cfg(test)]
 fn build_shape(part: &Part) -> Option<SharedShape> {
+    build_shape_with_kind(part).0
+}
+
+fn build_shape_with_kind(part: &Part) -> (Option<SharedShape>, &'static str, Option<String>) {
     let mesh = WeldedMesh::new(&part.mesh);
-    let shape = match &part.collider_hint {
+    let primary: Option<(SharedShape, &'static str)> = match &part.collider_hint {
         ColliderHint::CompoundConvex(hulls) => compound(
             hulls
                 .iter()
                 .filter_map(|points| hull_shape(points.iter().map(|&p| vector(p)))),
-        ),
+        )
+        .map(|s| (s, "compound_convex")),
         ColliderHint::ConvexHull => None,
         ColliderHint::Box { half_extents } => {
             let half = vector(*half_extents).abs();
-            Some(placed(
-                &mesh,
-                Rotation::IDENTITY,
-                SharedShape::cuboid(half.x, half.y, half.z),
+            Some((
+                placed(
+                    &mesh,
+                    Rotation::IDENTITY,
+                    SharedShape::cuboid(half.x, half.y, half.z),
+                ),
+                "box",
             ))
         }
         ColliderHint::Cylinder {
@@ -69,21 +121,38 @@ fn build_shape(part: &Part) -> Option<SharedShape> {
         } => {
             let rotation = cylinder_axis_rotation(&mesh, *half_height, *radius);
             let shape = SharedShape::cylinder(half_height.abs(), radius.abs());
-            Some(placed(&mesh, rotation, shape))
+            Some((placed(&mesh, rotation, shape), "cylinder"))
         }
         // A triangle mesh is a hollow surface: exact for immovable parts, down to the smallest bore
         // or slot, while moving parts need a volumetric shape to be pushed out of an overlap.
         ColliderHint::AutoVhacd | ColliderHint::TriMesh => {
             if part.fixed {
-                triangle_shape(&mesh)
+                triangle_shape(&mesh).map(|s| (s, "trimesh"))
             } else if is_nearly_convex(&mesh) {
                 None
             } else {
-                decomposed_shape(&mesh)
+                decomposed_shape(&mesh).map(|s| (s, "vhacd"))
             }
         }
     };
-    shape.or_else(|| hull_shape(mesh.positions.iter().copied()))
+    if let Some((shape, kind)) = primary {
+        return (Some(shape), kind, None);
+    }
+    let fallback_warning = match &part.collider_hint {
+        ColliderHint::CompoundConvex(_) => Some(format!(
+            "part '{}' compound_convex collider had no valid convex pieces; fell back to \"convex_hull\"",
+            part.name
+        )),
+        ColliderHint::TriMesh if part.fixed => Some(format!(
+            "part '{}' trimesh collider could not be built; fell back to \"convex_hull\"",
+            part.name
+        )),
+        _ => None,
+    };
+    match hull_shape(mesh.positions.iter().copied()) {
+        Some(shape) => (Some(shape), "convex_hull", fallback_warning),
+        None => (None, "none", None),
+    }
 }
 
 fn hull_shape(points: impl Iterator<Item = Vector>) -> Option<SharedShape> {

@@ -1,10 +1,11 @@
 //! Static clearance measurement between parts at their initial poses.
 
 use crate::convert::pose_mm;
-use crate::geometry::{Solid, separation};
-use anvil_core::{Assembly, ClearancePair, Part, SimTestDef};
+use crate::geometry::{DisjointSets, Solid, separation};
+use anvil_core::{Assembly, ClearancePair, JointKind, Part, SimTestDef};
 use anyhow::{Context, Result, bail};
 use rapier3d::math::Vector;
+use std::collections::HashMap;
 
 /// Overlap below this depth is treated as surfaces touching.
 pub(crate) const TOUCHING_MM: f32 = 1.0e-3;
@@ -14,6 +15,66 @@ const GAP_TOLERANCE_MM: f32 = 1.0e-3;
 /// Whether a signed distance falls short of the target clearance.
 pub(crate) fn is_tight(distance_mm: f32, min_clearance_mm: f32) -> bool {
     distance_mm < min_clearance_mm - GAP_TOLERANCE_MM
+}
+
+/// Topological relationship classifier between part pairs in an assembly.
+///
+/// Precedence: `"fixed"` (transitively welded by `Fixed` joints) > `"coupled"` (directly linked
+/// by `Gear` or `RackAndPinion`) > `"jointed"` (directly linked by `Revolute`, `Prismatic`, or
+/// `Spherical`) > `"unrelated"`.
+pub(crate) struct PairRelations {
+    indices: HashMap<String, usize>,
+    welded: DisjointSets,
+    direct: HashMap<(usize, usize), &'static str>,
+}
+
+impl PairRelations {
+    pub(crate) fn new(assembly: &Assembly) -> Self {
+        let indices: HashMap<String, usize> = assembly
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.name.clone(), i))
+            .collect();
+        let mut welded = DisjointSets::new(assembly.parts.len());
+        let mut direct: HashMap<(usize, usize), &'static str> = HashMap::new();
+        for joint in &assembly.joints {
+            let (Some(&a), Some(&b)) = (indices.get(&joint.parent), indices.get(&joint.child))
+            else {
+                continue;
+            };
+            let key = (a.min(b), a.max(b));
+            match joint.kind {
+                JointKind::Fixed => {
+                    welded.union(a, b);
+                }
+                JointKind::Gear | JointKind::RackAndPinion => {
+                    direct.insert(key, "coupled");
+                }
+                JointKind::Revolute | JointKind::Prismatic | JointKind::Spherical => {
+                    direct.entry(key).or_insert("jointed");
+                }
+            }
+        }
+        Self {
+            indices,
+            welded,
+            direct,
+        }
+    }
+
+    pub(crate) fn classify(&mut self, a: &str, b: &str) -> &'static str {
+        let (Some(&ia), Some(&ib)) = (self.indices.get(a), self.indices.get(b)) else {
+            return "unrelated";
+        };
+        if self.welded.find(ia) == self.welded.find(ib) {
+            return "fixed";
+        }
+        self.direct
+            .get(&(ia.min(ib), ia.max(ib)))
+            .copied()
+            .unwrap_or("unrelated")
+    }
 }
 
 /// Signed distance between every pair of parts.
@@ -27,7 +88,7 @@ pub(crate) fn is_tight(distance_mm: f32, min_clearance_mm: f32) -> bool {
 /// parts overlap, they are the deepest point of one inside the other and the nearest point of the
 /// surface it went through; where they only touch, they are the same.
 pub fn check_clearances(assembly: &Assembly, min_clearance_mm: f32) -> Vec<ClearancePair> {
-    clearances_between(assembly.parts.iter(), min_clearance_mm)
+    clearances_between(assembly, assembly.parts.iter(), min_clearance_mm)
 }
 
 /// Signed distance between two named parts, classified against the default test clearance.
@@ -49,20 +110,25 @@ pub fn measure_between_parts(
         Ok((part, solid))
     };
     let (a, b) = (find(part_a)?, find(part_b)?);
-    Ok(measure(&a, &b, SimTestDef::default().min_clearance_mm))
+    let mut relations = PairRelations::new(assembly);
+    let relation = relations.classify(part_a, part_b);
+    Ok(measure(&a, &b, SimTestDef::default().min_clearance_mm, relation))
 }
 
 pub(crate) fn clearances_between<'a>(
+    assembly: &Assembly,
     parts: impl Iterator<Item = &'a Part>,
     min_clearance_mm: f32,
 ) -> Vec<ClearancePair> {
     let solids: Vec<(&Part, Solid)> = parts
         .filter_map(|part| Some((part, Solid::new(&part.mesh)?)))
         .collect();
+    let mut relations = PairRelations::new(assembly);
     let mut pairs = Vec::new();
     for (i, a) in solids.iter().enumerate() {
         for b in &solids[i + 1..] {
-            pairs.push(measure(a, b, min_clearance_mm));
+            let relation = relations.classify(&a.0.name, &b.0.name);
+            pairs.push(measure(a, b, min_clearance_mm, relation));
         }
     }
     pairs
@@ -72,7 +138,12 @@ fn finite(point: Vector) -> Option<[f32; 3]> {
     point.is_finite().then(|| point.to_array())
 }
 
-fn measure(a: &(&Part, Solid), b: &(&Part, Solid), min_clearance_mm: f32) -> ClearancePair {
+fn measure(
+    a: &(&Part, Solid),
+    b: &(&Part, Solid),
+    min_clearance_mm: f32,
+    relation: &'static str,
+) -> ClearancePair {
     let separation = separation(
         &a.1,
         &pose_mm(&a.0.initial_pose),
@@ -92,6 +163,7 @@ fn measure(a: &(&Part, Solid), b: &(&Part, Solid), min_clearance_mm: f32) -> Cle
         part_b: b.0.name.clone(),
         signed_distance_mm: distance,
         status: status.into(),
+        relation: Some(relation.into()),
         closest_point_a_mm: finite(separation.on_a),
         closest_point_b_mm: finite(separation.on_b),
     }

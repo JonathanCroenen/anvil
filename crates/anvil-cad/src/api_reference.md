@@ -192,7 +192,7 @@ is simulated but not printed, such as a phone. Options:
   brackets). `union()` of convex solids also preserves an exact `compound_convex` collider
   automatically (up to 512 pieces)
 
-`.joint({ name, kind, parent, child, anchor, axis, limits?, motor_velocity?, motor_max_force?, gear_ratio? })`
+`.joint({ name, kind, parent, child, anchor, axis, limits?, motor_velocity?, motor_max_force?, gear_ratio?, contacts? })`
 
 - `kind`: `"fixed"`, `"revolute"`, `"prismatic"`, `"spherical"`, `"gear"` or `"rack_and_pinion"`
 - `parent` and `child` are part names. `parent` may be `"ground"`
@@ -203,6 +203,10 @@ is simulated but not printed, such as a phone. Options:
 - `gear_ratio` for `"gear"` is child speed / parent speed, negative for external gears. It
   defaults to `-parentTeeth / childTeeth` for two `spurGear()` parts. For `"rack_and_pinion"` it
   is required: rack mm/s per pinion rad/s, which is the signed pitch radius
+- `contacts`: optional boolean (default `false`), allowed on `"revolute"`, `"prismatic"`, and
+  `"spherical"` joints. Set `contacts: true` when `parent` and `child` should physically collide
+  (e.g. a hinged lid or kickstand stopping against a physical backstop on its parent, or a
+  `"ground"`-jointed part contacting the ground plane)
 - `"gear"` and `"rack_and_pinion"` couple motion kinematically in `"hybrid"` and
   `"kinematic_coupled"` modes; in `"full_contact"` mode, gear and rack-and-pinion couplings are
   driven by actual tooth collision rather than kinematic ratios. Give both parts their own revolute
@@ -219,6 +223,11 @@ is simulated but not printed, such as a phone. Options:
   Without `pushes` it pushes a free-standing part. Each force gets its own entry in `force_sweep`
   and never changes the `status` of the test itself
 - `check_interference` (true), `min_clearance_mm` (0.2)
+- `allow_overlap: [{ a, b, max_mm }, ...]` (none): per-pair overlap tolerances overriding the
+  default jamming threshold for specific press-fits, snap-fits, or compliant stops without
+  disabling interference checking for the rest of the assembly
+- `clearance_samples`: target total number of clearance snapshots across the run (`2..=2000`,
+  default 42 including start and end)
 - `contact_mode`: `"hybrid"` (default), `"kinematic_coupled"` or `"full_contact"`. In
   `"hybrid"`, `gear` and `rack_and_pinion` couplings are driven kinematically while non-coupled
   parts still collide. In `"kinematic_coupled"`, inter-part contact impulses among jointed and
@@ -316,6 +325,13 @@ when the solver diverged, and cannot override a jam or a missed `expect` bound.
 - `min_observed_clearance_mm`: smallest gap seen between parts that are not joined, or `null` when
   `check_interference` is off or no such pair was sampled. `null < 0.2` is `true` in JavaScript,
   so test for `null` first
+- `pair_clearances: [{ part_a, part_b, start_distance_mm, min_distance_mm, max_overlap_growth_mm, min_time_s, contact_enabled }]`:
+  per-pair closest-approach summary across sampled snapshots, sorted by `min_distance_mm`
+- `clearance_snapshots`: actual number of clearance snapshots evaluated (`0` when
+  `check_interference` is `false`)
+- `resolved: { colliders, ignored_contact_pairs, default_motor_limits, sweep_push, ground_z_mm }`:
+  actual physics setup used by the solver — built collider kind per part, disabled contact pairs,
+  joints using default motor force limits, resolved `force_sweep` push, and ground Z height in mm
 
 Each part has the fields below. "World" is in the axes of the assembly. "Local" is in the axes the
 part had at the start, as set by its `rot` option; without `rot` both are the same, also when the
