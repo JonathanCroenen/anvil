@@ -241,6 +241,15 @@ impl ViewportRenderer {
             return;
         };
 
+        match meshes.update_overhangs(device, &callback.assembly, &callback.options) {
+            Ok(false) => {}
+            Ok(true) => target.rendered = None,
+            Err(error) => {
+                tracing::error!("cannot update overhangs: {error:#}");
+                target.rendered = None;
+                return;
+            }
+        }
         match meshes.update_stress(device, &callback.assembly, &callback.options) {
             Ok(false) => {}
             Ok(true) => target.rendered = None,

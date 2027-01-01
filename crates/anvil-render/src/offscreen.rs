@@ -385,9 +385,10 @@ impl Gpu {
         check_size(size, &self.device.limits())
     }
 
-    /// Uploads the meshes of `assembly` with the stress colors in `opts`.
+    /// Uploads the meshes of `assembly` with the overhang and stress colors in `opts`.
     fn upload(&self, assembly: &Assembly, opts: &RenderOptions) -> Result<SceneMeshes> {
         let mut meshes = SceneMeshes::upload(&self.device, assembly)?;
+        meshes.update_overhangs(&self.device, assembly, opts)?;
         meshes.update_stress(&self.device, assembly, opts)?;
         Ok(meshes)
     }
@@ -1055,6 +1056,68 @@ mod tests {
         // The underside of a cube rests on the bed.
         let supported = decode(&RENDERER.render_png(&cube(), &opts).unwrap());
         assert!(supported.count(is_hot) < 200);
+    }
+
+    #[test]
+    fn overhang_heatmap_colors_floating_slanted_start_pure_red_even_in_print_bed_pose() {
+        // Part resting on the bed at z = 0..2 with a floating 40° slanted wedge (BELOW the 45°
+        // threshold!) hanging at z = 12..20 with nothing underneath. Authored upside-down and
+        // flipped upright into print orientation via `pose_overrides` on a `PrintBed` stage.
+        let dz = 6.0_f32;
+        let dy = dz * 40.0_f32.to_radians().tan();
+        let mut mesh = box_mesh([-15.0, 10.0, 0.0], [15.0, 20.0, 2.0]);
+        let base = mesh.positions.len() as u32;
+        mesh.positions.extend([
+            [-10.0, 0.0, 12.0],
+            [-10.0, 0.0, 20.0],
+            [-10.0, -dy, 20.0],
+            [-10.0, -dy, 12.0 + dz],
+            [10.0, 0.0, 12.0],
+            [10.0, 0.0, 20.0],
+            [10.0, -dy, 20.0],
+            [10.0, -dy, 12.0 + dz],
+        ]);
+        mesh.indices.extend(
+            [
+                [0, 1, 5], [0, 5, 4],
+                [1, 2, 6], [1, 6, 5],
+                [2, 3, 7], [2, 7, 6],
+                [3, 0, 4], [3, 4, 7],
+                [0, 2, 1], [0, 3, 2],
+                [4, 5, 6], [4, 6, 7],
+            ]
+            .into_iter()
+            .map(|tri| tri.map(|i| i + base)),
+        );
+        // Flip 180° in designed pose, then flip back upright via `pose_overrides` on PrintBed.
+        let mut p = part("wedge", mesh, [0.6, 0.6, 0.6, 1.0]);
+        p.initial_pose = Pose::from_pos_euler_deg([0.0, 0.0, 20.0], [180.0, 0.0, 0.0]);
+        let asm = assembly(vec![p]);
+        let mut poses = std::collections::BTreeMap::new();
+        poses.insert("wedge".into(), Pose::default());
+
+        let opts = RenderOptions {
+            view: ViewPreset::Custom {
+                eye: [0.0, -25.0, -10.0],
+                target: [0.0, -dy * 0.5, 14.0],
+            },
+            overhang_heatmap: true,
+            overhang_angle_deg: 45.0,
+            stage: crate::SceneStage::PrintBed {
+                size_mm: [220.0, 220.0],
+            },
+            pose_overrides: Some(poses),
+            show_gizmo: false,
+            show_grid: false,
+            ..small()
+        };
+        let img = decode(&RENDERER.render_png(&asm, &opts).unwrap());
+        let is_pure_red = |rgb: [i32; 3]| rgb[0] > 170 && rgb[1] < 55 && rgb[2] < 55;
+        let red_px = img.count(is_pure_red);
+        assert!(
+            red_px > 500,
+            "expected floating 40° slanted underside to render pure red in PrintBed pose, got {red_px} red px"
+        );
     }
 
     #[test]

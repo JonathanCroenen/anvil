@@ -1,10 +1,10 @@
 //! GPU side of the renderer: pipelines, uploaded part meshes, per-frame buffers and targets.
 
-use crate::camera::RenderOptions;
+use crate::camera::{RenderOptions, SceneStage};
 use crate::frame::{
     Draw, FrameData, FrameUniform, ObjectUniform, initial_bounds, part_stress, part_stress_field,
 };
-use crate::geometry::{EdgeInstance, MeshVertex, build_part_geometry};
+use crate::geometry::{EdgeInstance, MeshVertex, build_part_geometry_at, transformed_bounds};
 use crate::overlay::LineInstance;
 use crate::wgpu;
 use anvil_core::{Aabb3, Assembly, Part, StressField};
@@ -561,6 +561,23 @@ impl CountedBuffer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OverhangKey {
+    rotation: [u32; 4],
+    pos_z: u32,
+    min_z: u32,
+}
+
+impl OverhangKey {
+    fn new(rotation: [f32; 4], pos_z: f32, min_z: f32) -> Self {
+        Self {
+            rotation: rotation.map(f32::to_bits),
+            pos_z: pos_z.to_bits(),
+            min_z: min_z.to_bits(),
+        }
+    }
+}
+
 struct PartMesh {
     vertices: Option<CountedBuffer>,
     /// See [`PartGeometry::sources`].
@@ -568,6 +585,7 @@ struct PartMesh {
     /// [`PartGeometry::sources`]: crate::geometry::PartGeometry::sources
     sources: Vec<u32>,
     edges: Option<CountedBuffer>,
+    overhang_key: OverhangKey,
     stress: Option<PartStress>,
 }
 
@@ -680,16 +698,25 @@ pub(crate) struct SceneMeshes {
 impl SceneMeshes {
     /// Uploads the parts without stress colors, which [`Self::update_stress`] adds.
     pub fn upload(device: &wgpu::Device, assembly: &Assembly) -> Result<Self> {
+        let initial = initial_bounds(assembly);
         let parts: Vec<PartMesh> = assembly
             .parts
             .iter()
-            .map(|part| {
-                let geometry = build_part_geometry(part);
+            .zip(&initial)
+            .map(|(part, bounds)| {
+                let pose_mat = part.initial_pose.to_mat4();
+                let min_z = bounds.min[2];
+                let geometry = build_part_geometry_at(part, &pose_mat, min_z);
                 let label = |kind| format!("{} of part `{}`", kind, part.name);
                 Ok(PartMesh {
                     vertices: CountedBuffer::new(device, &label("mesh"), &geometry.vertices)?,
                     sources: geometry.sources,
                     edges: CountedBuffer::new(device, &label("edges"), &geometry.edges)?,
+                    overhang_key: OverhangKey::new(
+                        part.initial_pose.rotation,
+                        part.initial_pose.position[2],
+                        min_z,
+                    ),
                     stress: None,
                 })
             })
@@ -699,8 +726,56 @@ impl SceneMeshes {
         Ok(Self {
             no_stress: CountedBuffer::new(device, "stress of plain parts", &no_stress)?,
             parts,
-            initial: initial_bounds(assembly),
+            initial,
         })
+    }
+
+    /// Re-bakes per-vertex effective overhang angles (including mid-air floating-start detection)
+    /// whenever `opts.overhang_heatmap` is enabled and a part's active pose or bed plane differs
+    /// from what was last uploaded.
+    pub fn update_overhangs(
+        &mut self,
+        device: &wgpu::Device,
+        assembly: &Assembly,
+        opts: &RenderOptions,
+    ) -> Result<bool> {
+        if !opts.overhang_heatmap {
+            return Ok(false);
+        }
+        let shared_bed_z = (matches!(opts.stage, SceneStage::PrintBed { .. })
+            && opts.pose_overrides.is_none())
+        .then(|| {
+            assembly
+                .parts
+                .iter()
+                .zip(&self.initial)
+                .filter(|(part, _)| !part.is_payload)
+                .fold(Aabb3::empty(), |acc, (_, b)| acc.union(b))
+        })
+        .filter(|b| b.is_valid())
+        .map(|b| b.min[2]);
+
+        let mut changed = false;
+        for (mesh, part) in self.parts.iter_mut().zip(&assembly.parts) {
+            let pose = opts
+                .pose_overrides
+                .as_ref()
+                .and_then(|map| map.get(&part.name).copied())
+                .unwrap_or(part.initial_pose);
+            let pose_mat = pose.to_mat4();
+            let min_z =
+                shared_bed_z.unwrap_or_else(|| transformed_bounds(&part.mesh, &pose_mat).min[2]);
+            let key = OverhangKey::new(pose.rotation, pose.position[2], min_z);
+            if mesh.overhang_key == key {
+                continue;
+            }
+            let geometry = build_part_geometry_at(part, &pose_mat, min_z);
+            let label = format!("mesh of part `{}`", part.name);
+            mesh.vertices = CountedBuffer::new(device, &label, &geometry.vertices)?;
+            mesh.overhang_key = key;
+            changed = true;
+        }
+        Ok(changed)
     }
 
     /// Makes the stress colors of all parts match `opts`, uploading only what differs. Returns

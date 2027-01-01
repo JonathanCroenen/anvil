@@ -1,6 +1,8 @@
 //! CPU-side conversion of part meshes into render vertices, feature edges and section contours.
 
-use anvil_core::{Aabb3, BED_CONTACT_TOLERANCE_MM, MeshData, Part};
+#[cfg(test)]
+use anvil_core::BED_CONTACT_TOLERANCE_MM;
+use anvil_core::{Aabb3, MeshData, Part, analyze_mesh_overhangs};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
@@ -79,13 +81,19 @@ pub(crate) fn transformed_bounds(mesh: &MeshData, transform: &Mat4) -> Aabb3 {
     bounds
 }
 
+#[cfg(test)]
 pub(crate) fn build_part_geometry(part: &Part) -> PartGeometry {
-    let (faces, welded_count) = collect_faces(&part.mesh);
     let initial_pose = part.initial_pose.to_mat4();
     let min_z = transformed_bounds(&part.mesh, &initial_pose).min[2];
+    build_part_geometry_at(part, &initial_pose, min_z)
+}
+
+pub(crate) fn build_part_geometry_at(part: &Part, pose: &Mat4, min_z: f32) -> PartGeometry {
+    let (faces, welded_count) = collect_faces(&part.mesh);
+    let overhang = analyze_mesh_overhangs(&part.mesh, pose, min_z);
     PartGeometry {
         sources: drawn(&faces).map(|face| face.source).collect(),
-        vertices: build_vertices(&faces, welded_count, &initial_pose, min_z),
+        vertices: build_vertices(&faces, welded_count, &overhang.effective_angles_deg),
         edges: build_edges(&faces),
     }
 }
@@ -148,8 +156,7 @@ fn collect_faces(mesh: &MeshData) -> (Vec<Face>, usize) {
 fn build_vertices(
     faces: &[Face],
     welded_count: usize,
-    initial_pose: &Mat4,
-    part_min_z: f32,
+    overhang_angles_deg: &[f32],
 ) -> Vec<MeshVertex> {
     // Corners grouped by welded vertex: `corners[starts[v]..starts[v + 1]]`.
     let mut starts = vec![0_u32; welded_count + 1];
@@ -175,7 +182,10 @@ fn build_vertices(
 
     let mut vertices = Vec::with_capacity(faces.len() * 3);
     for face in drawn(faces) {
-        let overhang_deg = overhang_deg(face, initial_pose, part_min_z);
+        let overhang_deg = overhang_angles_deg
+            .get(face.source as usize)
+            .copied()
+            .unwrap_or(-1.0);
         for (point, id) in face.points.into_iter().zip(face.welded) {
             let incident = starts[id as usize] as usize..starts[id as usize + 1] as usize;
             let sum: Vec3 = corners[incident]
@@ -193,23 +203,6 @@ fn build_vertices(
         }
     }
     vertices
-}
-
-/// Follows the rules of the printability analysis in `anvil-sim`: a face prints without support
-/// when it does not point down, or lies within the contact tolerance of the bed at any tilt.
-fn overhang_deg(face: &Face, initial_pose: &Mat4, part_min_z: f32) -> f32 {
-    let down = -initial_pose.transform_vector3(face.normal).z;
-    let on_bed = || {
-        let limit = part_min_z + BED_CONTACT_TOLERANCE_MM;
-        face.points
-            .iter()
-            .all(|&p| initial_pose.transform_point3(p).z <= limit)
-    };
-    if down <= 0.0 || on_bed() {
-        -1.0
-    } else {
-        down.min(1.0).asin().to_degrees()
-    }
 }
 
 fn build_edges(faces: &[Face]) -> Vec<EdgeInstance> {

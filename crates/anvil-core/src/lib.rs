@@ -2,9 +2,11 @@ pub mod build_steps;
 pub mod export;
 pub mod ipc;
 pub mod mesh;
+pub mod overhang;
 pub mod types;
 
 pub use build_steps::{BuildStepFrame, INSTALLED_STEP_OPACITY, choreographed_pose};
+pub use overhang::{MeshOverhangAnalysis, analyze_mesh_overhangs};
 
 pub use export::{
     DEFAULT_PRINT_SPACING_MM, ExportFormat, ExportLayout, compute_flat_pack_poses,

@@ -5,6 +5,7 @@ use crate::measure::clearances_between;
 use anvil_core::{
     Assembly, BED_CONTACT_TOLERANCE_MM, DEFAULT_PRINT_SPACING_MM, MeshData,
     OVERHANG_ANGLE_TOLERANCE_DEG, Part, PartPrintReport, Pose, PrintMode, PrintabilityReport,
+    analyze_mesh_overhangs,
 };
 use glam::{DQuat, DVec3, Mat4, Quat};
 use rapier3d::math::{Pose as RPose, Vector};
@@ -503,6 +504,7 @@ fn best_print_rotation(part: &Part, overhang_angle_deg: f32) -> Quat {
         };
         let cost = floating * 1.0e6
             + adhesion_penalty
+            + faces.floating_start * 24.0
             + faces.severe * 12.0
             + faces.overhang * 2.5
             - faces.bed_contact * 0.20
@@ -532,7 +534,7 @@ fn rotation_to_neg_z(normal: DVec3) -> Quat {
 }
 
 /// Overhang severity of every triangle, in mesh order, for heatmaps: 0 when the face prints
-/// without support, rising to 1 for a horizontal ceiling.
+/// without support, rising to 1 for a horizontal ceiling or a slanted face that starts in mid-air.
 ///
 /// `mesh` must be in print orientation (Z-up) with its lowest point at `min_z`; faces resting on
 /// the bed are safe. `threshold_deg` is the steepest printable overhang, measured from vertical.
@@ -543,24 +545,11 @@ pub fn compute_overhang_severity_per_triangle(
     threshold_deg: f32,
 ) -> Vec<f32> {
     let range = (90.0 - threshold_deg).max(1.0);
-    let inside_out = WeldedMesh::as_wound(mesh).is_inside_out();
-    mesh.indices
-        .iter()
-        .map(|tri| {
-            let corner = |i: u32| {
-                let p = mesh.positions.get(i as usize)?;
-                Some(Vector::from_array(*p))
-            };
-            let (Some(a), Some(b), Some(c)) = (corner(tri[0]), corner(tri[1]), corner(tri[2]))
-            else {
-                return 0.0;
-            };
-            let outward = if inside_out {
-                Triangle::new(a, c, b)
-            } else {
-                Triangle::new(a, b, c)
-            };
-            let angle = overhang_angle(&outward, min_z);
+    let analysis = analyze_mesh_overhangs(mesh, &Mat4::IDENTITY, min_z);
+    analysis
+        .effective_angles_deg
+        .into_iter()
+        .map(|angle| {
             if angle > threshold_deg + OVERHANG_ANGLE_TOLERANCE_DEG {
                 ((angle - threshold_deg) / range).clamp(0.0, 1.0)
             } else {
@@ -642,6 +631,16 @@ fn analyze_part_at(
     }
 
     let faces = FaceAreas::new(&welded, min_z, overhang_angle_deg);
+    if faces.floating_start > NEGLIGIBLE_OVERHANG_MM2
+        && let Some(lowest_z) = faces.lowest_floating_start_z
+    {
+        warnings.push(format!(
+            "{:.0} mm² of slanted overhangs start in mid-air (lowest at {:.1} mm) with no \
+             material beneath them: add support, extend to the bed, or reorient",
+            faces.floating_start,
+            lowest_z - min_z
+        ));
+    }
     if faces.overhang > NEGLIGIBLE_OVERHANG_MM2 {
         let severe = if faces.severe > NEGLIGIBLE_OVERHANG_MM2 {
             format!(
@@ -728,6 +727,9 @@ struct FaceAreas {
     /// Overhangs that need support, which leaves out bridges.
     overhang: f64,
     severe: f64,
+    /// Slanted downward faces whose lower boundary starts in mid-air with nothing beneath them.
+    floating_start: f64,
+    lowest_floating_start_z: Option<f32>,
     /// Flat ceilings short enough to print from one wall to the other.
     bridge: f64,
     bed_contact: f64,
@@ -737,14 +739,27 @@ impl FaceAreas {
     fn new(mesh: &WeldedMesh, min_z: f32, threshold_deg: f32) -> Self {
         let mut areas = Self::default();
         let solid = LazyCell::new(|| Solid::from_welded(mesh));
+        let mesh_data = MeshData {
+            positions: mesh.positions.iter().map(|v| [v.x, v.y, v.z]).collect(),
+            indices: mesh.indices.clone(),
+            normals: Vec::new(),
+        };
+        let analysis = analyze_mesh_overhangs(&mesh_data, &Mat4::IDENTITY, min_z);
+        areas.floating_start = analysis.floating_start_area_mm2;
+        areas.lowest_floating_start_z = analysis.lowest_floating_start_z_mm;
+
         for i in 0..mesh.indices.len() {
             let tri = mesh.triangle(i);
             let area = f64::from(tri.area());
             areas.total += area;
-            let angle = overhang_angle(&tri, min_z);
+            let raw_angle = overhang_angle(&tri, min_z);
+            let is_floating = analysis.floating_start_triangles[i];
+            let angle = analysis.effective_angles_deg[i].max(0.0);
             if angle > threshold_deg + OVERHANG_ANGLE_TOLERANCE_DEG {
                 let bridge = match &*solid {
-                    Some(solid) if angle > CEILING_DEG => area * bridged_share(solid, &tri),
+                    Some(solid) if !is_floating && raw_angle > CEILING_DEG => {
+                        area * bridged_share(solid, &tri)
+                    }
                     _ => 0.0,
                 };
                 areas.bridge += bridge;
@@ -1546,6 +1561,48 @@ mod tests {
         assert!(
             report.bridge_area_mm2 > 200.0,
             "expected ceiling between 45° sloped walls to bridge, got {report:?}"
+        );
+    }
+
+    #[test]
+    fn slanted_cantilever_starting_in_mid_air_is_severe_overhang() {
+        // Base resting on bed + side wall + floating slanted wedge (67° underside at z=11..14)
+        // cantilevered off the side wall with nothing underneath it.
+        let base = box_mesh([0.0, 0.0, 0.0], [30.0, 30.0, 2.0]);
+        let wall = box_mesh([0.0, 0.0, 2.0], [4.0, 30.0, 16.0]);
+        let wedge = anvil_core::MeshData::new(
+            vec![
+                // x = 4 (attached to wall)
+                [4.0, 14.0, 11.0],
+                [4.0, 14.0, 16.0],
+                [4.0, 8.0, 16.0],
+                [4.0, 8.0, 13.55],
+                // x = 10 (free hanging end)
+                [10.0, 14.0, 11.0],
+                [10.0, 14.0, 16.0],
+                [10.0, 8.0, 16.0],
+                [10.0, 8.0, 13.55],
+            ],
+            vec![
+                [0, 1, 5], [0, 5, 4],
+                [1, 2, 6], [1, 6, 5],
+                [2, 3, 7], [2, 7, 6],
+                [3, 0, 4], [3, 4, 7],
+                [0, 2, 1], [0, 3, 2],
+                [4, 5, 6], [4, 6, 7],
+            ],
+        );
+        let mesh = merged([base, wall, wedge]);
+        let report = single(mesh.clone());
+        assert!(
+            has_warning(&report, "start in mid-air"),
+            "expected floating-start warning, got {report:?}"
+        );
+        assert!(report.severe_overhang_percent > 0.0, "{report:?}");
+        let severity = compute_overhang_severity_per_triangle(&mesh, 0.0, 45.0);
+        assert!(
+            severity.iter().any(|&s| (s - 1.0).abs() < 1e-4),
+            "floating slanted underside must reach full 1.0 severity"
         );
     }
 }

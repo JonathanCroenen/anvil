@@ -173,23 +173,10 @@ fn shade(material: Surface, n: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     return material.albedo * light + (vec3<f32>(specular) + rim) * (1.0 - material.glow);
 }
 
-fn effective_overhang(baked_deg: f32, n: vec3<f32>, world: vec3<f32>) -> f32 {
-    if (frame.stage.x > 0.5 && frame.stage.x < 1.5) {
-        let down = -n.z;
-        if (down > 0.0 && world.z > frame.grid.x + 0.16) {
-            return degrees(asin(min(down, 1.0)));
-        }
-        return -1.0;
-    }
-    return baked_deg;
-}
-
 @fragment
 fn fs_solid(in: SolidVarying, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let n = normalize(select(-in.normal, in.normal, front));
-    let flat_n = normalize(select(-in.face_normal, in.face_normal, front));
-    let oh = effective_overhang(in.overhang_deg, flat_n, in.world);
-    return vec4<f32>(shade(surface(oh, in.stress), n, in.world), object.color.a);
+    return vec4<f32>(shade(surface(in.overhang_deg, in.stress), n, in.world), object.color.a);
 }
 
 // Whether the section plane removes a surface point. A face that lies in the plane belongs to the
@@ -205,9 +192,7 @@ fn fs_solid_section(in: SolidVarying, @builtin(front_facing) front: bool) -> @lo
         discard;
     }
     let n = normalize(select(-in.normal, in.normal, front));
-    let flat_n = normalize(select(-in.face_normal, in.face_normal, front));
-    let oh = effective_overhang(in.overhang_deg, flat_n, in.world);
-    return vec4<f32>(shade(surface(oh, in.stress), n, in.world), object.color.a);
+    return vec4<f32>(shade(surface(in.overhang_deg, in.stress), n, in.world), object.color.a);
 }
 
 // Feeds the stencil count of the surfaces that remain behind a pixel. Back faces add one and front
